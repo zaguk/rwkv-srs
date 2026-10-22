@@ -18,8 +18,8 @@
     {
       "mode": "100644",
       "path": ".gitattributes",
-      "sha256": "989f80a88632ae1eafa1222d09a921e3b66b28c3ed0ecdf9c5ae294f53307496",
-      "size": 604
+      "sha256": "087220329de72390dff2f3fc4683b82fcdf8a6f75c758072b07e77ad7f4aa053",
+      "size": 782
     },
     {
       "mode": "100644",
@@ -1170,8 +1170,8 @@
   ],
   "manifest_note": "File records cover every source-derived export file. This generated PUBLIC_EXPORT_PROVENANCE.json cannot self-hash.",
   "schema_version": 1,
-  "source_commit": "cf072c625961a024c0319daa630f702c94770a85",
+  "source_commit": "cbe55950f56a2a8b537d4ea9b73c47231b7f9974",
   "source_file_count": 192,
-  "source_files_sha256": "d0b6024253acb99d9def2839d76de4bf13d366e4b501a87e9248e786dcdc121a",
+  "source_files_sha256": "19250896e30ae962b221d68430805fc39eaa981f2e4de660297b3687577af6ba",
   "source_repository": "rwkv-srs"
 }

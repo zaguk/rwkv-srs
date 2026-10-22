@@ -10,6 +10,10 @@ rust/rwkv-srs-cpu/vendor/** text eol=lf
 tests/release/fixtures/*.json text eol=lf
 tests/release/model_fixture.py text eol=lf
 
+# Rust embeds shader bytes and specializes exact multiline template fragments.
+# Windows checkout conversion must not change those fragments or their hashes.
+*.wgsl text eol=lf
+
 # Repository model contracts pin these bytes on every checkout platform.
 tests/fixtures/models/**/*.json text eol=lf
 tests/fixtures/models/**/*.safetensors binary
