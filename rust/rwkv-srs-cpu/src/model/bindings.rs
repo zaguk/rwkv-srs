@@ -1,3 +1,4 @@
+use candle_core::{DType, Tensor};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -8,9 +9,9 @@ use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapp
 
 use super::bulk::{
     feature_prepass_step, process_reviews_bulk_feature_prepass_debug,
-    process_reviews_bulk_layered_with_state, process_reviews_bulk_reference_with_state,
-    process_reviews_bulk_stream_plan_debug, BulkModuleStreamPlan, BulkStreamPlan,
-    BulkStreamStateKeyPlan,
+    process_reviews_bulk_layered_with_state, process_reviews_bulk_layered_with_state_deferred,
+    process_reviews_bulk_reference_with_state, process_reviews_bulk_stream_plan_debug,
+    BulkModuleStreamPlan, BulkStreamPlan, BulkStreamStateKeyPlan,
 };
 use super::gpu_process_scan::{
     build_state_only_review_inputs_gpu_scan_with_state, process_review_inputs_gpu_scan_with_state,
@@ -19,20 +20,21 @@ use super::gpu_process_scan::{
 use super::live_session::{
     initialize_live_session_predictions, reconcile_live_session_candidates,
     reconcile_live_session_membership, refresh_live_session, replace_live_session_candidates,
-    LiveCandidateSeedNative, LiveCandidateSnapshot, LiveOrder, LivePredictionMode,
-    LivePredictionSessionState, LiveRefreshOutput, LiveRefreshProfile,
+    LiveCandidateSeedNative, LiveCandidateSnapshot, LiveModelFeatures, LiveOrder,
+    LivePredictionMode, LivePredictionSessionState, LiveRefreshOutput, LiveRefreshProfile,
+    LiveTargetTimestamp,
 };
 use super::pipeline::{
-    process_review_inputs_pipeline_with_state, process_reviews_pipeline_with_state,
+    process_review_inputs_pipeline_with_state_deferred, process_reviews_pipeline_with_state,
 };
 use super::runtime::{
-    build_state_only_inputs_with_state, build_state_only_packed_with_state,
+    build_state_only_inputs_with_state_deferred, build_state_only_packed_with_state,
     predict_probability_with_state, predict_review_inputs_cpu,
     predict_review_inputs_cpu_fast_caller_profiled, predict_review_inputs_gpu,
     predict_reviews_gpu_with_state, predict_reviews_with_state, probability_from_logits,
-    process_packed_reviews_with_state, process_review_inputs_with_state,
-    process_reviews_with_state, require_loaded_scope, undoable_process_input_with_state,
-    warm_rayon_pool, FastPredictCallerProfile,
+    process_packed_reviews_with_state, process_review_inputs_with_state_deferred,
+    process_reviews_with_state, process_reviews_with_state_deferred, require_loaded_scope,
+    undoable_process_input_with_state, warm_rayon_pool, FastPredictCallerProfile,
 };
 use super::state::{
     native_module_state_to_py, native_state_map_to_pydict, nested_tensor_vec_from_3d,
@@ -42,10 +44,10 @@ use super::state::{
     SrsReviewPyState5,
 };
 use super::state_builder::{
-    build_state_only_inputs_pipeline_with_state, build_state_only_pipeline_with_state,
+    build_state_only_inputs_pipeline_with_state_deferred, build_state_only_pipeline_with_state,
     StateBuildProfile,
 };
-use super::undo::{BatchRecurrentUndoFrame, RuntimeUndoFrame};
+use super::undo::{BatchRecurrentUndoFrame, RuntimeModelUndoFrame, RuntimeUndoFrame};
 use super::{
     channel_mixer_forward, checkpoint_bin, load_srs_rwkv_rnn_weights, py_value_error,
     rwkv_layer_forward, rwkv_rnn_forward, srs_review_forward, srs_review_forward_options,
@@ -84,12 +86,8 @@ type RwkvRnnPyOutput = (
     Vec<Tensor3List>,
 );
 type NativeReviewPyOutput = (Option<Tensor2List>, Option<Tensor2List>, Tensor2List);
-type NativeProcessManyProfiledPyOutput = (
-    Vec<f64>,
-    Option<Vec<Tensor2List>>,
-    Option<Vec<Tensor2List>>,
-    Py<PyDict>,
-);
+type NativeProcessManyTransportPyOutput = (Vec<f64>, Option<PyObject>, Option<PyObject>);
+type NativeProcessManyProfiledPyOutput = (Vec<f64>, Option<PyObject>, Option<PyObject>, Py<PyDict>);
 type NativePredictManyProfiledPyOutput = (Vec<f64>, Py<PyDict>);
 type NativePredictManyListTransportProfiledPyOutput = (Py<PyList>, Py<PyDict>);
 type NativePredictManyF32TransportProfiledPyOutput = (Py<PyBytes>, Py<PyDict>);
@@ -104,6 +102,56 @@ type SrsReviewPyOutput = (
     SrsReviewPyState5,
     SrsReviewPyState3,
 );
+
+// Keep the boxed private API available for compatibility and same-build
+// transport comparisons. Public CPU callers request native-endian FP32 bytes:
+// the coordinates never become individual Python floats, and Python copies
+// each row into an independently owned, mutable array('f').
+fn curve_rows_to_python(
+    py: Python<'_>,
+    rows: Vec<Tensor2List>,
+    compact: bool,
+) -> PyResult<PyObject> {
+    if !compact {
+        return Ok(rows.into_py(py));
+    }
+    let byte_count = rows.iter().flatten().map(|row| row.len() * 4).sum();
+    let bytes = PyBytes::new_bound_with(py, byte_count, |output| {
+        let mut offset = 0;
+        for row in rows.iter().flatten() {
+            let bytes = bytemuck::cast_slice(row.as_slice());
+            output[offset..offset + bytes.len()].copy_from_slice(bytes);
+            offset += bytes.len();
+        }
+        Ok(())
+    })?;
+    Ok(bytes.into_py(py))
+}
+
+fn curve_to_python(py: Python<'_>, row: Tensor2List, compact: bool) -> PyResult<PyObject> {
+    if compact {
+        curve_rows_to_python(py, vec![row], true)
+    } else {
+        Ok(row.into_py(py))
+    }
+}
+
+fn process_output_to_python(
+    py: Python<'_>,
+    output: NativeProcessManyPyOutput,
+    compact: bool,
+) -> PyResult<NativeProcessManyTransportPyOutput> {
+    let (probabilities, ahead, weights) = output;
+    Ok((
+        probabilities,
+        ahead
+            .map(|rows| curve_rows_to_python(py, rows, compact))
+            .transpose()?,
+        weights
+            .map(|rows| curve_rows_to_python(py, rows, compact))
+            .transpose()?,
+    ))
+}
 
 fn require_loaded_inputs_scope(
     scope: Option<&checkpoint_bin::CheckpointScope>,
@@ -187,6 +235,11 @@ impl NativeRnn {
     #[new]
     fn new(checkpoint_path: PathBuf) -> PyResult<Self> {
         let mut rnn = Self::from_checkpoint(checkpoint_path).map_err(py_value_error)?;
+        if rnn.model_version() != crate::weights::ModelVersion::V1 {
+            return Err(py_value_error(
+                "NativeRnn is the legacy V1-only low-level API; construct NativeRuntime for binary-model",
+            ));
+        }
         rnn.warm_predict_path().map_err(py_value_error)?;
         Ok(rnn)
     }
@@ -203,6 +256,7 @@ impl NativeRnn {
         skip: bool,
         return_curve: bool,
     ) -> PyResult<NativeReviewPyOutput> {
+        self.require_v1_model("NativeRnn.review")?;
         self.materialize_flat_cpu_state().map_err(py_value_error)?;
         let card_features =
             tensor_from_2d(card_features, "card_features").map_err(py_value_error)?;
@@ -217,7 +271,7 @@ impl NativeRnn {
             next_time_state_b1hkk_by_module,
             next_channel_state_b1c_by_module,
         ) = srs_review_forward(
-            &self.weights,
+            self.v1_weights().map_err(py_value_error)?,
             &card_features,
             Some(&time_x_shift_b1c_by_module),
             Some(&time_state_b1hkk_by_module),
@@ -260,6 +314,7 @@ impl NativeRnn {
         ids: Vec<(i64, i64, i64, i64)>,
         return_curves: bool,
     ) -> PyResult<NativeProcessManyPyOutput> {
+        self.require_v1_model("NativeRnn.process_many")?;
         self.materialize_flat_cpu_state().map_err(py_value_error)?;
         let predict_features =
             tensor_from_2d(predict_features, "predict_features").map_err(py_value_error)?;
@@ -282,6 +337,9 @@ impl NativeRnn {
         }
 
         let undo = BatchRecurrentUndoFrame::capture(self, &ids);
+        // The low-level batch mutates recurrent state between rows. Clone one
+        // Arc handle here so model selection remains outside that hot loop.
+        let model_weights = self.v1_weights_handle().map_err(py_value_error)?;
         let result = (|| {
             let mut prediction_probabilities = Vec::with_capacity(ids.len());
             let mut curve_ahead_logits = return_curves.then(|| Vec::with_capacity(ids.len()));
@@ -297,7 +355,7 @@ impl NativeRnn {
                     channel_state_b1c_by_module,
                 ) = self.state_inputs(card_id, note_id, deck_id, preset_id);
                 let (_, _, predict_p_logits, _, _, _) = srs_review_forward(
-                    &self.weights,
+                    &model_weights,
                     &predict_feature,
                     Some(&time_x_shift_b1c_by_module),
                     Some(&time_state_b1hkk_by_module),
@@ -324,7 +382,7 @@ impl NativeRnn {
                     next_time_state_b1hkk_by_module,
                     next_channel_state_b1c_by_module,
                 ) = srs_review_forward_options(
-                    &self.weights,
+                    &model_weights,
                     &process_feature,
                     Some(&time_x_shift_b1c_by_module),
                     Some(&time_state_b1hkk_by_module),
@@ -473,11 +531,24 @@ impl NativeRnn {
     }
 
     fn restore_recurrent_state_lists(&mut self, snapshot: &Bound<'_, PyMapping>) -> PyResult<()> {
-        self.card_states = py_state_map_from_snapshot(snapshot, "card_states")?;
-        self.note_states = py_state_map_from_snapshot(snapshot, "note_states")?;
-        self.deck_states = py_state_map_from_snapshot(snapshot, "deck_states")?;
-        self.preset_states = py_state_map_from_snapshot(snapshot, "preset_states")?;
-        self.global_state = py_optional_entity_state_from_snapshot(snapshot, "global_state")?;
+        let cards = super::state::stored_state_map(
+            py_state_map_from_snapshot(snapshot, "card_states")?,
+            self.state_precision,
+        )
+        .map_err(py_value_error)?;
+        let notes = super::state::stored_state_map(
+            py_state_map_from_snapshot(snapshot, "note_states")?,
+            self.state_precision,
+        )
+        .map_err(py_value_error)?;
+        let decks = py_state_map_from_snapshot(snapshot, "deck_states")?;
+        let presets = py_state_map_from_snapshot(snapshot, "preset_states")?;
+        let global = py_optional_entity_state_from_snapshot(snapshot, "global_state")?;
+        self.card_states = cards;
+        self.note_states = notes;
+        self.deck_states = decks;
+        self.preset_states = presets;
+        self.global_state = global;
         self.flat_cpu_state.clear();
         self.invalidate_gpu();
         Ok(())
@@ -485,7 +556,7 @@ impl NativeRnn {
 }
 
 impl NativeRuntime {
-    fn require_no_live_session(&self, operation: &str) -> PyResult<()> {
+    pub(super) fn require_no_live_session(&self, operation: &str) -> PyResult<()> {
         if self.live_session.is_none() && self.pending_live_session.is_none() {
             return Ok(());
         }
@@ -495,7 +566,12 @@ impl NativeRuntime {
         )))
     }
 
-    fn live_session_ref(&self, token: u64) -> PyResult<&LivePredictionSessionState> {
+    pub(super) fn live_session_ref(&self, token: u64) -> PyResult<&LivePredictionSessionState> {
+        if self.rnn.model_version() == crate::weights::ModelVersion::V5o {
+            // A prepared answer owns both model and index state until its
+            // Python result/history publication succeeds. Do not expose it.
+            self.mutation_is_deferred()?;
+        }
         if self
             .pending_live_session
             .as_ref()
@@ -516,6 +592,9 @@ impl NativeRuntime {
     }
 
     fn live_session_mut(&mut self, token: u64) -> PyResult<&mut LivePredictionSessionState> {
+        if self.rnn.model_version() == crate::weights::ModelVersion::V5o {
+            self.mutation_is_deferred()?;
+        }
         let state = self
             .live_session
             .as_mut()
@@ -592,6 +671,10 @@ impl NativeRuntime {
         note_ids=None,
         deck_ids=None,
         preset_ids=None,
+        gpu_prediction_state_limit_bytes=None,
+        allow_gpu_prediction_state_streaming=false,
+        state_precision="fp32",
+        gpu_prediction_math=None,
     ))]
     fn new(
         checkpoint_path: PathBuf,
@@ -602,7 +685,22 @@ impl NativeRuntime {
         note_ids: Option<Vec<i64>>,
         deck_ids: Option<Vec<i64>>,
         preset_ids: Option<Vec<i64>>,
+        gpu_prediction_state_limit_bytes: Option<u64>,
+        allow_gpu_prediction_state_streaming: bool,
+        state_precision: &str,
+        gpu_prediction_math: Option<&str>,
     ) -> PyResult<Self> {
+        let gpu_prediction_math = gpu_prediction_math
+            .map(super::gpu::PredictionMath::parse)
+            .transpose()
+            .map_err(py_value_error)?;
+        let state_precision = crate::state_precision::StatePrecision::parse(state_precision)
+            .map_err(py_value_error)?;
+        if gpu_prediction_state_limit_bytes == Some(0) {
+            return Err(py_value_error(
+                "gpu_prediction_state_limit_bytes must be positive",
+            ));
+        }
         let scope = checkpoint_scope_from_optional_identity_lists(
             card_ids, note_ids, deck_ids, preset_ids,
         )?;
@@ -611,9 +709,17 @@ impl NativeRuntime {
                 "selective checkpoint restore identities require restore_path",
             ));
         }
-        let rnn = NativeRnn::from_checkpoint(checkpoint_path).map_err(py_value_error)?;
+        let mut rnn = NativeRnn::from_checkpoint(checkpoint_path).map_err(py_value_error)?;
+        rnn.state_precision = state_precision;
+        rnn.gpu_prediction_math = gpu_prediction_math;
+        rnn.configure_binary_prediction_state(
+            gpu_prediction_state_limit_bytes,
+            allow_gpu_prediction_state_streaming,
+        );
         let mut runtime = Self {
             deterministic: FeatureState::with_torch_seed(torch_seed),
+            v5o_state: None,
+            v5o_seed: torch_seed,
             rnn,
             undo_stack: Default::default(),
             undo_limit,
@@ -623,6 +729,9 @@ impl NativeRuntime {
             live_session: None,
             pending_live_session: None,
             next_live_session_token: 1,
+            pending_mutation: None,
+            next_mutation_token: 1,
+            last_mutation_finalization: None,
         };
         // Restore before warming the CPU execution path. The warm-up is the
         // first operation that reads the process-wide CPU profile, so malformed
@@ -631,19 +740,296 @@ impl NativeRuntime {
             checkpoint_bin::restore_checkpoint_bin_path(&path, &mut runtime, scope.as_ref())
                 .map_err(py_value_error)?;
         }
-        runtime.loaded_scope = scope;
+        if runtime.rnn.model_version() != crate::weights::ModelVersion::V5o {
+            runtime.loaded_scope = scope;
+        }
         runtime.rnn.warm_predict_path().map_err(py_value_error)?;
         Ok(runtime)
     }
 
+    fn model_info(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        crate::model_artifact_info_to_pydict(py, &self.rnn.model_info)
+    }
+
+    /// Payload accounting, deliberately excluding weights, mirrors, scratch,
+    /// map/tensor metadata and undo frames. Synchronize deferred GPU state.
+    fn state_storage_info(&mut self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        if self.pending_mutation.is_some() || self.pending_live_session.is_some() {
+            return Err(py_value_error(
+                "state storage cannot observe unpublished mutations",
+            ));
+        }
+        let mut bytes = [0usize; 5];
+        let mut entities = [0usize; 5];
+        let mut half_entities = [0usize; 5];
+        let mut count = |stream: usize, tensors: Vec<&Tensor>| {
+            entities[stream] += 1;
+            half_entities[stream] +=
+                usize::from(tensors.first().is_some_and(|t| t.dtype() == DType::F16));
+            bytes[stream] += tensors
+                .iter()
+                .map(|t| t.elem_count() * t.dtype().size_in_bytes())
+                .sum::<usize>();
+        };
+        if self.rnn.model_version() == crate::weights::ModelVersion::V5o {
+            self.synchronize_v5o_process_state()?;
+            if let Some(state) = &self.v5o_state {
+                for (stream, states) in state.gpu_neural().iter().enumerate() {
+                    for state in states.values() {
+                        count(
+                            stream,
+                            state
+                                .time_shift_by_layer
+                                .iter()
+                                .chain(&state.wkv_by_layer)
+                                .chain(&state.channel_shift_by_layer)
+                                .collect(),
+                        );
+                    }
+                }
+            }
+        } else {
+            super::gpu_process_scan::synchronize_gpu_process_state_with_state(&mut self.rnn)
+                .map_err(crate::gpu::py_gpu_error)?;
+            for (stream, states) in [
+                &self.rnn.card_states,
+                &self.rnn.deck_states,
+                &self.rnn.note_states,
+                &self.rnn.preset_states,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for state in states.values() {
+                    count(
+                        stream,
+                        state
+                            .time_x_shift_b1c_by_layer
+                            .iter()
+                            .chain(&state.time_state_b1hkk_by_layer)
+                            .chain(&state.channel_state_b1c_by_layer)
+                            .collect(),
+                    );
+                }
+            }
+            if let Some(state) = &self.rnn.global_state {
+                count(
+                    4,
+                    state
+                        .time_x_shift_b1c_by_layer
+                        .iter()
+                        .chain(&state.time_state_b1hkk_by_layer)
+                        .chain(&state.channel_state_b1c_by_layer)
+                        .collect(),
+                );
+            }
+            for (stream, states) in [
+                &self.rnn.flat_cpu_state.card_states,
+                &self.rnn.flat_cpu_state.deck_states,
+                &self.rnn.flat_cpu_state.note_states,
+                &self.rnn.flat_cpu_state.preset_states,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for state in states.values() {
+                    entities[stream] += 1;
+                    half_entities[stream] += usize::from(state.is_f16());
+                    bytes[stream] += state.stored_bytes();
+                }
+            }
+            if let Some(state) = &self.rnn.flat_cpu_state.global_state {
+                entities[4] += 1;
+                half_entities[4] += usize::from(state.is_f16());
+                bytes[4] += state.stored_bytes();
+            }
+        }
+        let result = PyDict::new_bound(py);
+        result.set_item("state_precision", self.rnn.state_precision.name())?;
+        result.set_item("streams", ["card", "deck", "note", "preset", "collection"])?;
+        result.set_item("entities", entities.to_vec())?;
+        result.set_item("fp16_entities", half_entities.to_vec())?;
+        result.set_item("payload_bytes", bytes.to_vec())?;
+        Ok(result.unbind())
+    }
+
+    #[pyo3(signature = (batch, batch_size, mode, num_threads=None))]
+    fn v5o_predict_batch(
+        &mut self,
+        py: Python<'_>,
+        batch: PyRef<'_, super::NativeV5oReviewBatch>,
+        batch_size: usize,
+        mode: &str,
+        num_threads: Option<usize>,
+    ) -> PyResult<Vec<f32>> {
+        let batch = (*batch).clone();
+        py.allow_threads(|| {
+            super::runtime::with_rayon_threads(num_threads, || {
+                self.v5o_predict_batch_impl(&batch, batch_size, mode)
+            })
+        })
+    }
+
+    #[pyo3(signature = (batch, batch_size, num_threads=None))]
+    fn v5o_predict_batch_fast_f32<'py>(
+        &mut self,
+        py: Python<'py>,
+        batch: PyRef<'_, super::NativeV5oReviewBatch>,
+        batch_size: usize,
+        num_threads: Option<usize>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let batch = (*batch).clone();
+        let probabilities = py.allow_threads(|| {
+            super::runtime::with_rayon_threads(num_threads, || {
+                self.v5o_predict_batch_impl(&batch, batch_size, "fast")
+            })
+        })?;
+        Ok(PyBytes::new_bound(py, bytemuck::cast_slice(&probabilities)))
+    }
+
+    #[pyo3(signature = (batch, batch_size, num_threads=None))]
+    fn v5o_predict_batch_gpu(
+        &mut self,
+        py: Python<'_>,
+        batch: PyRef<'_, super::NativeV5oReviewBatch>,
+        batch_size: usize,
+        num_threads: Option<usize>,
+    ) -> PyResult<Vec<f32>> {
+        let batch = (*batch).clone();
+        py.allow_threads(|| {
+            super::runtime::with_rayon_threads(num_threads, || {
+                self.v5o_predict_batch_gpu_impl(&batch, batch_size)
+            })
+        })
+    }
+
+    #[pyo3(signature = (batch, batch_size, num_threads=None))]
+    fn v5o_predict_batch_gpu_f32<'py>(
+        &mut self,
+        py: Python<'py>,
+        batch: PyRef<'_, super::NativeV5oReviewBatch>,
+        batch_size: usize,
+        num_threads: Option<usize>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let batch = (*batch).clone();
+        let probabilities = py.allow_threads(|| {
+            super::runtime::with_rayon_threads(num_threads, || {
+                self.v5o_predict_batch_gpu_impl(&batch, batch_size)
+            })
+        })?;
+        Ok(PyBytes::new_bound(py, bytemuck::cast_slice(&probabilities)))
+    }
+
+    #[pyo3(signature = (batch, output, undoable, mode, num_threads=None))]
+    fn v5o_process_batch(
+        &mut self,
+        py: Python<'_>,
+        batch: PyRef<'_, super::NativeV5oReviewBatch>,
+        output: bool,
+        undoable: bool,
+        mode: &str,
+        num_threads: Option<usize>,
+    ) -> PyResult<(Vec<Option<f32>>, u64, Option<i64>, String)> {
+        let batch = (*batch).clone();
+        py.allow_threads(|| {
+            super::runtime::with_rayon_threads(num_threads, || {
+                self.v5o_process_batch_impl(&batch, output, undoable, mode)
+            })
+        })
+    }
+
+    #[pyo3(signature = (reviews, cards, rollover_phase_ms, batch_size, mode, num_threads=None))]
+    fn v5o_rebuild_retained_history(
+        &mut self,
+        py: Python<'_>,
+        reviews: &Bound<'_, PyAny>,
+        cards: &Bound<'_, PyAny>,
+        rollover_phase_ms: &Bound<'_, PyAny>,
+        batch_size: usize,
+        mode: &str,
+        num_threads: Option<usize>,
+    ) -> PyResult<(u64, Option<i64>, String)> {
+        self.require_v5o_rebuild()?;
+        let phase = crate::py_state::parse_exact_i64_value(rollover_phase_ms, "rollover_phase_ms")?;
+        let (catalog, answers) =
+            super::NativeV5oReviewBatch::retained_answers(reviews, cards, phase)?;
+        py.allow_threads(|| {
+            super::runtime::with_rayon_threads(num_threads, || {
+                self.v5o_rebuild_impl(catalog, answers, phase, batch_size, mode)
+            })
+        })
+    }
+
+    #[pyo3(signature = (token, batch, requeue_after_prediction=false, num_threads=None))]
+    fn v5o_live_process_answer(
+        &mut self,
+        py: Python<'_>,
+        token: u64,
+        batch: PyRef<'_, super::NativeV5oReviewBatch>,
+        requeue_after_prediction: bool,
+        num_threads: Option<usize>,
+    ) -> PyResult<(Option<f32>, u64, u64, Option<i64>, String)> {
+        let batch = (*batch).clone();
+        py.allow_threads(|| {
+            super::runtime::with_rayon_threads(num_threads, || {
+                self.v5o_live_process_answer_impl(token, &batch, requeue_after_prediction)
+            })
+        })
+    }
+
+    fn v5o_history_metadata(&self) -> PyResult<(u64, Option<i64>, String)> {
+        if self.rnn.model_version() != crate::weights::ModelVersion::V5o
+            || self.pending_mutation.is_some()
+        {
+            return Err(py_value_error(
+                "V5o history inspection requires a committed V5o runtime",
+            ));
+        }
+        let history = self.v5o_state.as_ref().map_or(
+            crate::v5o::history::HistoryState::default(),
+            crate::v5o::runtime::RuntimeState::history,
+        );
+        Ok((history.count, history.last_review_id, history.hex_digest()))
+    }
+
+    /// Begin one adapter-owned two-phase state mutation.
+    fn begin_mutation(&mut self) -> PyResult<u64> {
+        self.begin_mutation_transaction()
+    }
+
+    /// Publish a prepared mutation after Python result/metadata construction.
+    fn commit_mutation(&mut self, py: Python<'_>, token: u64) -> PyResult<()> {
+        py.allow_threads(|| self.commit_mutation_transaction(token))
+    }
+
+    /// Restore a prepared mutation.  False means it was already committed.
+    fn abort_mutation(&mut self, token: u64) -> PyResult<bool> {
+        self.abort_mutation_transaction(token)
+    }
+
+    /// Best-effort cleanup for interruption while the begin token is crossing
+    /// the binding boundary.
+    fn abort_any_mutation(&mut self) -> PyResult<bool> {
+        let Some(token) = self
+            .pending_mutation
+            .as_ref()
+            .map(|pending| pending.token())
+        else {
+            return Ok(false);
+        };
+        self.abort_mutation_transaction(token)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (candidates, initial_target_timestamp_seconds, initial_target_day_offset, order, mode, batch_size, refresh_limit, num_threads=None, profiling=false, initial_select_limit=2))]
+    #[pyo3(signature = (candidates, initial_target_timestamp_seconds, initial_target_timestamp_ms, initial_target_day_offset, initial_rollover_phase_ms, order, mode, batch_size, refresh_limit, num_threads=None, profiling=false, initial_select_limit=2))]
     fn create_live_prediction_session(
         &mut self,
         py: Python<'_>,
         candidates: &Bound<'_, PyAny>,
-        initial_target_timestamp_seconds: f64,
+        initial_target_timestamp_seconds: Option<f64>,
+        initial_target_timestamp_ms: Option<i64>,
         initial_target_day_offset: f64,
+        initial_rollover_phase_ms: Option<i64>,
         order: &str,
         mode: &str,
         batch_size: usize,
@@ -652,32 +1038,59 @@ impl NativeRuntime {
         profiling: bool,
         initial_select_limit: usize,
     ) -> PyResult<(u64, Py<PyDict>)> {
+        if self.rnn.model_version() == crate::weights::ModelVersion::V5o {
+            if self.pending_mutation.is_some() {
+                return Err(py_value_error(
+                    "V5o Live creation cannot observe a pending mutation",
+                ));
+            }
+        }
         if self.live_session.is_some() || self.pending_live_session.is_some() {
             return Err(py_value_error(
                 "only one live prediction session may be active per runtime",
             ));
         }
-        let seeds = live_candidate_seeds_from_py(candidates)?;
+        let seeds = live_candidate_seeds_from_py(candidates, self.rnn.model_version())?;
         if let Some(scope) = self.loaded_scope.as_ref() {
-            for seed in &seeds {
-                require_loaded_scope(scope, &seed.row)?;
-            }
+            validate_live_seed_scope(scope, &seeds, self.rnn.model_version())?;
         }
+        let target_timestamp = LiveTargetTimestamp::from_api(
+            self.rnn.model_version(),
+            initial_target_timestamp_seconds,
+            initial_target_timestamp_ms,
+            true,
+        )?;
+        if self.rnn.model_version() == crate::weights::ModelVersion::V5o {
+            py.allow_threads(|| self.synchronize_v5o_process_state())?;
+        }
+
         let token = self.next_live_session_token.max(1);
         let mut state = LivePredictionSessionState::new_unranked(
             token,
             &seeds,
-            initial_target_timestamp_seconds,
+            self.rnn.model_version(),
+            target_timestamp,
             initial_target_day_offset,
+            initial_rollover_phase_ms,
             LiveOrder::parse(order)?,
             LivePredictionMode::parse(mode)?,
             batch_size,
             refresh_limit,
             num_threads,
             profiling,
+            LiveModelFeatures {
+                v5o: self.v5o_state.as_ref(),
+            },
         )?;
         let _initial_profile = py.allow_threads(|| {
-            initialize_live_session_predictions(&mut state, &mut self.rnn, &mut self.deterministic)
+            initialize_live_session_predictions(
+                &mut state,
+                &mut self.rnn,
+                &mut self.deterministic,
+                LiveModelFeatures {
+                    v5o: self.v5o_state.as_ref(),
+                },
+            )
         })?;
         // Construct the fallible Python result before committing lifecycle or
         // undo changes. Even an allocation failure must leave the runtime as
@@ -743,19 +1156,51 @@ impl NativeRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (token, target_timestamp_seconds, target_day_offset, select_limit=2, exclude_card_ids=Vec::new(), exclude_refresh_card_ids=Vec::new(), retention_extra=0.0))]
+    fn live_mixed_selection<'py>(
+        &mut self,
+        py: Python<'py>,
+        token: u64,
+        select_limit: usize,
+        exclude_card_ids: Vec<i64>,
+        priority_card_ids: Vec<i64>,
+        random_card_probability: f64,
+        random_seed: u64,
+        selection_index: u64,
+    ) -> PyResult<Py<PyDict>> {
+        let state = self.live_session_mut(token)?;
+        let output = state.mixed_selection_output(
+            select_limit,
+            &exclude_card_ids,
+            &priority_card_ids,
+            random_card_probability,
+            random_seed,
+            selection_index,
+        )?;
+        live_refresh_output_to_pydict(py, output)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (token, target_timestamp_seconds, target_timestamp_ms, target_day_offset, select_limit=2, exclude_card_ids=Vec::new(), exclude_refresh_card_ids=Vec::new(), retention_extra=0.0, rollover_phase_ms=None))]
     fn live_refresh<'py>(
         &mut self,
         py: Python<'py>,
         token: u64,
-        target_timestamp_seconds: f64,
+        target_timestamp_seconds: Option<f64>,
+        target_timestamp_ms: Option<i64>,
         target_day_offset: f64,
         select_limit: usize,
         exclude_card_ids: Vec<i64>,
         exclude_refresh_card_ids: Vec<i64>,
         retention_extra: f64,
+        rollover_phase_ms: Option<i64>,
     ) -> PyResult<Py<PyDict>> {
         self.live_session_ref(token)?;
+        let target_timestamp = LiveTargetTimestamp::from_api(
+            self.rnn.model_version(),
+            target_timestamp_seconds,
+            target_timestamp_ms,
+            false,
+        )?;
         let Self {
             deterministic,
             rnn,
@@ -775,8 +1220,12 @@ impl NativeRuntime {
                 state,
                 rnn,
                 deterministic,
-                target_timestamp_seconds,
+                LiveModelFeatures {
+                    v5o: self.v5o_state.as_ref(),
+                },
+                target_timestamp,
                 target_day_offset,
+                rollover_phase_ms,
                 select_limit,
                 &exclude_card_ids,
                 &exclude_refresh_card_ids,
@@ -790,7 +1239,7 @@ impl NativeRuntime {
         Ok(result)
     }
 
-    #[pyo3(signature = (token, review, requeue_after_prediction=false, num_threads=None, return_curves=true))]
+    #[pyo3(signature = (token, review, requeue_after_prediction=false, num_threads=None, return_curves=true, *, compact_curves=false))]
     fn live_process_answer(
         &mut self,
         py: Python<'_>,
@@ -799,45 +1248,78 @@ impl NativeRuntime {
         requeue_after_prediction: bool,
         num_threads: Option<usize>,
         return_curves: bool,
-    ) -> PyResult<(f64, Option<Tensor2List>, Option<Tensor2List>, u64)> {
+        compact_curves: bool,
+    ) -> PyResult<(f64, Option<PyObject>, Option<PyObject>, u64)> {
+        if self.rnn.model_version() == crate::weights::ModelVersion::V5o {
+            return Err(py_value_error(
+                "V5o Live answers require v5o_live_process_answer",
+            ));
+        }
         if self.undo_limit == 0 {
             return Err(py_value_error(
                 "live process_answer is disabled by undo_limit=0",
             ));
         }
-        let input = review_from_mapping(review, true)?;
+        let deferred = self.mutation_is_deferred()?;
+        super::runtime::validate_num_threads(num_threads)?;
+        let input = { review_from_mapping(review, true)? };
         if let Some(scope) = self.loaded_scope.as_ref() {
             require_loaded_scope(scope, &input)?;
         }
         let slot = self
             .live_session_ref(token)?
             .candidate_slot(input.card_id)?;
-        self.live_session_ref(token)?
-            .validate_answer_update(slot, &input)?;
-        py.allow_threads(|| {
-            synchronize_gpu_process_state_with_state(&mut self.rnn).map_err(py_gpu_error)
-        })?;
+        // V1 reconstructs its candidate clock from compatibility fields and
+        // needs a finite-anchor check. V5o answers use their own exact clock.
+        {
+            self.live_session_ref(token)?
+                .validate_v1_answer_update(slot, &input)?;
+        }
+        {
+            py.allow_threads(|| {
+                synchronize_gpu_process_state_with_state(&mut self.rnn).map_err(py_gpu_error)
+            })?;
+        }
         let live_undo = self.live_session_ref(token)?.begin_answer_undo(slot);
-        let (output, model_undo) = py.allow_threads(|| {
-            undoable_process_input_with_state(
-                &mut self.rnn,
-                &mut self.deterministic,
-                &input,
-                return_curves,
-                num_threads,
-            )
-        })?;
+        let (output, model_undo) = {
+            let (output, undo) = py.allow_threads(|| {
+                undoable_process_input_with_state(
+                    &mut self.rnn,
+                    &mut self.deterministic,
+                    &input,
+                    return_curves,
+                    num_threads,
+                )
+            })?;
+            (output, RuntimeModelUndoFrame::V1(undo))
+        };
         let state = self.live_session_mut(token)?;
         state.apply_answer(slot, &input, requeue_after_prediction);
         let generation = state.generation();
-        self.undo_stack.push_back(RuntimeUndoFrame {
+        let frame = RuntimeUndoFrame {
             model: model_undo,
             live: Some(live_undo),
-        });
-        if self.undo_stack.len() > self.undo_limit {
-            self.undo_stack.pop_front();
+        };
+        if deferred {
+            self.defer_undoable_mutation(frame)?;
+        } else {
+            self.undo_stack.push_back(frame);
+            if self.undo_stack.len() > self.undo_limit {
+                self.undo_stack.pop_front();
+            }
         }
-        Ok((output.0, output.1, output.2, generation))
+        Ok((
+            output.0,
+            output
+                .1
+                .map(|row| curve_to_python(py, row, compact_curves))
+                .transpose()?,
+            output
+                .2
+                .map(|row| curve_to_python(py, row, compact_curves))
+                .transpose()?,
+            generation,
+        ))
     }
 
     fn live_undo_last_process(&mut self, py: Python<'_>, token: u64) -> PyResult<(usize, u64)> {
@@ -868,7 +1350,10 @@ impl NativeRuntime {
             .as_mut()
             .expect("live session checked before undo");
         py.allow_threads(|| {
-            frame.model.restore(&mut self.rnn, &mut self.deterministic);
+            frame
+                .model
+                .restore(&mut self.rnn, &mut self.deterministic, &mut self.v5o_state)
+                .map_err(py_value_error)?;
             state.restore_undo(live_frame)
         })?;
         Ok((
@@ -916,11 +1401,9 @@ impl NativeRuntime {
         candidates: &Bound<'_, PyAny>,
     ) -> PyResult<u64> {
         self.live_session_ref(token)?;
-        let seeds = live_candidate_seeds_from_py(candidates)?;
+        let seeds = live_candidate_seeds_from_py(candidates, self.rnn.model_version())?;
         if let Some(scope) = self.loaded_scope.as_ref() {
-            for seed in &seeds {
-                require_loaded_scope(scope, &seed.row)?;
-            }
+            validate_live_seed_scope(scope, &seeds, self.rnn.model_version())?;
         }
         let (live_session, undo_stack) = (&mut self.live_session, &mut self.undo_stack);
         let state = live_session.as_mut().expect("live session checked above");
@@ -928,7 +1411,13 @@ impl NativeRuntime {
             .back_mut()
             .and_then(|frame| frame.live.as_mut())
             .filter(|frame| frame.session_token == token);
-        state.upsert_candidates(&seeds, undo)
+        state.upsert_candidates(
+            &seeds,
+            LiveModelFeatures {
+                v5o: self.v5o_state.as_ref(),
+            },
+            undo,
+        )
     }
 
     fn live_replace_candidates(
@@ -938,11 +1427,9 @@ impl NativeRuntime {
         candidates: &Bound<'_, PyAny>,
     ) -> PyResult<u64> {
         self.live_session_ref(token)?;
-        let seeds = live_candidate_seeds_from_py(candidates)?;
+        let seeds = live_candidate_seeds_from_py(candidates, self.rnn.model_version())?;
         if let Some(scope) = self.loaded_scope.as_ref() {
-            for seed in &seeds {
-                require_loaded_scope(scope, &seed.row)?;
-            }
+            validate_live_seed_scope(scope, &seeds, self.rnn.model_version())?;
         }
         let Self {
             live_session,
@@ -952,29 +1439,46 @@ impl NativeRuntime {
             ..
         } = self;
         let state = live_session.as_mut().expect("live session checked above");
-        let generation = py
-            .allow_threads(|| replace_live_session_candidates(state, &seeds, rnn, deterministic))?;
+        let generation = py.allow_threads(|| {
+            replace_live_session_candidates(
+                state,
+                &seeds,
+                rnn,
+                deterministic,
+                LiveModelFeatures {
+                    v5o: self.v5o_state.as_ref(),
+                },
+            )
+        })?;
         undo_stack.clear();
         Ok(generation)
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (token, candidates, target_timestamp_seconds, target_day_offset, select_limit=2, exclude_card_ids=Vec::new(), retention_extra=0.0))]
+    #[pyo3(signature = (token, candidates, target_timestamp_seconds, target_timestamp_ms, target_day_offset, select_limit=2, exclude_card_ids=Vec::new(), retention_extra=0.0, rollover_phase_ms=None))]
     fn live_reconcile_candidates<'py>(
         &mut self,
         py: Python<'py>,
         token: u64,
         candidates: &Bound<'_, PyAny>,
-        target_timestamp_seconds: f64,
+        target_timestamp_seconds: Option<f64>,
+        target_timestamp_ms: Option<i64>,
         target_day_offset: f64,
         select_limit: usize,
         exclude_card_ids: Vec<i64>,
         retention_extra: f64,
+        rollover_phase_ms: Option<i64>,
     ) -> PyResult<Py<PyDict>> {
         self.live_session_ref(token)?;
+        let target_timestamp = LiveTargetTimestamp::from_api(
+            self.rnn.model_version(),
+            target_timestamp_seconds,
+            target_timestamp_ms,
+            false,
+        )?;
         let native_total_start = Instant::now();
         let seed_parse_start = Instant::now();
-        let seeds_result = live_candidate_seeds_from_py(candidates);
+        let seeds_result = live_candidate_seeds_from_py(candidates, self.rnn.model_version());
         let seed_parse_ns = seed_parse_start.elapsed().as_nanos();
         let seeds = match seeds_result {
             Ok(seeds) => seeds,
@@ -990,8 +1494,9 @@ impl NativeRuntime {
             }
         };
         let scope_validation_start = Instant::now();
+        let model_version = self.rnn.model_version();
         let scope_result = self.loaded_scope.as_ref().map_or(Ok(()), |scope| {
-            py.allow_threads(|| validate_live_seed_scope(scope, &seeds))
+            py.allow_threads(|| validate_live_seed_scope(scope, &seeds, model_version))
         });
         let scope_validation_ns = scope_validation_start.elapsed().as_nanos();
         if let Err(error) = scope_result {
@@ -1022,8 +1527,12 @@ impl NativeRuntime {
                 &seeds,
                 rnn,
                 deterministic,
-                target_timestamp_seconds,
+                LiveModelFeatures {
+                    v5o: self.v5o_state.as_ref(),
+                },
+                target_timestamp,
                 target_day_offset,
+                rollover_phase_ms,
                 select_limit,
                 &exclude_card_ids,
                 retention_extra,
@@ -1055,20 +1564,28 @@ impl NativeRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (token, card_ids, changed_candidates, target_timestamp_seconds, target_day_offset, select_limit=2, exclude_card_ids=Vec::new(), retention_extra=0.0))]
+    #[pyo3(signature = (token, card_ids, changed_candidates, target_timestamp_seconds, target_timestamp_ms, target_day_offset, select_limit=2, exclude_card_ids=Vec::new(), retention_extra=0.0, rollover_phase_ms=None))]
     fn live_reconcile_membership<'py>(
         &mut self,
         py: Python<'py>,
         token: u64,
         card_ids: &Bound<'_, PyAny>,
         changed_candidates: &Bound<'_, PyAny>,
-        target_timestamp_seconds: f64,
+        target_timestamp_seconds: Option<f64>,
+        target_timestamp_ms: Option<i64>,
         target_day_offset: f64,
         select_limit: usize,
         exclude_card_ids: Vec<i64>,
         retention_extra: f64,
+        rollover_phase_ms: Option<i64>,
     ) -> PyResult<Py<PyDict>> {
         self.live_session_ref(token)?;
+        let target_timestamp = LiveTargetTimestamp::from_api(
+            self.rnn.model_version(),
+            target_timestamp_seconds,
+            target_timestamp_ms,
+            false,
+        )?;
         let native_total_start = Instant::now();
         let card_id_parse_start = Instant::now();
         let card_ids_result = live_card_ids_from_py(card_ids);
@@ -1087,7 +1604,8 @@ impl NativeRuntime {
             }
         };
         let seed_parse_start = Instant::now();
-        let changed_candidates_result = live_candidate_seeds_from_py(changed_candidates);
+        let changed_candidates_result =
+            live_candidate_seeds_from_py(changed_candidates, self.rnn.model_version());
         let seed_parse_ns = seed_parse_start.elapsed().as_nanos();
         let changed_candidates = match changed_candidates_result {
             Ok(changed_candidates) => changed_candidates,
@@ -1103,8 +1621,9 @@ impl NativeRuntime {
             }
         };
         let scope_validation_start = Instant::now();
+        let model_version = self.rnn.model_version();
         let scope_result = self.loaded_scope.as_ref().map_or(Ok(()), |scope| {
-            py.allow_threads(|| validate_live_seed_scope(scope, &changed_candidates))
+            py.allow_threads(|| validate_live_seed_scope(scope, &changed_candidates, model_version))
         });
         let scope_validation_ns = scope_validation_start.elapsed().as_nanos();
         if let Err(error) = scope_result {
@@ -1136,8 +1655,12 @@ impl NativeRuntime {
                 &changed_candidates,
                 rnn,
                 deterministic,
-                target_timestamp_seconds,
+                LiveModelFeatures {
+                    v5o: self.v5o_state.as_ref(),
+                },
+                target_timestamp,
                 target_day_offset,
+                rollover_phase_ms,
                 select_limit,
                 &exclude_card_ids,
                 retention_extra,
@@ -1182,11 +1705,29 @@ impl NativeRuntime {
 
     fn live_set_mode(&mut self, token: u64, mode: &str) -> PyResult<u64> {
         let mode = LivePredictionMode::parse(mode)?;
-        let generation = self.live_session_mut(token)?.set_mode(mode);
+        let generation = self.live_session_mut(token)?.set_mode(mode)?;
         if mode != LivePredictionMode::Gpu {
             self.rnn.invalidate_gpu();
         }
         Ok(generation)
+    }
+
+    /// Private Python-facade seam for an all-or-nothing Live GPU fallback.
+    /// Public mode changes must continue to use `live_set_mode`, which advances
+    /// the stale-work generation. Internal GPU -> CPU -> GPU recovery does not.
+    fn live_set_mode_for_fallback(&mut self, token: u64, mode: &str) -> PyResult<()> {
+        let mode = LivePredictionMode::parse(mode)?;
+        let current = self.live_session_ref(token)?.mode();
+        if current != LivePredictionMode::Gpu && mode != LivePredictionMode::Gpu {
+            return Err(py_value_error(
+                "internal live fallback mode switches must begin or end in GPU mode",
+            ));
+        }
+        self.live_session_mut(token)?.set_mode_for_fallback(mode)?;
+        if mode != LivePredictionMode::Gpu {
+            self.rnn.invalidate_gpu();
+        }
+        Ok(())
     }
 
     fn live_candidate<'py>(
@@ -1321,9 +1862,10 @@ impl NativeRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (card_features, card_id, note_id, deck_id, preset_id, skip, return_curve=true))]
+    #[pyo3(signature = (card_features, card_id, note_id, deck_id, preset_id, skip, return_curve=true, *, compact_curves=false))]
     fn review(
         &mut self,
+        py: Python<'_>,
         card_features: Tensor2List,
         card_id: i64,
         note_id: i64,
@@ -1331,12 +1873,14 @@ impl NativeRuntime {
         preset_id: i64,
         skip: bool,
         return_curve: bool,
-    ) -> PyResult<NativeReviewPyOutput> {
+        compact_curves: bool,
+    ) -> PyResult<(Option<PyObject>, Option<PyObject>, Tensor2List)> {
+        self.rnn.require_v1_model("NativeRuntime.review")?;
         if !skip {
             self.require_no_live_session("review")?;
             self.undo_stack.clear();
         }
-        self.rnn.review(
+        let (ahead, weights, logits) = self.rnn.review(
             card_features,
             card_id,
             note_id,
@@ -1344,66 +1888,97 @@ impl NativeRuntime {
             preset_id,
             skip,
             return_curve,
-        )
+        )?;
+        Ok((
+            ahead
+                .map(|row| curve_to_python(py, row, compact_curves))
+                .transpose()?,
+            weights
+                .map(|row| curve_to_python(py, row, compact_curves))
+                .transpose()?,
+            logits,
+        ))
     }
 
-    #[pyo3(signature = (reviews, return_curves=false, num_threads=None))]
+    #[pyo3(signature = (reviews, return_curves=false, num_threads=None, *, compact_curves=false))]
     fn process_reviews(
         &mut self,
+        py: Python<'_>,
         reviews: &Bound<'_, PyAny>,
         return_curves: bool,
         num_threads: Option<usize>,
-    ) -> PyResult<NativeProcessManyPyOutput> {
+        compact_curves: bool,
+    ) -> PyResult<NativeProcessManyTransportPyOutput> {
         self.require_no_live_session("process_reviews")?;
-        self.undo_stack.clear();
-        process_reviews_with_state(
+
+        let deferred = self.mutation_is_deferred()?;
+        if !deferred {
+            self.undo_stack.clear();
+        }
+        let (output, undo) = process_reviews_with_state_deferred(
             &mut self.rnn,
             &mut self.deterministic,
             reviews,
             return_curves,
             num_threads,
             None,
-        )
+        )?;
+        self.defer_v1_batch_mutation(undo)?;
+        process_output_to_python(py, output, compact_curves)
     }
 
-    #[pyo3(signature = (batch, return_curves=false, num_threads=None))]
+    #[pyo3(signature = (batch, return_curves=false, num_threads=None, *, compact_curves=false))]
     fn process_review_batch(
         &mut self,
+        py: Python<'_>,
         batch: PyRef<'_, NativeReviewBatch>,
         return_curves: bool,
         num_threads: Option<usize>,
-    ) -> PyResult<NativeProcessManyPyOutput> {
+        compact_curves: bool,
+    ) -> PyResult<NativeProcessManyTransportPyOutput> {
+        self.rnn
+            .require_v1_model("NativeRuntime.process_review_batch")?;
         self.require_no_live_session("process_review_batch")?;
         require_loaded_batch_scope(self.loaded_scope.as_ref(), &batch)?;
-        self.undo_stack.clear();
+        let deferred = self.mutation_is_deferred()?;
+        if !deferred {
+            self.undo_stack.clear();
+        }
         let mut profile = None;
-        process_review_inputs_with_state(
+        let (output, undo) = process_review_inputs_with_state_deferred(
             &mut self.rnn,
             &mut self.deterministic,
             batch.inputs(),
             return_curves,
             num_threads,
             &mut profile,
-        )
+        )?;
+        self.defer_v1_batch_mutation(undo)?;
+        process_output_to_python(py, output, compact_curves)
     }
 
-    #[pyo3(signature = (payload, return_curves=false, num_threads=None))]
+    #[pyo3(signature = (payload, return_curves=false, num_threads=None, *, compact_curves=false))]
     fn process_reviews_packed(
         &mut self,
+        py: Python<'_>,
         payload: Vec<u8>,
         return_curves: bool,
         num_threads: Option<usize>,
-    ) -> PyResult<NativeProcessManyPyOutput> {
+        compact_curves: bool,
+    ) -> PyResult<NativeProcessManyTransportPyOutput> {
+        self.rnn
+            .require_v1_model("NativeRuntime.process_reviews_packed")?;
         self.require_no_live_session("process_reviews_packed")?;
         self.undo_stack.clear();
-        process_packed_reviews_with_state(
+        let output = process_packed_reviews_with_state(
             &mut self.rnn,
             &mut self.deterministic,
             &payload,
             return_curves,
             num_threads,
             None,
-        )
+        )?;
+        process_output_to_python(py, output, compact_curves)
     }
 
     #[pyo3(signature = (payload, num_threads=None))]
@@ -1412,6 +1987,8 @@ impl NativeRuntime {
         payload: Vec<u8>,
         num_threads: Option<usize>,
     ) -> PyResult<usize> {
+        self.rnn
+            .require_v1_model("NativeRuntime.build_state_only_packed")?;
         self.require_no_live_session("build_state_only")?;
         self.undo_stack.clear();
         build_state_only_packed_with_state(
@@ -1429,17 +2006,24 @@ impl NativeRuntime {
         batch: PyRef<'_, NativeReviewBatch>,
         num_threads: Option<usize>,
     ) -> PyResult<usize> {
+        self.rnn
+            .require_v1_model("NativeRuntime.build_state_only_batch")?;
         self.require_no_live_session("build_state_only_batch")?;
         require_loaded_batch_scope(self.loaded_scope.as_ref(), &batch)?;
-        self.undo_stack.clear();
+        let deferred = self.mutation_is_deferred()?;
+        if !deferred {
+            self.undo_stack.clear();
+        }
         let mut profile = None;
-        build_state_only_inputs_with_state(
+        let (count, undo) = build_state_only_inputs_with_state_deferred(
             &mut self.rnn,
             &mut self.deterministic,
             batch.inputs(),
             num_threads,
             &mut profile,
-        )
+        )?;
+        self.defer_v1_batch_mutation(undo)?;
+        Ok(count)
     }
 
     #[pyo3(signature = (payload, num_threads=None))]
@@ -1448,6 +2032,8 @@ impl NativeRuntime {
         payload: Vec<u8>,
         num_threads: Option<usize>,
     ) -> PyResult<usize> {
+        self.rnn
+            .require_v1_model("NativeRuntime.build_state_only_pipeline")?;
         self.require_no_live_session("build_state_only")?;
         self.undo_stack.clear();
         build_state_only_pipeline_with_state(
@@ -1465,133 +2051,188 @@ impl NativeRuntime {
         batch: PyRef<'_, NativeReviewBatch>,
         num_threads: Option<usize>,
     ) -> PyResult<usize> {
+        self.rnn
+            .require_v1_model("NativeRuntime.build_state_only_batch_pipeline")?;
         self.require_no_live_session("build_state_only_batch_pipeline")?;
         require_loaded_batch_scope(self.loaded_scope.as_ref(), &batch)?;
-        self.undo_stack.clear();
-        build_state_only_inputs_pipeline_with_state(
+        let deferred = self.mutation_is_deferred()?;
+        if !deferred {
+            self.undo_stack.clear();
+        }
+        let (count, mutation) = build_state_only_inputs_pipeline_with_state_deferred(
             &mut self.rnn,
             &mut self.deterministic,
             batch.inputs(),
             num_threads,
             None,
-        )
+        )?;
+        if deferred {
+            self.defer_v1_state_build_mutation(mutation)?;
+        } else {
+            let mut mutation = mutation;
+            mutation.commit(&mut self.rnn);
+        }
+        Ok(count)
     }
 
-    #[pyo3(signature = (payload, return_curves=false, num_threads=None))]
+    #[pyo3(signature = (payload, return_curves=false, num_threads=None, *, compact_curves=false))]
     fn process_reviews_bulk_reference(
         &mut self,
+        py: Python<'_>,
         payload: Vec<u8>,
         return_curves: bool,
         num_threads: Option<usize>,
-    ) -> PyResult<NativeProcessManyPyOutput> {
+        compact_curves: bool,
+    ) -> PyResult<NativeProcessManyTransportPyOutput> {
+        self.rnn
+            .require_v1_model("NativeRuntime.process_reviews_bulk_reference")?;
         self.require_no_live_session("process_reviews_bulk_reference")?;
         self.undo_stack.clear();
-        process_reviews_bulk_reference_with_state(
+        let output = process_reviews_bulk_reference_with_state(
             &mut self.rnn,
             &mut self.deterministic,
             &payload,
             return_curves,
             num_threads,
             None,
-        )
+        )?;
+        process_output_to_python(py, output, compact_curves)
     }
 
-    #[pyo3(signature = (batch, return_curves=false, num_threads=None))]
+    #[pyo3(signature = (batch, return_curves=false, num_threads=None, *, compact_curves=false))]
     fn process_review_batch_bulk_reference(
         &mut self,
+        py: Python<'_>,
         batch: PyRef<'_, NativeReviewBatch>,
         return_curves: bool,
         num_threads: Option<usize>,
-    ) -> PyResult<NativeProcessManyPyOutput> {
+        compact_curves: bool,
+    ) -> PyResult<NativeProcessManyTransportPyOutput> {
+        self.rnn
+            .require_v1_model("NativeRuntime.process_review_batch_bulk_reference")?;
         self.require_no_live_session("process_review_batch_bulk_reference")?;
         require_loaded_batch_scope(self.loaded_scope.as_ref(), &batch)?;
         self.undo_stack.clear();
         let payload = batch.to_packed_payload();
-        process_reviews_bulk_reference_with_state(
+        let output = process_reviews_bulk_reference_with_state(
             &mut self.rnn,
             &mut self.deterministic,
             &payload,
             return_curves,
             num_threads,
             None,
-        )
+        )?;
+        process_output_to_python(py, output, compact_curves)
     }
 
-    #[pyo3(signature = (payload, return_curves=false, num_threads=None))]
+    #[pyo3(signature = (payload, return_curves=false, num_threads=None, *, compact_curves=false))]
     fn process_reviews_bulk_layered(
         &mut self,
+        py: Python<'_>,
         payload: Vec<u8>,
         return_curves: bool,
         num_threads: Option<usize>,
-    ) -> PyResult<NativeProcessManyPyOutput> {
+        compact_curves: bool,
+    ) -> PyResult<NativeProcessManyTransportPyOutput> {
+        self.rnn
+            .require_v1_model("NativeRuntime.process_reviews_bulk_layered")?;
         self.require_no_live_session("process_reviews_bulk_layered")?;
         self.undo_stack.clear();
-        process_reviews_bulk_layered_with_state(
+        let output = process_reviews_bulk_layered_with_state(
             &mut self.rnn,
             &mut self.deterministic,
             &payload,
             return_curves,
             num_threads,
             None,
-        )
+        )?;
+        process_output_to_python(py, output, compact_curves)
     }
 
-    #[pyo3(signature = (batch, return_curves=false, num_threads=None))]
+    #[pyo3(signature = (batch, return_curves=false, num_threads=None, *, compact_curves=false))]
     fn process_review_batch_bulk_layered(
         &mut self,
+        py: Python<'_>,
         batch: PyRef<'_, NativeReviewBatch>,
         return_curves: bool,
         num_threads: Option<usize>,
-    ) -> PyResult<NativeProcessManyPyOutput> {
+        compact_curves: bool,
+    ) -> PyResult<NativeProcessManyTransportPyOutput> {
+        self.rnn
+            .require_v1_model("NativeRuntime.process_review_batch_bulk_layered")?;
         self.require_no_live_session("process_review_batch_bulk_layered")?;
         require_loaded_batch_scope(self.loaded_scope.as_ref(), &batch)?;
-        self.undo_stack.clear();
+        let deferred = self.mutation_is_deferred()?;
+        if !deferred {
+            self.undo_stack.clear();
+        }
         let payload = batch.to_packed_payload();
-        process_reviews_bulk_layered_with_state(
+        let (output, undo) = process_reviews_bulk_layered_with_state_deferred(
             &mut self.rnn,
             &mut self.deterministic,
             &payload,
             return_curves,
             num_threads,
             None,
-        )
+        )?;
+        self.defer_v1_batch_mutation(undo)?;
+        process_output_to_python(py, output, compact_curves)
     }
 
-    #[pyo3(signature = (payload, return_curves=false, num_threads=None))]
+    #[pyo3(signature = (payload, return_curves=false, num_threads=None, *, compact_curves=false))]
     fn process_reviews_pipeline(
         &mut self,
+        py: Python<'_>,
         payload: Vec<u8>,
         return_curves: bool,
         num_threads: Option<usize>,
-    ) -> PyResult<NativeProcessManyPyOutput> {
+        compact_curves: bool,
+    ) -> PyResult<NativeProcessManyTransportPyOutput> {
+        self.rnn
+            .require_v1_model("NativeRuntime.process_reviews_pipeline")?;
         self.require_no_live_session("process_reviews_pipeline")?;
         self.undo_stack.clear();
-        process_reviews_pipeline_with_state(
+        let output = process_reviews_pipeline_with_state(
             &mut self.rnn,
             &mut self.deterministic,
             &payload,
             return_curves,
             num_threads,
-        )
+        )?;
+        process_output_to_python(py, output, compact_curves)
     }
 
-    #[pyo3(signature = (batch, return_curves=false, num_threads=None))]
+    #[pyo3(signature = (batch, return_curves=false, num_threads=None, *, compact_curves=false))]
     fn process_review_batch_pipeline(
         &mut self,
+        py: Python<'_>,
         batch: PyRef<'_, NativeReviewBatch>,
         return_curves: bool,
         num_threads: Option<usize>,
-    ) -> PyResult<NativeProcessManyPyOutput> {
+        compact_curves: bool,
+    ) -> PyResult<NativeProcessManyTransportPyOutput> {
+        self.rnn
+            .require_v1_model("NativeRuntime.process_review_batch_pipeline")?;
         self.require_no_live_session("process_review_batch_pipeline")?;
         require_loaded_batch_scope(self.loaded_scope.as_ref(), &batch)?;
-        self.undo_stack.clear();
-        process_review_inputs_pipeline_with_state(
+        let deferred = self.mutation_is_deferred()?;
+        if !deferred {
+            self.undo_stack.clear();
+        }
+        let (output, mutation) = process_review_inputs_pipeline_with_state_deferred(
             &mut self.rnn,
             &mut self.deterministic,
             batch.inputs(),
             return_curves,
             num_threads,
-        )
+        )?;
+        if deferred {
+            self.defer_v1_pipeline_mutation(mutation)?;
+        } else {
+            let mut mutation = mutation;
+            mutation.commit(&mut self.rnn);
+        }
+        process_output_to_python(py, output, compact_curves)
     }
 
     #[pyo3(signature = (payload, return_curves=false, num_threads=None, defer_cpu_state=false))]
@@ -1603,6 +2244,8 @@ impl NativeRuntime {
         num_threads: Option<usize>,
         defer_cpu_state: bool,
     ) -> PyResult<NativeGpuScanPyOutput> {
+        self.rnn
+            .require_v1_model("NativeRuntime.process_reviews_gpu_scan")?;
         self.require_no_live_session("process_reviews_gpu_scan")?;
         self.undo_stack.clear();
         self.gpu_process_committed_rows = 0;
@@ -1635,8 +2278,13 @@ impl NativeRuntime {
         defer_cpu_state: bool,
         fully_resident_state: bool,
     ) -> PyResult<NativeGpuScanPyOutput> {
+        self.rnn
+            .require_v1_model("NativeRuntime.process_review_batch_gpu_scan")?;
         self.require_no_live_session("process_review_batch_gpu_scan")?;
-        self.undo_stack.clear();
+        let deferred = self.mutation_is_deferred()?;
+        if !deferred {
+            self.undo_stack.clear();
+        }
         self.gpu_process_committed_rows = 0;
         self.gpu_process_output = (
             Vec::new(),
@@ -1644,7 +2292,7 @@ impl NativeRuntime {
             return_curves.then(Vec::new),
         );
         require_loaded_batch_scope(self.loaded_scope.as_ref(), &batch)?;
-        process_review_inputs_gpu_scan_with_state(
+        let execution = process_review_inputs_gpu_scan_with_state(
             &mut self.rnn,
             &mut self.deterministic,
             batch.inputs(),
@@ -1654,7 +2302,21 @@ impl NativeRuntime {
             fully_resident_state,
             &mut self.gpu_process_committed_rows,
             &mut self.gpu_process_output,
-        )?;
+        );
+        if deferred && self.gpu_process_committed_rows != 0 {
+            self.defer_committed_v1_gpu_mutation()?;
+        }
+        execution?;
+        if deferred {
+            let probabilities = self.gpu_process_output.0.clone();
+            let ahead = self.gpu_process_output.1.as_ref().map(|values| {
+                PyBytes::new_bound(py, bytemuck::cast_slice(values.as_slice())).unbind()
+            });
+            let weights = self.gpu_process_output.2.as_ref().map(|values| {
+                PyBytes::new_bound(py, bytemuck::cast_slice(values.as_slice())).unbind()
+            });
+            return Ok((probabilities, ahead, weights));
+        }
         let (probabilities, ahead, weights) =
             std::mem::replace(&mut self.gpu_process_output, (Vec::new(), None, None));
         let ahead =
@@ -1672,12 +2334,17 @@ impl NativeRuntime {
         defer_cpu_state: bool,
         fully_resident_state: bool,
     ) -> PyResult<usize> {
+        self.rnn
+            .require_v1_model("NativeRuntime.build_state_only_batch_gpu_scan")?;
         self.require_no_live_session("build_state_only_batch_gpu_scan")?;
-        self.undo_stack.clear();
+        let deferred = self.mutation_is_deferred()?;
+        if !deferred {
+            self.undo_stack.clear();
+        }
         self.gpu_process_committed_rows = 0;
         self.gpu_process_output = (Vec::new(), None, None);
         require_loaded_batch_scope(self.loaded_scope.as_ref(), &batch)?;
-        build_state_only_review_inputs_gpu_scan_with_state(
+        let execution = build_state_only_review_inputs_gpu_scan_with_state(
             &mut self.rnn,
             &mut self.deterministic,
             batch.inputs(),
@@ -1685,14 +2352,20 @@ impl NativeRuntime {
             defer_cpu_state,
             fully_resident_state,
             &mut self.gpu_process_committed_rows,
-        )?;
+        );
+        if deferred && self.gpu_process_committed_rows != 0 {
+            self.defer_committed_v1_gpu_mutation()?;
+        }
+        execution?;
         Ok(self.gpu_process_committed_rows)
     }
 
     fn take_gpu_process_progress<'py>(
         &mut self,
         py: Python<'py>,
-    ) -> NativeGpuProcessProgressPyOutput {
+    ) -> PyResult<NativeGpuProcessProgressPyOutput> {
+        self.rnn
+            .require_v1_model("NativeRuntime.take_gpu_process_progress")?;
         let committed_rows = std::mem::take(&mut self.gpu_process_committed_rows);
         let (probabilities, ahead, weights) =
             std::mem::replace(&mut self.gpu_process_output, (Vec::new(), None, None));
@@ -1700,25 +2373,32 @@ impl NativeRuntime {
             ahead.map(|values| PyBytes::new_bound(py, bytemuck::cast_slice(&values)).unbind());
         let weights =
             weights.map(|values| PyBytes::new_bound(py, bytemuck::cast_slice(&values)).unbind());
-        (committed_rows, probabilities, ahead, weights)
+        Ok((committed_rows, probabilities, ahead, weights))
     }
 
-    fn take_gpu_process_committed_rows(&mut self) -> usize {
-        std::mem::take(&mut self.gpu_process_committed_rows)
+    fn take_gpu_process_committed_rows(&mut self) -> PyResult<usize> {
+        self.rnn
+            .require_v1_model("NativeRuntime.take_gpu_process_committed_rows")?;
+        Ok(std::mem::take(&mut self.gpu_process_committed_rows))
     }
 
     fn synchronize_gpu_process_state(&mut self) -> PyResult<u128> {
+        if self.rnn.model_version() == crate::weights::ModelVersion::V5o {
+            return self.synchronize_v5o_process_state();
+        }
         synchronize_gpu_process_state_with_state(&mut self.rnn).map_err(py_gpu_error)
     }
 
-    #[pyo3(signature = (reviews, return_curves=false, num_threads=None))]
+    #[pyo3(signature = (reviews, return_curves=false, num_threads=None, *, compact_curves=false))]
     fn process_reviews_profiled<'py>(
         &mut self,
         py: Python<'py>,
         reviews: &Bound<'_, PyAny>,
         return_curves: bool,
         num_threads: Option<usize>,
+        compact_curves: bool,
     ) -> PyResult<NativeProcessManyProfiledPyOutput> {
+        self.rnn.require_v1_model("V1 process_many profiling")?;
         self.require_no_live_session("process_reviews_profiled")?;
         self.undo_stack.clear();
         let total_start = ProfileTimer::start(true);
@@ -1734,20 +2414,27 @@ impl NativeRuntime {
         profile.total_ns = total_start.elapsed_ns();
         Ok((
             prediction_probabilities,
-            curve_ahead_logits,
-            curve_w,
+            curve_ahead_logits
+                .map(|rows| curve_rows_to_python(py, rows, compact_curves))
+                .transpose()?,
+            curve_w
+                .map(|rows| curve_rows_to_python(py, rows, compact_curves))
+                .transpose()?,
             profile.to_pydict(py)?,
         ))
     }
 
-    #[pyo3(signature = (payload, return_curves=false, num_threads=None))]
+    #[pyo3(signature = (payload, return_curves=false, num_threads=None, *, compact_curves=false))]
     fn process_reviews_packed_profiled<'py>(
         &mut self,
         py: Python<'py>,
         payload: Vec<u8>,
         return_curves: bool,
         num_threads: Option<usize>,
+        compact_curves: bool,
     ) -> PyResult<NativeProcessManyProfiledPyOutput> {
+        self.rnn
+            .require_v1_model("V1 packed process_many profiling")?;
         self.require_no_live_session("process_reviews_packed_profiled")?;
         self.undo_stack.clear();
         let total_start = ProfileTimer::start(true);
@@ -1764,8 +2451,12 @@ impl NativeRuntime {
         profile.total_ns = total_start.elapsed_ns();
         Ok((
             prediction_probabilities,
-            curve_ahead_logits,
-            curve_w,
+            curve_ahead_logits
+                .map(|rows| curve_rows_to_python(py, rows, compact_curves))
+                .transpose()?,
+            curve_w
+                .map(|rows| curve_rows_to_python(py, rows, compact_curves))
+                .transpose()?,
             profile.to_pydict(py)?,
         ))
     }
@@ -1777,6 +2468,7 @@ impl NativeRuntime {
         payload: Vec<u8>,
         num_threads: Option<usize>,
     ) -> PyResult<NativeStateOnlyProfiledPyOutput> {
+        self.rnn.require_v1_model("V1 build_state_only profiling")?;
         self.require_no_live_session("build_state_only_packed_profiled")?;
         self.undo_stack.clear();
         let total_start = ProfileTimer::start(true);
@@ -1808,6 +2500,8 @@ impl NativeRuntime {
         payload: Vec<u8>,
         num_threads: Option<usize>,
     ) -> PyResult<NativeStateOnlyProfiledPyOutput> {
+        self.rnn
+            .require_v1_model("V1 Fast build_state_only profiling")?;
         self.require_no_live_session("build_state_only_pipeline_profiled")?;
         self.undo_stack.clear();
         let mut profile = StateBuildProfile::default();
@@ -1821,14 +2515,17 @@ impl NativeRuntime {
         Ok((processed_count, profile.to_pydict(py)?))
     }
 
-    #[pyo3(signature = (payload, return_curves=false, num_threads=None))]
+    #[pyo3(signature = (payload, return_curves=false, num_threads=None, *, compact_curves=false))]
     fn process_reviews_bulk_reference_profiled<'py>(
         &mut self,
         py: Python<'py>,
         payload: Vec<u8>,
         return_curves: bool,
         num_threads: Option<usize>,
+        compact_curves: bool,
     ) -> PyResult<NativeProcessManyProfiledPyOutput> {
+        self.rnn
+            .require_v1_model("V1 bulk process_many profiling")?;
         self.require_no_live_session("process_reviews_bulk_reference_profiled")?;
         self.undo_stack.clear();
         let total_start = ProfileTimer::start(true);
@@ -1845,20 +2542,27 @@ impl NativeRuntime {
         profile.total_ns = total_start.elapsed_ns();
         Ok((
             prediction_probabilities,
-            curve_ahead_logits,
-            curve_w,
+            curve_ahead_logits
+                .map(|rows| curve_rows_to_python(py, rows, compact_curves))
+                .transpose()?,
+            curve_w
+                .map(|rows| curve_rows_to_python(py, rows, compact_curves))
+                .transpose()?,
             profile.to_pydict(py)?,
         ))
     }
 
-    #[pyo3(signature = (payload, return_curves=false, num_threads=None))]
+    #[pyo3(signature = (payload, return_curves=false, num_threads=None, *, compact_curves=false))]
     fn process_reviews_bulk_layered_profiled<'py>(
         &mut self,
         py: Python<'py>,
         payload: Vec<u8>,
         return_curves: bool,
         num_threads: Option<usize>,
+        compact_curves: bool,
     ) -> PyResult<NativeProcessManyProfiledPyOutput> {
+        self.rnn
+            .require_v1_model("V1 layered process_many profiling")?;
         self.require_no_live_session("process_reviews_bulk_layered_profiled")?;
         self.undo_stack.clear();
         let total_start = ProfileTimer::start(true);
@@ -1875,8 +2579,12 @@ impl NativeRuntime {
         profile.total_ns = total_start.elapsed_ns();
         Ok((
             prediction_probabilities,
-            curve_ahead_logits,
-            curve_w,
+            curve_ahead_logits
+                .map(|rows| curve_rows_to_python(py, rows, compact_curves))
+                .transpose()?,
+            curve_w
+                .map(|rows| curve_rows_to_python(py, rows, compact_curves))
+                .transpose()?,
             profile.to_pydict(py)?,
         ))
     }
@@ -1886,6 +2594,8 @@ impl NativeRuntime {
         py: Python<'py>,
         payload: Vec<u8>,
     ) -> PyResult<Py<PyDict>> {
+        self.rnn
+            .require_v1_model("V1 bulk feature-prepass diagnostics")?;
         let (prepass, deterministic) =
             process_reviews_bulk_feature_prepass_debug(&self.deterministic, &payload)?;
         let dict = PyDict::new_bound(py);
@@ -1913,6 +2623,8 @@ impl NativeRuntime {
         py: Python<'py>,
         payload: Vec<u8>,
     ) -> PyResult<Py<PyDict>> {
+        self.rnn
+            .require_v1_model("V1 bulk stream-plan diagnostics")?;
         let (prepass, stream_plan, deterministic) =
             process_reviews_bulk_stream_plan_debug(&self.rnn, &self.deterministic, &payload)?;
         let dict = PyDict::new_bound(py);
@@ -1935,6 +2647,8 @@ impl NativeRuntime {
         py: Python<'py>,
         review: &Bound<'_, PyMapping>,
     ) -> PyResult<Py<PyDict>> {
+        self.rnn
+            .require_v1_model("V1 process feature-step diagnostics")?;
         self.require_no_live_session("process_review_feature_step_debug")?;
         let input = review_from_mapping(review, true)?;
         let mut profile = None;
@@ -1956,6 +2670,7 @@ impl NativeRuntime {
         num_threads: Option<usize>,
         lightning: bool,
     ) -> PyResult<NativePredictManyProfiledPyOutput> {
+        self.rnn.require_v1_model("V1 predict_many profiling")?;
         let total_start = ProfileTimer::start(true);
         let mut profile = RuntimeProfile::default();
         let prediction_probabilities = predict_reviews_with_state(
@@ -1979,6 +2694,8 @@ impl NativeRuntime {
         batch_size: usize,
         num_threads: Option<usize>,
     ) -> PyResult<NativePredictManyProfiledPyOutput> {
+        self.rnn
+            .require_v1_model("V1 Fast predict_many caller profiling")?;
         let mut inputs = Vec::new();
         let parse_start = Instant::now();
         for review in reviews.iter()? {
@@ -2010,6 +2727,8 @@ impl NativeRuntime {
         batch_size: usize,
         num_threads: Option<usize>,
     ) -> PyResult<NativePredictManyProfiledPyOutput> {
+        self.rnn
+            .require_v1_model("V1 Fast prediction-batch caller profiling")?;
         let batch = batch.clone();
         let (prediction_probabilities, profile) = py.allow_threads(|| {
             profile_prediction_batch_fast(
@@ -2032,6 +2751,8 @@ impl NativeRuntime {
         batch_size: usize,
         num_threads: Option<usize>,
     ) -> PyResult<NativePredictManyListTransportProfiledPyOutput> {
+        self.rnn
+            .require_v1_model("V1 Fast list-transport profiling")?;
         let batch = batch.clone();
         let (prediction_probabilities, profile) = py.allow_threads(|| {
             profile_prediction_batch_fast(
@@ -2062,6 +2783,8 @@ impl NativeRuntime {
         batch_size: usize,
         num_threads: Option<usize>,
     ) -> PyResult<NativePredictManyF32TransportProfiledPyOutput> {
+        self.rnn
+            .require_v1_model("V1 Fast f32-transport profiling")?;
         let batch = batch.clone();
         let (prediction_probabilities, profile) = py.allow_threads(|| {
             profile_prediction_batch_fast(
@@ -2112,6 +2835,8 @@ impl NativeRuntime {
         num_threads: Option<usize>,
         lightning: bool,
     ) -> PyResult<Vec<f64>> {
+        self.rnn
+            .require_v1_model("NativeRuntime.predict_review_batch")?;
         let batch = batch.clone();
         py.allow_threads(|| {
             predict_prediction_batch_cpu(
@@ -2134,6 +2859,8 @@ impl NativeRuntime {
         batch_size: usize,
         num_threads: Option<usize>,
     ) -> PyResult<Bound<'py, PyBytes>> {
+        self.rnn
+            .require_v1_model("NativeRuntime.predict_reviews_fast_f32")?;
         let predictions = predict_reviews_with_state(
             &mut self.rnn,
             &mut self.deterministic,
@@ -2154,6 +2881,8 @@ impl NativeRuntime {
         batch_size: usize,
         num_threads: Option<usize>,
     ) -> PyResult<Bound<'py, PyBytes>> {
+        self.rnn
+            .require_v1_model("NativeRuntime.predict_review_batch_fast_f32")?;
         let batch = batch.clone();
         let predictions = py.allow_threads(|| {
             predict_prediction_batch_cpu(
@@ -2177,6 +2906,8 @@ impl NativeRuntime {
         batch_size: usize,
         num_threads: Option<usize>,
     ) -> PyResult<Bound<'py, PyList>> {
+        self.rnn
+            .require_v1_model("NativeRuntime.predict_reviews_gpu")?;
         let binding_start = Instant::now();
         synchronize_gpu_process_state_with_state(&mut self.rnn).map_err(py_gpu_error)?;
         self.rnn.release_gpu_process_cache();
@@ -2204,6 +2935,8 @@ impl NativeRuntime {
         batch_size: usize,
         num_threads: Option<usize>,
     ) -> PyResult<Bound<'py, PyBytes>> {
+        self.rnn
+            .require_v1_model("NativeRuntime.predict_reviews_gpu_f32")?;
         let binding_start = Instant::now();
         synchronize_gpu_process_state_with_state(&mut self.rnn).map_err(py_gpu_error)?;
         self.rnn.release_gpu_process_cache();
@@ -2231,6 +2964,8 @@ impl NativeRuntime {
         batch_size: usize,
         num_threads: Option<usize>,
     ) -> PyResult<Bound<'py, PyList>> {
+        self.rnn
+            .require_v1_model("NativeRuntime.predict_review_batch_gpu")?;
         let binding_start = Instant::now();
         synchronize_gpu_process_state_with_state(&mut self.rnn).map_err(py_gpu_error)?;
         self.rnn.release_gpu_process_cache();
@@ -2262,6 +2997,8 @@ impl NativeRuntime {
         batch_size: usize,
         num_threads: Option<usize>,
     ) -> PyResult<Bound<'py, PyBytes>> {
+        self.rnn
+            .require_v1_model("NativeRuntime.predict_review_batch_gpu_f32")?;
         let binding_start = Instant::now();
         synchronize_gpu_process_state_with_state(&mut self.rnn).map_err(py_gpu_error)?;
         self.rnn.release_gpu_process_cache();
@@ -2294,34 +3031,70 @@ impl NativeRuntime {
         predict_probability_with_state(&mut self.rnn, &mut self.deterministic, review, num_threads)
     }
 
-    #[pyo3(signature = (review, return_curves=true, num_threads=None))]
+    #[pyo3(signature = (review, return_curves=true, num_threads=None, *, compact_curves=false))]
     fn undoable_process_review(
         &mut self,
+        py: Python<'_>,
         review: &Bound<'_, PyMapping>,
         return_curves: bool,
         num_threads: Option<usize>,
-    ) -> PyResult<(f64, Option<Tensor2List>, Option<Tensor2List>)> {
+        compact_curves: bool,
+    ) -> PyResult<(f64, Option<PyObject>, Option<PyObject>)> {
         self.require_no_live_session("undoable_process_review")?;
-        super::runtime::undoable_process_review_with_state(
+        let deferred = self.mutation_is_deferred()?;
+
+        super::runtime::validate_num_threads(num_threads)?;
+        if self.undo_limit == 0 {
+            return Err(py_value_error(
+                "undoable_process is disabled by undo_limit=0",
+            ));
+        }
+        let input = review_from_mapping(review, true)?;
+        if let Some(scope) = self.loaded_scope.as_ref() {
+            require_loaded_scope(scope, &input)?;
+        }
+        let (output, frame) = undoable_process_input_with_state(
             &mut self.rnn,
             &mut self.deterministic,
-            &mut self.undo_stack,
-            self.undo_limit,
-            review,
+            &input,
             return_curves,
             num_threads,
-        )
+        )?;
+        let frame = RuntimeUndoFrame::model_only(frame);
+        if deferred {
+            self.defer_undoable_mutation(frame)?;
+        } else {
+            self.undo_stack.push_back(frame);
+            if self.undo_stack.len() > self.undo_limit {
+                self.undo_stack.pop_front();
+            }
+        }
+        Ok((
+            output.0,
+            output
+                .1
+                .map(|row| curve_to_python(py, row, compact_curves))
+                .transpose()?,
+            output
+                .2
+                .map(|row| curve_to_python(py, row, compact_curves))
+                .transpose()?,
+        ))
     }
 
     fn undo_last_process(&mut self) -> PyResult<usize> {
         self.require_no_live_session("undo_last_process")?;
+        if self.pending_mutation.is_some() {
+            return Err(py_value_error("cannot undo a pending native mutation"));
+        }
         let undo_frame = self
             .undo_stack
             .pop_back()
             .ok_or_else(|| py_value_error("no undoable process is available"))?;
         undo_frame
             .model
-            .restore(&mut self.rnn, &mut self.deterministic);
+            .restore(&mut self.rnn, &mut self.deterministic, &mut self.v5o_state)
+            .map_err(py_value_error)?;
         Ok(self.undo_stack.len())
     }
 
@@ -2336,6 +3109,7 @@ impl NativeRuntime {
     }
 
     fn warm_predict_path(&mut self) -> PyResult<()> {
+        self.rnn.require_v1_model("V1 prediction-path warmup")?;
         self.rnn.warm_predict_path().map_err(py_value_error)
     }
 
@@ -2343,7 +3117,29 @@ impl NativeRuntime {
         warm_rayon_pool(num_threads)
     }
 
+    fn v5o_cpu_kernel(&self) -> PyResult<&'static str> {
+        if self.rnn.model_version() != crate::weights::ModelVersion::V5o {
+            return Err(py_value_error(
+                "v5o_cpu_kernel is available only for a V5o model",
+            ));
+        }
+        Ok(super::binary_cpu::binary_cpu_kernel_name(
+            super::binary_cpu::selected_binary_cpu_kernel(),
+        ))
+    }
+
     fn initialize_gpu<'py>(&mut self, py: Python<'py>) -> PyResult<Py<PyDict>> {
+        if self.rnn.model_version() == crate::weights::ModelVersion::V5o {
+            self.rnn
+                .ensure_v5o_gpu()
+                .map_err(py_gpu_unavailable_error)?;
+            return self
+                .rnn
+                .v5o_gpu_profile(py)?
+                .ok_or_else(|| py_value_error("V5o GPU executor did not initialize"));
+        }
+
+        self.rnn.require_v1_model("initialize_gpu")?;
         synchronize_gpu_process_state_with_state(&mut self.rnn).map_err(py_gpu_error)?;
         self.rnn.release_gpu_process_cache();
         self.rnn.ensure_gpu().map_err(py_gpu_unavailable_error)?;
@@ -2353,10 +3149,27 @@ impl NativeRuntime {
     }
 
     fn gpu_profile<'py>(&self, py: Python<'py>) -> PyResult<Option<Py<PyDict>>> {
+        if self.rnn.model_version() == crate::weights::ModelVersion::V5o {
+            return self.rnn.v5o_gpu_profile(py);
+        }
+
+        self.rnn.require_v1_model("GPU prediction profiling")?;
         self.rnn.gpu_profile_pydict(py)
     }
 
     fn initialize_gpu_process<'py>(&mut self, py: Python<'py>) -> PyResult<Py<PyDict>> {
+        if self.rnn.model_version() == crate::weights::ModelVersion::V5o {
+            let profile = self.initialize_gpu(py)?;
+            self.rnn
+                .v5o_gpu
+                .as_ref()
+                .expect("initialized V5o GPU")
+                .require_process_capability()
+                .map_err(py_gpu_unavailable_error)?;
+            return Ok(profile);
+        }
+
+        self.rnn.require_v1_model("initialize_gpu_process")?;
         self.rnn
             .ensure_gpu_process_scan()
             .map_err(py_gpu_unavailable_error)?;
@@ -2366,15 +3179,35 @@ impl NativeRuntime {
     }
 
     fn gpu_process_profile<'py>(&self, py: Python<'py>) -> PyResult<Option<Py<PyDict>>> {
+        if self.rnn.model_version() == crate::weights::ModelVersion::V5o {
+            return self.rnn.v5o_gpu_profile(py);
+        }
+
+        self.rnn.require_v1_model("GPU process profiling")?;
         self.rnn.gpu_process_profile_pydict(py)
     }
 
     fn synchronize_gpu(&mut self) -> PyResult<u128> {
+        if self.rnn.model_version() == crate::weights::ModelVersion::V5o {
+            let process_ns = self.synchronize_v5o_process_state()?;
+            return self
+                .rnn
+                .v5o_gpu
+                .as_ref()
+                .map_or(Ok(0), |gpu| gpu.synchronize())
+                .map(|value| value + process_ns)
+                .map_err(py_gpu_error);
+        }
+
         self.rnn.synchronize_gpu().map_err(py_gpu_error)
     }
 
-    fn release_gpu(&mut self) -> bool {
-        self.rnn.release_gpu()
+    fn release_gpu(&mut self) -> PyResult<bool> {
+        if self.rnn.model_version() == crate::weights::ModelVersion::V5o {
+            self.synchronize_v5o_process_state()?;
+        }
+
+        Ok(self.rnn.release_gpu())
     }
 
     fn prepare_predict<'py>(
@@ -2382,6 +3215,7 @@ impl NativeRuntime {
         py: Python<'py>,
         review: &Bound<'py, PyMapping>,
     ) -> PyResult<Py<PyDict>> {
+        self.rnn.require_v1_model("prepare_predict")?;
         let input = review_from_mapping(review, false)?;
         row_to_pydict(py, &self.deterministic.prepare_predict_row(&input))
     }
@@ -2391,6 +3225,7 @@ impl NativeRuntime {
         py: Python<'py>,
         review: &Bound<'py, PyMapping>,
     ) -> PyResult<Py<PyDict>> {
+        self.rnn.require_v1_model("prepare_process")?;
         let input = review_from_mapping(review, true)?;
         let row = self
             .deterministic
@@ -2400,6 +3235,7 @@ impl NativeRuntime {
     }
 
     fn record_processed(&mut self, row: &Bound<'_, PyMapping>) -> PyResult<()> {
+        self.rnn.require_v1_model("record_processed")?;
         self.require_no_live_session("record_processed")?;
         self.undo_stack.clear();
         let prepared = prepared_record_fields_from_mapping(row)?;
@@ -2414,6 +3250,7 @@ impl NativeRuntime {
         row: &Bound<'_, PyMapping>,
         mutate_id_encodings: bool,
     ) -> PyResult<Vec<f32>> {
+        self.rnn.require_v1_model("feature_vector")?;
         if mutate_id_encodings {
             self.require_no_live_session("feature_vector(mutate_id_encodings=True)")?;
         }
@@ -2424,6 +3261,7 @@ impl NativeRuntime {
     }
 
     fn process_feature_vector(&mut self, row: &Bound<'_, PyMapping>) -> PyResult<Vec<f32>> {
+        self.rnn.require_v1_model("process_feature_vector")?;
         self.require_no_live_session("process_feature_vector")?;
         let prepared = prepared_feature_fields_from_mapping(row)?;
         self.deterministic
@@ -2432,6 +3270,7 @@ impl NativeRuntime {
     }
 
     fn predict_feature_vector(&mut self, row: &Bound<'_, PyMapping>) -> PyResult<Vec<f32>> {
+        self.rnn.require_v1_model("predict_feature_vector")?;
         let prepared = prepared_feature_fields_from_mapping(row)?;
         self.deterministic
             .predict_feature_vector(&prepared)
@@ -2440,6 +3279,7 @@ impl NativeRuntime {
 
     #[pyo3(signature = (row, skip))]
     fn skip_needs_rng_restore(&self, row: &Bound<'_, PyMapping>, skip: bool) -> PyResult<bool> {
+        self.rnn.require_v1_model("skip_needs_rng_restore")?;
         let prepared = prepared_feature_fields_from_mapping(row)?;
         self.deterministic
             .skip_needs_rng_restore(&prepared, skip)
@@ -2447,6 +3287,7 @@ impl NativeRuntime {
     }
 
     fn can_batch_predict(&self, row: &Bound<'_, PyMapping>) -> PyResult<bool> {
+        self.rnn.require_v1_model("can_batch_predict")?;
         let prepared = prepared_feature_fields_from_mapping(row)?;
         self.deterministic
             .can_batch_predict(&prepared)
@@ -2454,6 +3295,7 @@ impl NativeRuntime {
     }
 
     fn feature_vectors(&self, rows: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<f32>>> {
+        self.rnn.require_v1_model("feature_vectors")?;
         let mut prepared_rows = Vec::new();
         for row in rows.iter()? {
             let row = row?;
@@ -2466,6 +3308,7 @@ impl NativeRuntime {
     }
 
     fn record_recurrent_state_update(&mut self, row: &Bound<'_, PyMapping>) -> PyResult<()> {
+        self.rnn.require_v1_model("record_recurrent_state_update")?;
         self.require_no_live_session("record_recurrent_state_update")?;
         let prepared = prepared_feature_fields_from_mapping(row)?;
         self.deterministic
@@ -2474,32 +3317,40 @@ impl NativeRuntime {
     }
 
     fn recurrent_state_snapshot<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
+        self.rnn.require_v1_model("recurrent_state_snapshot")?;
         feature_state_recurrent_state_snapshot(py, &self.deterministic)
     }
 
     fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
+        self.rnn.require_v1_model("V1 deterministic snapshot")?;
         feature_state_snapshot(py, &self.deterministic)
     }
 
     fn restore_snapshot(&mut self, snapshot: &Bound<'_, PyMapping>) -> PyResult<()> {
+        self.rnn
+            .require_v1_model("restore V1 deterministic snapshot")?;
         self.require_no_live_session("restore_snapshot")?;
         self.undo_stack.clear();
         restore_feature_state_snapshot(&mut self.deterministic, snapshot)
     }
 
     fn restore_recurrent_state_keys(&mut self, snapshot: &Bound<'_, PyMapping>) -> PyResult<()> {
+        self.rnn
+            .require_v1_model("restore V1 recurrent-state keys")?;
         self.require_no_live_session("restore_recurrent_state_keys")?;
         self.undo_stack.clear();
         restore_feature_state_recurrent_keys(&mut self.deterministic, snapshot)
     }
 
     fn restore_id_encoding_snapshot(&mut self, snapshot: &Bound<'_, PyMapping>) -> PyResult<()> {
+        self.rnn.require_v1_model("restore V1 identity encodings")?;
         self.require_no_live_session("restore_id_encoding_snapshot")?;
         self.undo_stack.clear();
         restore_feature_state_id_encodings(&mut self.deterministic, snapshot)
     }
 
     fn restore_torch_rng_state(&mut self, rng_state: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.rnn.require_v1_model("restore V1 feature RNG")?;
         self.require_no_live_session("restore_torch_rng_state")?;
         let bytes = torch_rng_state_bytes(rng_state)?;
         self.deterministic.id_rng =
@@ -2512,6 +3363,7 @@ impl NativeRuntime {
         token: u64,
         rng_state: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
+        self.rnn.require_v1_model("restore V1 Live feature RNG")?;
         self.live_session_ref(token)?;
         let bytes = torch_rng_state_bytes(rng_state)?;
         self.deterministic.id_rng =
@@ -2519,29 +3371,52 @@ impl NativeRuntime {
         Ok(())
     }
 
-    fn torch_rng_state(&self) -> Vec<u8> {
-        self.deterministic.id_rng.to_torch_rng_state_bytes()
+    fn torch_rng_state(&self) -> PyResult<Vec<u8>> {
+        self.rnn.require_v1_model("V1 feature RNG snapshot")?;
+        Ok(self.deterministic.id_rng.to_torch_rng_state_bytes())
     }
 
     fn id_encoding_snapshot<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
+        self.rnn.require_v1_model("V1 identity encoding snapshot")?;
         feature_state_id_encoding_snapshot(py, &self.deterministic)
     }
 
     fn recurrent_state_lists<'py>(&mut self, py: Python<'py>) -> PyResult<Py<PyDict>> {
+        self.rnn.require_v1_model("V1 recurrent-state snapshot")?;
         self.rnn.recurrent_state_lists(py)
     }
 
     fn recurrent_state_key_snapshot<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
+        self.rnn
+            .require_v1_model("V1 recurrent-state key snapshot")?;
         self.rnn.recurrent_state_key_snapshot(py)
     }
 
     fn restore_recurrent_state_lists(&mut self, snapshot: &Bound<'_, PyMapping>) -> PyResult<()> {
+        self.rnn.require_v1_model("restore V1 recurrent states")?;
         self.require_no_live_session("restore_recurrent_state_lists")?;
         self.undo_stack.clear();
         self.rnn.restore_recurrent_state_lists(snapshot)
     }
 
-    fn write_checkpoint_bin(&self, path: PathBuf, metadata_json: Vec<u8>) -> PyResult<()> {
+    fn write_checkpoint_bin(
+        &mut self,
+        py: Python<'_>,
+        path: PathBuf,
+        metadata_json: Vec<u8>,
+    ) -> PyResult<()> {
+        if self.pending_mutation.is_some() {
+            return Err(py_value_error(
+                "cannot checkpoint a pending native mutation",
+            ));
+        }
+        if self.rnn.model_version() == crate::weights::ModelVersion::V5o {
+            return py.allow_threads(|| {
+                self.synchronize_v5o_process_state()?;
+                checkpoint_bin::write_v5o_checkpoint_bin_path(&path, &metadata_json, self)
+                    .map_err(py_value_error)
+            });
+        }
         checkpoint_bin::write_checkpoint_bin_path(
             &path,
             metadata_json,
@@ -2571,7 +3446,8 @@ impl NativeRuntime {
     }
 
     fn write_merged_checkpoint_bin(
-        &self,
+        &mut self,
+        py: Python<'_>,
         backing_path: PathBuf,
         path: PathBuf,
         metadata_json: Vec<u8>,
@@ -2586,6 +3462,19 @@ impl NativeRuntime {
             deck_ids: deck_ids.into_iter().collect(),
             preset_ids: preset_ids.into_iter().collect(),
         };
+        if self.rnn.model_version() == crate::weights::ModelVersion::V5o {
+            return py.allow_threads(|| {
+                self.synchronize_v5o_process_state()?;
+                checkpoint_bin::write_merged_checkpoint_bin_path(
+                    &backing_path,
+                    &path,
+                    metadata_json,
+                    self,
+                    &scope,
+                )
+                .map_err(py_value_error)
+            });
+        }
         checkpoint_bin::write_merged_checkpoint_bin_path(
             &backing_path,
             &path,
@@ -2606,12 +3495,19 @@ impl NativeRuntime {
         preset_ids: Option<Vec<i64>>,
     ) -> PyResult<()> {
         self.require_no_live_session("restore_checkpoint_bin")?;
+        if self.pending_mutation.is_some() {
+            return Err(py_value_error(
+                "cannot restore during a pending native mutation",
+            ));
+        }
         let scope = checkpoint_scope_from_optional_identity_lists(
             card_ids, note_ids, deck_ids, preset_ids,
         )?;
         checkpoint_bin::restore_checkpoint_bin_path(&path, self, scope.as_ref())
             .map_err(py_value_error)?;
-        self.loaded_scope = scope;
+        if self.rnn.model_version() != crate::weights::ModelVersion::V5o {
+            self.loaded_scope = scope;
+        }
         self.rnn.invalidate_gpu();
         self.undo_stack.clear();
         Ok(())
@@ -2620,6 +3516,7 @@ impl NativeRuntime {
 
 fn live_candidate_seeds_from_py(
     candidates: &Bound<'_, PyAny>,
+    model_version: crate::weights::ModelVersion,
 ) -> PyResult<Vec<LiveCandidateSeedNative>> {
     let py = candidates.py();
     let numbers = py.import_bound("numbers")?;
@@ -2632,7 +3529,8 @@ fn live_candidate_seeds_from_py(
     for (index, candidate) in candidates.iter()?.enumerate() {
         let candidate = candidate?;
         let row_value = candidate.getattr(pyo3::intern!(py, "row"))?;
-        let row = live_candidate_seed_review_from_py(&row_value, &integral_type, index)?;
+        let row =
+            live_candidate_seed_review_from_py(&row_value, &integral_type, index, model_version)?;
         seeds.push(LiveCandidateSeedNative {
             row,
             target_retrievability: live_candidate_seed_real(
@@ -2684,9 +3582,21 @@ fn live_card_ids_from_py(card_ids: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
 fn validate_live_seed_scope(
     scope: &checkpoint_bin::CheckpointScope,
     seeds: &[LiveCandidateSeedNative],
+    model_version: crate::weights::ModelVersion,
 ) -> PyResult<()> {
     for seed in seeds {
-        require_loaded_scope(scope, &seed.row)?;
+        if model_version == crate::weights::ModelVersion::V5o {
+            // V5o seeds contain only card identity. Candidate construction
+            // validates the real hierarchy from the committed native anchor;
+            // compatibility placeholder IDs are not learned/scope inputs.
+            if !scope.card_ids.contains(&seed.row.card_id) {
+                return Err(py_value_error(
+                    "V5o Live candidate is outside the selectively loaded checkpoint scope",
+                ));
+            }
+        } else {
+            require_loaded_scope(scope, &seed.row)?;
+        }
     }
     Ok(())
 }
@@ -2695,6 +3605,7 @@ fn live_candidate_seed_review_from_py(
     row_value: &Bound<'_, PyAny>,
     integral_type: &Bound<'_, PyAny>,
     index: usize,
+    model_version: crate::weights::ModelVersion,
 ) -> PyResult<crate::state::ReviewInput> {
     if let Ok(row) = row_value.downcast::<PyDict>() {
         return live_candidate_seed_review_from_mapping(
@@ -2702,10 +3613,17 @@ fn live_candidate_seed_review_from_py(
             row.as_mapping(),
             integral_type,
             index,
+            model_version,
         );
     }
     if let Ok(mapping) = row_value.downcast::<PyMapping>() {
-        return live_candidate_seed_review_from_mapping(row_value, mapping, integral_type, index);
+        return live_candidate_seed_review_from_mapping(
+            row_value,
+            mapping,
+            integral_type,
+            index,
+            model_version,
+        );
     }
     if row_value.hasattr("to_dict")? {
         let converted = row_value.call_method0("to_dict")?;
@@ -2715,6 +3633,7 @@ fn live_candidate_seed_review_from_py(
                 row.as_mapping(),
                 integral_type,
                 index,
+                model_version,
             );
         }
         if let Ok(mapping) = converted.downcast::<PyMapping>() {
@@ -2723,6 +3642,7 @@ fn live_candidate_seed_review_from_py(
                 mapping,
                 integral_type,
                 index,
+                model_version,
             );
         }
     }
@@ -2736,6 +3656,7 @@ fn live_candidate_seed_review_from_mapping(
     mapping: &Bound<'_, PyMapping>,
     integral_type: &Bound<'_, PyAny>,
     index: usize,
+    model_version: crate::weights::ModelVersion,
 ) -> PyResult<crate::state::ReviewInput> {
     let card_value = if let Ok(row) = row_value.downcast::<PyDict>() {
         row.get_item(pyo3::intern!(row.py(), "card_id"))?
@@ -2748,6 +3669,28 @@ fn live_candidate_seed_review_from_mapping(
         integral_type,
         LiveCardIdLocation::Candidate(index),
     )?;
+    if model_version == crate::weights::ModelVersion::V5o {
+        if card_id < 0 {
+            return Err(py_value_error("V5o card_id must be nonnegative"));
+        }
+        // V5o candidate seeds carry identity only. Native committed state owns
+        // metadata and exact prior anchors; operation arguments own query time.
+        return Ok(crate::state::ReviewInput {
+            card_id,
+            review_id: 0,
+            note_id: crate::state::MaybeId::Missing,
+            deck_id: crate::state::MaybeId::Missing,
+            preset_id: crate::state::MaybeId::Missing,
+            day_offset: 0.0,
+            elapsed_days: 0.0,
+            elapsed_seconds: 0.0,
+            rating: None,
+            duration: None,
+            state: None,
+            exact: None,
+        });
+    }
+
     if let Ok(row) = row_value.downcast::<PyDict>() {
         predict_review_from_dict_with_card_id(row, card_id)
     } else {
@@ -2884,6 +3827,9 @@ fn live_refresh_output_to_pydict<'py>(
         item.set_item("card_id", value.card_id)?;
         item.set_item("retrievability", value.retrievability)?;
         item.set_item("target_retrievability", value.target_retrievability)?;
+        if value.randomly_selected {
+            item.set_item("randomly_selected", true)?;
+        }
         selected.append(item)?;
     }
     dict.set_item("selected", selected)?;
@@ -2927,8 +3873,10 @@ fn live_candidate_snapshot_to_pydict<'py>(
         "last_review_timestamp_seconds",
         candidate.last_review_timestamp_seconds,
     )?;
+    dict.set_item("last_review_finish_ms", candidate.last_review_finish_ms)?;
     dict.set_item("last_review_day_offset", candidate.last_review_day_offset)?;
     dict.set_item("query_timestamp_seconds", candidate.query_timestamp_seconds)?;
+    dict.set_item("query_timestamp_ms", candidate.query_timestamp_ms)?;
     dict.set_item("query_day_offset", candidate.query_day_offset)?;
     dict.set_item("elapsed_seconds", candidate.elapsed_seconds)?;
     dict.set_item("elapsed_days", candidate.elapsed_days)?;

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from rwkv_srs._api_core import (
@@ -9,6 +10,8 @@ from rwkv_srs._api_core import (
     GpuOutOfMemoryError,
     GpuProcessError,
     GpuUnavailableError,
+    ModelArtifactInfo,
+    ModelCapabilities,
     UndoUnavailableError,
     _validate_gpu_operation,
 )
@@ -24,6 +27,7 @@ from rwkv_srs.live import (
 )
 from rwkv_srs.prediction_batch import PredictionBatch
 from rwkv_srs.review_batch import ReviewBatch
+from rwkv_srs.v5o_batch import V5oReviewBatch, V5oRowKind
 
 
 def _load_backend_attr(name: str) -> Any:
@@ -76,6 +80,20 @@ def check_checkpoint_history_consistency(checkpoint: Any, reviews: Any) -> bool:
     return bool(rust_check_checkpoint_history(checkpoint, reviews))
 
 
+def inspect_model_artifact(model: str | Path) -> ModelArtifactInfo:
+    """Validate a Rust model artifact and return its immutable identity.
+
+    Inspection does not construct a runtime, claim a process-wide CPU mode, or
+    execute the model.  The native extension remains lazily imported until
+    this function is called.
+    """
+    from rwkv_srs.backends.rust import (
+        inspect_model_artifact as rust_inspect_model_artifact,
+    )
+
+    return rust_inspect_model_artifact(model)
+
+
 def __getattr__(name: str) -> Any:
     if name == "RWKV_SRS":
         return _load_rwkv_srs()
@@ -98,6 +116,8 @@ __all__ = [
     "RWKV_SRS",
     "PredictionBatch",
     "ReviewBatch",
+    "V5oReviewBatch",
+    "V5oRowKind",
     "LiveCandidateSeed",
     "LiveCandidateSnapshot",
     "LiveCandidateStatus",
@@ -110,6 +130,8 @@ __all__ = [
     "GpuOutOfMemoryError",
     "GpuProcessError",
     "GpuUnavailableError",
+    "ModelArtifactInfo",
+    "ModelCapabilities",
     "UndoUnavailableError",
     "backend_name",
     "check_checkpoint_history_consistency",
@@ -118,4 +140,5 @@ __all__ = [
     "get_probability_many",
     "gpu_available",
     "gpu_device_info",
+    "inspect_model_artifact",
 ]

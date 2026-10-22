@@ -1,0 +1,267 @@
+{
+  "architecture": {
+    "d_model": 128,
+    "dropout": 0.02,
+    "fp16_small_bfloat16_weight_gradient": false,
+    "modules": [
+      [
+        "card_id",
+        {
+          "a_lora": 16,
+          "channel_mixer_factor": 1.5,
+          "d_model": 128,
+          "decay_lora": 16,
+          "dropout": 0.02,
+          "dropout_layer": 0.01,
+          "fp16_small_bfloat16_weight_gradient": false,
+          "fused_channel_time_shift": false,
+          "fused_dropout_residual": false,
+          "fused_normalized_kv": false,
+          "fused_squared_relu": false,
+          "fused_time_mixer_shift": false,
+          "gate_lora": 16,
+          "layer_offset": 0,
+          "n_heads": 4,
+          "n_layers": 3,
+          "promoted_bfloat16_weight_gradient": false,
+          "segmented_time_shift_gather": false,
+          "total_layers": 3,
+          "v0_mix_amt_lora": 8
+        }
+      ],
+      [
+        "deck_id",
+        {
+          "a_lora": 16,
+          "channel_mixer_factor": 2.0,
+          "d_model": 128,
+          "decay_lora": 16,
+          "dropout": 0.05,
+          "dropout_layer": 0.01,
+          "fp16_small_bfloat16_weight_gradient": false,
+          "fused_channel_time_shift": false,
+          "fused_dropout_residual": false,
+          "fused_normalized_kv": false,
+          "fused_squared_relu": false,
+          "fused_time_mixer_shift": false,
+          "gate_lora": 16,
+          "layer_offset": 0,
+          "n_heads": 4,
+          "n_layers": 4,
+          "promoted_bfloat16_weight_gradient": false,
+          "segmented_time_shift_gather": false,
+          "total_layers": 4,
+          "v0_mix_amt_lora": 8
+        }
+      ],
+      [
+        "note_id",
+        {
+          "a_lora": 16,
+          "channel_mixer_factor": 1.5,
+          "d_model": 128,
+          "decay_lora": 16,
+          "dropout": 0.02,
+          "dropout_layer": 0.01,
+          "fp16_small_bfloat16_weight_gradient": false,
+          "fused_channel_time_shift": false,
+          "fused_dropout_residual": false,
+          "fused_normalized_kv": false,
+          "fused_squared_relu": false,
+          "fused_time_mixer_shift": false,
+          "gate_lora": 16,
+          "layer_offset": 0,
+          "n_heads": 4,
+          "n_layers": 2,
+          "promoted_bfloat16_weight_gradient": false,
+          "segmented_time_shift_gather": false,
+          "total_layers": 2,
+          "v0_mix_amt_lora": 8
+        }
+      ],
+      [
+        "preset_id",
+        {
+          "a_lora": 16,
+          "channel_mixer_factor": 2.0,
+          "d_model": 128,
+          "decay_lora": 16,
+          "dropout": 0.05,
+          "dropout_layer": 0.01,
+          "fp16_small_bfloat16_weight_gradient": false,
+          "fused_channel_time_shift": false,
+          "fused_dropout_residual": false,
+          "fused_normalized_kv": false,
+          "fused_squared_relu": false,
+          "fused_time_mixer_shift": false,
+          "gate_lora": 16,
+          "layer_offset": 0,
+          "n_heads": 4,
+          "n_layers": 3,
+          "promoted_bfloat16_weight_gradient": false,
+          "segmented_time_shift_gather": false,
+          "total_layers": 3,
+          "v0_mix_amt_lora": 8
+        }
+      ],
+      [
+        "user_id",
+        {
+          "a_lora": 16,
+          "channel_mixer_factor": 2.0,
+          "d_model": 128,
+          "decay_lora": 16,
+          "dropout": 0.05,
+          "dropout_layer": 0.01,
+          "fp16_small_bfloat16_weight_gradient": false,
+          "fused_channel_time_shift": false,
+          "fused_dropout_residual": false,
+          "fused_normalized_kv": false,
+          "fused_squared_relu": false,
+          "fused_time_mixer_shift": false,
+          "gate_lora": 16,
+          "layer_offset": 0,
+          "n_heads": 4,
+          "n_layers": 4,
+          "promoted_bfloat16_weight_gradient": false,
+          "segmented_time_shift_gather": false,
+          "total_layers": 4,
+          "v0_mix_amt_lora": 8
+        }
+      ]
+    ],
+    "permutation_gather_backward": false,
+    "promoted_bfloat16_weight_gradient": false,
+    "sparse_immediate_head": false
+  },
+  "canonical_version": "v5o",
+  "checkpoint_sha256": "259612c15a8193995b1ac58a0d2256ade813c091f70a3818fd1d7ae6764e1af7",
+  "compact": {
+    "answer_only": "learning and excision anchors advance backbone/features, but create no innovation",
+    "channels_per_card_and_user": 8,
+    "logit": "base + 2*tanh((dot(card_read,card_state)+dot(user_read,user_state))/2)",
+    "residual_limit": 2.0,
+    "update": "decay=sigmoid(decay_logit); state=decay*state+(1-decay)*(passed-final_unclipped_query_probability)"
+  },
+  "dtype": "FP32 parameters/state/compute; preserve U8 compatibility buffers exactly; inputs rounded to BF16 then promoted to FP32",
+  "feature_projection": "Linear(275,512), SiLU, LayerNorm(512), Linear(512,128), SiLU",
+  "head": "LayerNorm(128), dropout disabled at inference, Linear(128,512), ReLU, Linear(512,1)",
+  "identities": {
+    "day_context_schema": "v3o_presentation_day_context_v1",
+    "endpoint_feature_schema_sha256": "584ddac1f08a36ddfe22e9ef8d3b4d53f9c1ea081a8fd882085df5fea6a834b5",
+    "endpoint_schema": "v2o_preset_endpoint_context_v1",
+    "format_version": "binary_immediate_v5o_retained_full_inputs_training_v3",
+    "full_inputs_schema": "v5o_retained_full_inputs_275_v3",
+    "full_inputs_sha256": "b802d6f49f6a00d2bd6316ebb0776bb608e183625e7c35d2fbdfece8e1571342",
+    "history_feature_sha256": "d1e081f4efc23dee4d857a1384a07e0dc45f178951cdcd1f456b3b5895c76d64",
+    "history_schema": "v4o_committed_history_summaries_v1",
+    "initialization_format": "seeded_random_direct_v1",
+    "model_format": "srs_rwkv_binary_immediate_direct_v5o_v3",
+    "model_input_schema": "v5o_retained_shared_clock_summaries_275_v3",
+    "objective_format": "immediate_binary_logloss_v1",
+    "parent_dataset_manifest_sha256": "453326f79a2ca469d4f2362efb3316c7713a52d38a84ece72c5b5aaa1841c10d",
+    "parent_dataset_verification_sha256": "d11085f4291ca0e47650cb71e9e4b3b033566e1eb55dd44eb7991a54fe143339",
+    "query_clock_feature_sha256": "109dab414577161984927991e61d07571f8d74a7a36f9e85c43b4d141f097f5e",
+    "query_clock_schema": "v5o_shared_query_clock_hide_lt300s_exact_ge300s_v1",
+    "retained_policy_sha256": "54e4faed489c6a69521104bbf5b9cc966745ca9b84b03cdd0489a09632722eb6",
+    "sibling_metadata_sha256": "0b5204663f37207ce67758c92c5cb79f3f4d6049cc15aec9deacb9d77eb8efc3",
+    "summary_feature_sha256": "c3ad6fd22d5dec33acb1d041462ed4a8c03dafc25cae11716cc4ff6860e23027",
+    "temporal_schema": "v3o_query_safe_split_5m_timestamp_context_v1",
+    "temporal_statistics_file_sha256": "84b42b1dbf4cb39fc2d63116912a590f41e3feac6c18865d2c64b5597e43ba8e",
+    "temporal_statistics_sha256": "e333d054b2e20adac4e31d2db97bb5600acb819faaaec553a8afde69591968fb",
+    "train_base_lmdb_manifest_sha256": "6e1f993d18970f6c0f6c60938c9dde08db471cf3bc9501ed9eba4f186a255e07",
+    "train_day_context_overlay_manifest_sha256": "c6bde85e77e5289a75ddfa9b4801f5ef31920c0c1f29c8b79971bdb030b5ef43",
+    "train_endpoint_overlay_manifest_sha256": "c6bde85e77e5289a75ddfa9b4801f5ef31920c0c1f29c8b79971bdb030b5ef43",
+    "train_full_inputs_overlay_manifest_sha256": "c6bde85e77e5289a75ddfa9b4801f5ef31920c0c1f29c8b79971bdb030b5ef43",
+    "train_history_overlay_manifest_sha256": "c6bde85e77e5289a75ddfa9b4801f5ef31920c0c1f29c8b79971bdb030b5ef43",
+    "train_query_clock_overlay_manifest_sha256": "c6bde85e77e5289a75ddfa9b4801f5ef31920c0c1f29c8b79971bdb030b5ef43",
+    "train_retained_build_manifest_sha256": "c995c8900983aa4211cd72a6b774d1260f7bc315ea55c08acc9c95a28e30cc99",
+    "train_retained_verification_sha256": "2fa372c2926c2b1dfc6bdff2d38d12564eee801754807fc6854e377a2bcbb8ff",
+    "train_temporal_overlay_manifest_sha256": "c6bde85e77e5289a75ddfa9b4801f5ef31920c0c1f29c8b79971bdb030b5ef43",
+    "validate_base_lmdb_manifest_sha256": "f9e8d04a1133ade142fe9c579102331ff62e67e6430afdbf7aa1d175d37b7a79",
+    "validate_day_context_overlay_manifest_sha256": "57975f8f2835fc56badfa769d034064556f7221b3a73ad52d0838ed332749d6b",
+    "validate_endpoint_overlay_manifest_sha256": "57975f8f2835fc56badfa769d034064556f7221b3a73ad52d0838ed332749d6b",
+    "validate_full_inputs_overlay_manifest_sha256": "57975f8f2835fc56badfa769d034064556f7221b3a73ad52d0838ed332749d6b",
+    "validate_history_overlay_manifest_sha256": "57975f8f2835fc56badfa769d034064556f7221b3a73ad52d0838ed332749d6b",
+    "validate_query_clock_overlay_manifest_sha256": "57975f8f2835fc56badfa769d034064556f7221b3a73ad52d0838ed332749d6b",
+    "validate_retained_build_manifest_sha256": "650d8d24e0ae8a6a36635216eec7f25d32267fe6b1d0eced047274ee893b05bc",
+    "validate_retained_verification_sha256": "c46fecb0a5e2e22264f2b7285875d026188954222543b5d64ecfce84056d449e",
+    "validate_temporal_overlay_manifest_sha256": "57975f8f2835fc56badfa769d034064556f7221b3a73ad52d0838ed332749d6b",
+    "validation_subgroup_sha256": "7857b0cfc6c6a8afd23fd9c20014984c1204eca500391dee0cf7549a11b6224d"
+  },
+  "input_width": 275,
+  "layer_execution_order": [
+    [
+      "card_id",
+      0
+    ],
+    [
+      "deck_id",
+      0
+    ],
+    [
+      "note_id",
+      0
+    ],
+    [
+      "preset_id",
+      0
+    ],
+    [
+      "user_id",
+      0
+    ],
+    [
+      "card_id",
+      1
+    ],
+    [
+      "deck_id",
+      1
+    ],
+    [
+      "note_id",
+      1
+    ],
+    [
+      "preset_id",
+      1
+    ],
+    [
+      "user_id",
+      1
+    ],
+    [
+      "card_id",
+      2
+    ],
+    [
+      "deck_id",
+      2
+    ],
+    [
+      "preset_id",
+      2
+    ],
+    [
+      "user_id",
+      2
+    ],
+    [
+      "deck_id",
+      3
+    ],
+    [
+      "user_id",
+      3
+    ]
+  ],
+  "normalization_file_sha256": "84b42b1dbf4cb39fc2d63116912a590f41e3feac6c18865d2c64b5597e43ba8e",
+  "normalization_semantic_sha256": "e333d054b2e20adac4e31d2db97bb5600acb819faaaec553a8afde69591968fb",
+  "parameter_count": 2574881,
+  "probability": "sigmoid(final logit); no post-hoc calibration; benchmark clipping is not part of inference",
+  "reset_policy": "serialized sample resets during training only; persistent complete retained history for deployment/evaluation",
+  "rng_seed": "batch_seed(12345,0,user_id); reproduce saved draws for exact fixture parity",
+  "stored_width": 149,
+  "variant": "retained-card 275-input production model"
+}

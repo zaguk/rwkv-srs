@@ -18,15 +18,23 @@ def test_downstream_packaged_repository_model_resolves(
 
     from rwkv_srs import RWKV_SRS
 
-    runtime = RWKV_SRS(model=model_id, seed=int(release_data["seed"]))
-    expected_sha256 = os.environ["RWKV_SRS_RELEASE_PACKAGED_MODEL_SHA256"]
-    model_path = Path(runtime.model_path)
+    runtime = RWKV_SRS(
+        model=model_id,
+        seed=int(release_data["seed"]),
+        cpu_mode="fast",
+    )
+    try:
+        expected_sha256 = os.environ["RWKV_SRS_RELEASE_PACKAGED_MODEL_SHA256"]
+        model_path = Path(runtime.model_path)
 
-    assert runtime.model_id == model_id
-    assert model_path.name == f"{model_id}.safetensors"
-    assert model_path.parent.name == "pretrained"
-    assert hashlib.sha256(model_path.read_bytes()).hexdigest() == expected_sha256
+        assert runtime.model_id == model_id
+        if os.environ.get("RWKV_SRS_RELEASE_ARTIFACT_TEST") == "1":
+            assert model_path.name == f"{model_id}.safetensors"
+            assert model_path.parent.name == "pretrained"
+        assert hashlib.sha256(model_path.read_bytes()).hexdigest() == expected_sha256
 
-    prediction = runtime.predict(release_data["prediction_rows"][0])
-    assert math.isfinite(prediction)
-    assert 0.0 <= prediction <= 1.0
+        prediction = runtime.predict(release_data["prediction_rows"][0])
+        assert math.isfinite(prediction)
+        assert 0.0 <= prediction <= 1.0
+    finally:
+        runtime.close()

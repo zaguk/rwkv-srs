@@ -1,5 +1,10 @@
 enable f16;
 
+// Experimental arithmetic policy is independent of canonical state storage.
+alias Math = /*__MATH_VALUE_TYPE__*/;
+const FULL_F16_MATH: bool = /*__FULL_F16_MATH__*/;
+const HALF_READOUT_FOUR: bool = /*__HALF_READOUT_FOUR__*/;
+
 const ROWS_PER_GROUP: u32 = /*__ROWS_PER_GROUP__*/u;
 const LANES_PER_ROW: u32 = /*__LANES_PER_ROW__*/u;
 const FULL_F32_MATH: bool = /*__FULL_F32_MATH__*/;
@@ -26,6 +31,18 @@ const BUF_A: u32 = 8u;
 const BUF_G: u32 = 9u;
 const BUF_K_DEFORMED: u32 = 10u;
 const BUF_OUT: u32 = 11u;
+const BUF_X_RESIDUAL: u32 = 12u;
+const BUF_TMP0_SILU: u32 = 13u;
+const BUF_X_SILU: u32 = 14u;
+const BUF_K_SCALE_SIGMOID: u32 = 15u;
+const BUF_V_SCALE_SIGMOID: u32 = 16u;
+const BUF_TMP1_SIGMOID: u32 = 17u;
+const BUF_A_SIGMOID: u32 = 18u;
+const BUF_TMP0_SIGMOID: u32 = 19u;
+const BUF_TMP0_TANH: u32 = 20u;
+const BUF_D_DECAY: u32 = 21u;
+const BUF_TMP1_RELU_SQUARED: u32 = 22u;
+const BUF_TMP0_RELU: u32 = 23u;
 const R_OFFSET: u32 = 128u;
 const K_OFFSET: u32 = 256u;
 const V_OFFSET: u32 = 384u;
@@ -99,10 +116,10 @@ var<storage, read> global_states: array<f16>;
 @group(0) @binding(9)
 var<storage, read> model_metadata: ModelMetadata;
 
-var<workgroup> x: array<f32, /*__SMALL_VALUES__*/>;
-var<workgroup> norm_values: array<f32, /*__SMALL_VALUES__*/>;
-var<workgroup> tmp0: array<f32, /*__LARGE_VALUES__*/>;
-var<workgroup> tmp1: array<f32, /*__LARGE_VALUES__*/>;
+var<workgroup> x: array<Math, /*__SMALL_VALUES__*/>;
+var<workgroup> norm_values: array<Math, /*__SMALL_VALUES__*/>;
+var<workgroup> tmp0: array<Math, /*__LARGE_VALUES__*/>;
+var<workgroup> tmp1: array<Math, /*__LARGE_VALUES__*/>;
 // Scratch lifetime aliases, per row:
 //
 //   tmp0[0..128]     temporary; [128..256] r; [256..384] k; [384..512] v
@@ -115,14 +132,14 @@ var<workgroup> tmp1: array<f32, /*__LARGE_VALUES__*/>;
 // reused for the deformed key until the channel norm replaces it. This cuts
 // per-row workgroup storage from 11,568 to 6,912 bytes without changing
 // arithmetic.
-var<workgroup> extra: array<f32, /*__EXTRA_VALUES__*/>;
+var<workgroup> extra: array<Math, /*__EXTRA_VALUES__*/>;
 var<private> small_base: u32;
 var<private> large_base: u32;
 var<private> extra_base: u32;
 var<private> row_in_group: u32;
 
-fn normalization_weight(offset: u32) -> f32 {
-    return model_metadata.normalization_weights[offset];
+fn normalization_weight(offset: u32) -> Math {
+    return Math(model_metadata.normalization_weights[offset]);
 }
 
 fn state_value(module_index: u32, offset: u32) -> f16 {
@@ -135,7 +152,7 @@ fn state_value(module_index: u32, offset: u32) -> f16 {
     }
 }
 
-fn scratch_value(buffer: u32, index: u32) -> f32 {
+fn scratch_value(buffer: u32, index: u32) -> Math {
     switch buffer {
         case BUF_X: { return x[small_base + index]; }
         case BUF_NORM: { return norm_values[small_base + index]; }
@@ -152,7 +169,7 @@ fn scratch_value(buffer: u32, index: u32) -> f32 {
     }
 }
 
-fn set_scratch_value(buffer: u32, index: u32, value: f32) {
+fn set_scratch_value(buffer: u32, index: u32, value: Math) {
     switch buffer {
         case BUF_X: { x[small_base + index] = value; }
         case BUF_NORM: { norm_values[small_base + index] = value; }
@@ -169,29 +186,29 @@ fn set_scratch_value(buffer: u32, index: u32, value: f32) {
     }
 }
 
-fn scratch_f32_value(buffer: u32, index: u32) -> f32 {
+fn scratch_f32_value(buffer: u32, index: u32) -> Math {
     return scratch_value(buffer, index);
 }
 
-fn matrix_product(input: f32, weight: f32) -> f32 {
+fn matrix_product(input: Math, weight: Math) -> Math {
     if (FULL_F32_MATH) {
         return input * weight;
     }
-    return f32(f16(input)) * weight;
+    return Math(f16(input)) * weight;
 }
 
-fn bounded_product2(left: f32, right: f32) -> f32 {
+fn bounded_product2(left: Math, right: Math) -> Math {
     if (FULL_F32_MATH) {
         return left * right;
     }
-    return f32(f16(left) * f16(right));
+    return Math(f16(left) * f16(right));
 }
 
-fn bounded_product3(first: f32, second: f32, third: f32) -> f32 {
+fn bounded_product3(first: Math, second: Math, third: Math) -> Math {
     if (FULL_F32_MATH) {
         return first * second * third;
     }
-    return f32(f16(first) * f16(second) * f16(third));
+    return Math(f16(first) * f16(second) * f16(third));
 }
 
 fn copy_values(
@@ -221,7 +238,7 @@ fn clear_v0(lane: u32) {
 
 /*__LINEAR_FUNCTIONS__*/
 
-fn sigmoid(value: f32) -> f32 {
+fn sigmoid(value: Math) -> Math {
     return 1.0 / (1.0 + exp(-value));
 }
 
@@ -275,7 +292,7 @@ fn layer_norm(
     bias_offset: u32,
     lane: u32,
 ) {
-    var sum = 0.0;
+    var sum: Math = 0.0;
     var index = lane;
     if (lane < REDUCTION_LANES) {
         loop {
@@ -295,15 +312,26 @@ fn layer_norm(
         workgroupBarrier();
         stride >>= 1u;
     }
-    let mean = extra[extra_base + AUX_OFFSET] / f32(count);
+    let mean = extra[extra_base + AUX_OFFSET] / Math(count);
+    // Every invocation must capture the mean before reduction lanes reuse
+    // its shared slot for variance. Separate waves are not lockstep.
+    workgroupBarrier();
 
-    var variance_sum = 0.0;
+    var variance_sum: Math = 0.0;
     index = lane;
     if (lane < REDUCTION_LANES) {
         loop {
             if (index >= count) { break; }
             let centered = scratch_f32_value(input, index) - mean;
-            variance_sum += centered * centered;
+            // Scale before squaring/summing in half arithmetic. An unscaled
+            // sum of squares over 128/512 values readily exceeds 65504 even
+            // when the variance and every activation are representable.
+            if (FULL_F16_MATH) {
+                let scaled = centered * inverseSqrt(Math(count));
+                variance_sum += scaled * scaled;
+            } else {
+                variance_sum += centered * centered;
+            }
             index += REDUCTION_LANES;
         }
         extra[extra_base + AUX_OFFSET + lane] = variance_sum;
@@ -318,7 +346,8 @@ fn layer_norm(
         workgroupBarrier();
         stride >>= 1u;
     }
-    let inverse_std = inverseSqrt(extra[extra_base + AUX_OFFSET] / f32(count) + 0.00001);
+    let variance = select(extra[extra_base + AUX_OFFSET] / Math(count), extra[extra_base + AUX_OFFSET], FULL_F16_MATH);
+    let inverse_std = inverseSqrt(variance + 0.00001);
     index = lane;
     loop {
         if (index >= count) { break; }
@@ -327,7 +356,7 @@ fn layer_norm(
             index,
             (scratch_f32_value(input, index) - mean) * inverse_std
                 * normalization_weight(weight_offset + index)
-                + f32(model_weights[bias_offset + index]),
+                + Math(model_weights[bias_offset + index]),
         );
         index += LANES_PER_ROW;
     }
@@ -350,7 +379,7 @@ fn lerp_part(
         let current = norm_values[small_base + channel];
         var shifted = current;
         if (slot != INVALID_SLOT) {
-            shifted = f32(state_value(
+            shifted = Math(state_value(
                 module_index,
                 slot * entity_stride + local_layer * STATE_LAYER_STRIDE + channel,
             ));
@@ -359,7 +388,7 @@ fn lerp_part(
             output,
             channel,
             current + (shifted - current)
-                * f32(model_weights[layer_info.lerp + part * CHANNELS + channel]),
+                * Math(model_weights[layer_info.lerp + part * CHANNELS + channel]),
         );
         channel += LANES_PER_ROW;
     }
@@ -369,8 +398,8 @@ fn lerp_part(
 fn normalize_kv(lane: u32) {
     if (lane < HEADS) {
         let base = lane * HEAD_SIZE;
-        var k_sum = 0.0;
-        var v_sum = 0.0;
+        var k_sum: Math = 0.0;
+        var v_sum: Math = 0.0;
         var index = 0u;
         loop {
             if (index >= HEAD_SIZE) { break; }
@@ -411,7 +440,7 @@ fn recurrent_output(
 ) {
     if (lane < HEADS) {
         let base = lane * HEAD_SIZE;
-        var key_readout = 0.0;
+        var key_readout: Math = 0.0;
         var index = 0u;
         loop {
             if (index >= HEAD_SIZE) { break; }
@@ -432,7 +461,7 @@ fn recurrent_output(
         let head = channel / HEAD_SIZE;
         let row = channel % HEAD_SIZE;
         let vector_base = head * HEAD_SIZE;
-        var output = 0.0;
+        var output: Math = 0.0;
         var column = 0u;
         loop {
             if (column >= HEAD_SIZE) { break; }
@@ -449,7 +478,7 @@ fn recurrent_output(
                     + head * HEAD_SIZE * HEAD_SIZE
                     + row * HEAD_SIZE
                     + column;
-                output += f32(state_value(module_index, state_offset)) * query;
+                output += Math(state_value(module_index, state_offset)) * query;
             }
             column += 1u;
         }
@@ -464,7 +493,7 @@ fn recurrent_output(
 fn group_norm_and_bonus(layer_info: LayerMeta, lane: u32) {
     if (lane < HEADS) {
         let base = lane * HEAD_SIZE;
-        var sum = 0.0;
+        var sum: Math = 0.0;
         var index = 0u;
         loop {
             if (index >= HEAD_SIZE) { break; }
@@ -472,16 +501,21 @@ fn group_norm_and_bonus(layer_info: LayerMeta, lane: u32) {
             index += 1u;
         }
         let mean = sum / 32.0;
-        var variance = 0.0;
+        var variance: Math = 0.0;
         index = 0u;
         loop {
             if (index >= HEAD_SIZE) { break; }
             let centered = extra[extra_base + OUT_OFFSET + base + index] - mean;
-            variance += centered * centered;
+            if (FULL_F16_MATH) {
+                let scaled = centered * inverseSqrt(Math(HEAD_SIZE));
+                variance += scaled * scaled;
+            } else {
+                variance += centered * centered;
+            }
             index += 1u;
         }
-        let inverse_std = inverseSqrt(variance / 32.0 + 0.00064);
-        var bonus = 0.0;
+        let inverse_std = inverseSqrt(select(variance / 32.0, variance, FULL_F16_MATH) + 0.00064);
+        var bonus: Math = 0.0;
         index = 0u;
         loop {
             if (index >= HEAD_SIZE) { break; }
@@ -490,10 +524,10 @@ fn group_norm_and_bonus(layer_info: LayerMeta, lane: u32) {
             let out_index = extra_base + OUT_OFFSET + absolute_channel;
             extra[out_index] = (extra[out_index] - mean) * inverse_std
                 * normalization_weight(layer_info.gn_w + channel)
-                + f32(model_weights[layer_info.gn_b + channel]);
+                + Math(model_weights[layer_info.gn_b + channel]);
             bonus += bounded_product3(
                 tmp0[large_base + R_OFFSET + absolute_channel],
-                f32(model_weights[layer_info.bonus + channel]),
+                Math(model_weights[layer_info.bonus + channel]),
                 tmp0[large_base + K_OFFSET + absolute_channel],
             );
             index += 1u;
@@ -620,7 +654,7 @@ fn run_layer(
         let tmp_index = large_base + channel;
         var shifted = norm_values[norm_index];
         if (slot != INVALID_SLOT) {
-            shifted = f32(state_value(
+            shifted = Math(state_value(
                 module_index,
                 slot * entity_stride + local_layer * STATE_LAYER_STRIDE
                     + CHANNEL_STATE_OFFSET + channel,
@@ -628,7 +662,7 @@ fn run_layer(
         }
         tmp0[tmp_index] = norm_values[norm_index]
             + (shifted - norm_values[norm_index])
-                * f32(model_weights[layer_info.clerp + channel]);
+                * Math(model_weights[layer_info.clerp + channel]);
         channel += LANES_PER_ROW;
     }
     workgroupBarrier();
@@ -664,7 +698,7 @@ fn predict(
     var index = lane;
     loop {
         if (index >= 92u) { break; }
-        x[small_base + index] = f32(feature_rows[row * 92u + index]);
+        x[small_base + index] = Math(feature_rows[row * 92u + index]);
         index += LANES_PER_ROW;
     }
     workgroupBarrier();
@@ -720,6 +754,6 @@ fn predict(
         let exp1 = exp(tmp1[large_base + 1u] - maximum);
         let exp2 = exp(tmp1[large_base + 2u] - maximum);
         let exp3 = exp(tmp1[large_base + 3u] - maximum);
-        probabilities[row] = 1.0 - exp0 / (exp0 + exp1 + exp2 + exp3);
+        probabilities[row] = f32(1.0 - exp0 / (exp0 + exp1 + exp2 + exp3));
     }
 }

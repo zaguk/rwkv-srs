@@ -460,6 +460,11 @@ pub(super) fn linear_project_batch_same_x(
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if matches!(kernel, NativeLinearDotKernel::Avx2Fma) {
+        let use_pointer_rows = native_linear_batched_pointer_rows_enabled();
+        // The older helper's fallback reduction also selected the register
+        // path whenever this core flag was enabled. Resolve that effective
+        // choice once and pass it explicitly to the shared microkernel.
+        let use_direct_sum = fast_avx2_horizontal_sum_enabled();
         let mut row_index = 0usize;
         if native_linear_batched_four_row_same_x_enabled() {
             while row_index + 3 < row_count {
@@ -487,6 +492,8 @@ pub(super) fn linear_project_batch_same_x(
                         output_row1,
                         output_row2,
                         output_row3,
+                        use_pointer_rows,
+                        use_direct_sum,
                     );
                 }
                 row_index += 4;
@@ -509,6 +516,8 @@ pub(super) fn linear_project_batch_same_x(
                     in_dim,
                     output_row0,
                     output_row1,
+                    use_pointer_rows,
+                    use_direct_sum,
                 );
             }
             row_index += 2;
@@ -565,6 +574,8 @@ pub(super) fn linear_project_batch_same_x_with_bias(
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if matches!(kernel, NativeLinearDotKernel::Avx2Fma) {
+        let use_pointer_rows = native_linear_batched_pointer_rows_enabled();
+        let use_direct_sum = fast_avx2_horizontal_sum_enabled();
         let mut row_index = 0usize;
         if native_linear_batched_four_row_same_x_enabled() {
             while row_index + 3 < row_count {
@@ -592,6 +603,8 @@ pub(super) fn linear_project_batch_same_x_with_bias(
                         output_row1,
                         output_row2,
                         output_row3,
+                        use_pointer_rows,
+                        use_direct_sum,
                     );
                 }
                 add_linear_bias_to_output_row(output_row0, bias_values);
@@ -618,6 +631,8 @@ pub(super) fn linear_project_batch_same_x_with_bias(
                     in_dim,
                     output_row0,
                     output_row1,
+                    use_pointer_rows,
+                    use_direct_sum,
                 );
             }
             add_linear_bias_to_output_row(output_row0, bias_values);
@@ -927,6 +942,21 @@ macro_rules! horizontal_sum_avx2_linear {
     }};
 }
 
+/// Horizontal reduction with an explicit policy, used by callers such as
+/// binary-model whose SIMD selection is deliberately independent from V1's global CPU
+/// profile. The ordinary V1 wrappers resolve their existing profile choice
+/// before entering the same projection microkernels.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn horizontal_sum_avx2_explicit(values: x86_arch::__m256, use_direct_sum: bool) -> f32 {
+    if use_direct_sum {
+        return unsafe { horizontal_sum_avx2_register(values) };
+    }
+    let mut lanes = [0.0f32; 8];
+    unsafe { x86_arch::_mm256_storeu_ps(lanes.as_mut_ptr(), values) };
+    lanes.iter().copied().sum()
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2,fma")]
@@ -942,6 +972,8 @@ pub(super) unsafe fn linear_project_four_rows_same_x_avx2_fma(
     output_row1: &mut [f32],
     output_row2: &mut [f32],
     output_row3: &mut [f32],
+    use_pointer_rows: bool,
+    use_direct_sum: bool,
 ) {
     debug_assert_eq!(xs_row0.len(), in_dim);
     debug_assert_eq!(xs_row1.len(), in_dim);
@@ -954,7 +986,6 @@ pub(super) unsafe fn linear_project_four_rows_same_x_avx2_fma(
     debug_assert_eq!(output_row3.len(), out_dim);
 
     let mut out_index = 0usize;
-    let use_pointer_rows = native_linear_batched_pointer_rows_enabled();
     while out_index + 2 <= out_dim {
         let values = if use_pointer_rows {
             linear_dot2_four_rows_same_x_avx2_fma_ptr(
@@ -964,11 +995,20 @@ pub(super) unsafe fn linear_project_four_rows_same_x_avx2_fma(
                 xs_row3,
                 weight_values.as_ptr().add(out_index * in_dim),
                 in_dim,
+                use_direct_sum,
             )
         } else {
             let w0 = &weight_values[out_index * in_dim..(out_index + 1) * in_dim];
             let w1 = &weight_values[(out_index + 1) * in_dim..(out_index + 2) * in_dim];
-            linear_dot2_four_rows_same_x_avx2_fma(xs_row0, xs_row1, xs_row2, xs_row3, w0, w1)
+            linear_dot2_four_rows_same_x_avx2_fma(
+                xs_row0,
+                xs_row1,
+                xs_row2,
+                xs_row3,
+                w0,
+                w1,
+                use_direct_sum,
+            )
         };
         output_row0[out_index] = values[0][0];
         output_row0[out_index + 1] = values[0][1];
@@ -1001,6 +1041,8 @@ pub(super) unsafe fn linear_project_two_rows_same_x_avx2_fma(
     in_dim: usize,
     output_row0: &mut [f32],
     output_row1: &mut [f32],
+    use_pointer_rows: bool,
+    use_direct_sum: bool,
 ) {
     debug_assert_eq!(xs_row0.len(), in_dim);
     debug_assert_eq!(xs_row1.len(), in_dim);
@@ -1009,7 +1051,6 @@ pub(super) unsafe fn linear_project_two_rows_same_x_avx2_fma(
     debug_assert_eq!(output_row1.len(), out_dim);
 
     let mut out_index = 0usize;
-    let use_pointer_rows = native_linear_batched_pointer_rows_enabled();
     while out_index + 4 <= out_dim {
         let (values0, values1) = if use_pointer_rows {
             linear_dot4_two_rows_same_x_avx2_fma_ptr(
@@ -1017,13 +1058,14 @@ pub(super) unsafe fn linear_project_two_rows_same_x_avx2_fma(
                 xs_row1,
                 weight_values.as_ptr().add(out_index * in_dim),
                 in_dim,
+                use_direct_sum,
             )
         } else {
             let w0 = &weight_values[out_index * in_dim..(out_index + 1) * in_dim];
             let w1 = &weight_values[(out_index + 1) * in_dim..(out_index + 2) * in_dim];
             let w2 = &weight_values[(out_index + 2) * in_dim..(out_index + 3) * in_dim];
             let w3 = &weight_values[(out_index + 3) * in_dim..(out_index + 4) * in_dim];
-            linear_dot4_two_rows_same_x_avx2_fma(xs_row0, xs_row1, w0, w1, w2, w3)
+            linear_dot4_two_rows_same_x_avx2_fma(xs_row0, xs_row1, w0, w1, w2, w3, use_direct_sum)
         };
         output_row0[out_index] = values0[0];
         output_row0[out_index + 1] = values0[1];
@@ -1054,6 +1096,7 @@ pub(super) unsafe fn linear_dot2_four_rows_same_x_avx2_fma(
     xs_row3: &[f32],
     weight_row0: &[f32],
     weight_row1: &[f32],
+    use_direct_sum: bool,
 ) -> [[f32; 2]; 4] {
     debug_assert_eq!(xs_row0.len(), xs_row1.len());
     debug_assert_eq!(xs_row0.len(), xs_row2.len());
@@ -1088,16 +1131,14 @@ pub(super) unsafe fn linear_dot2_four_rows_same_x_avx2_fma(
         index += 8;
     }
 
-    let use_direct_sum =
-        native_linear_shared_direct_horizontal_sum_enabled() && fast_avx2_horizontal_sum_enabled();
-    let mut sum00 = horizontal_sum_avx2_linear!(use_direct_sum, acc00);
-    let mut sum01 = horizontal_sum_avx2_linear!(use_direct_sum, acc01);
-    let mut sum10 = horizontal_sum_avx2_linear!(use_direct_sum, acc10);
-    let mut sum11 = horizontal_sum_avx2_linear!(use_direct_sum, acc11);
-    let mut sum20 = horizontal_sum_avx2_linear!(use_direct_sum, acc20);
-    let mut sum21 = horizontal_sum_avx2_linear!(use_direct_sum, acc21);
-    let mut sum30 = horizontal_sum_avx2_linear!(use_direct_sum, acc30);
-    let mut sum31 = horizontal_sum_avx2_linear!(use_direct_sum, acc31);
+    let mut sum00 = horizontal_sum_avx2_explicit(acc00, use_direct_sum);
+    let mut sum01 = horizontal_sum_avx2_explicit(acc01, use_direct_sum);
+    let mut sum10 = horizontal_sum_avx2_explicit(acc10, use_direct_sum);
+    let mut sum11 = horizontal_sum_avx2_explicit(acc11, use_direct_sum);
+    let mut sum20 = horizontal_sum_avx2_explicit(acc20, use_direct_sum);
+    let mut sum21 = horizontal_sum_avx2_explicit(acc21, use_direct_sum);
+    let mut sum30 = horizontal_sum_avx2_explicit(acc30, use_direct_sum);
+    let mut sum31 = horizontal_sum_avx2_explicit(acc31, use_direct_sum);
     while index < xs_row0.len() {
         let x0 = xs_row0[index];
         let x1 = xs_row1[index];
@@ -1132,6 +1173,7 @@ pub(super) unsafe fn linear_dot2_four_rows_same_x_avx2_fma_ptr(
     xs_row3: &[f32],
     weight_ptr: *const f32,
     in_dim: usize,
+    use_direct_sum: bool,
 ) -> [[f32; 2]; 4] {
     debug_assert_eq!(xs_row0.len(), in_dim);
     debug_assert_eq!(xs_row1.len(), in_dim);
@@ -1165,16 +1207,14 @@ pub(super) unsafe fn linear_dot2_four_rows_same_x_avx2_fma_ptr(
         index += 8;
     }
 
-    let use_direct_sum =
-        native_linear_shared_direct_horizontal_sum_enabled() && fast_avx2_horizontal_sum_enabled();
-    let mut sum00 = horizontal_sum_avx2_linear!(use_direct_sum, acc00);
-    let mut sum01 = horizontal_sum_avx2_linear!(use_direct_sum, acc01);
-    let mut sum10 = horizontal_sum_avx2_linear!(use_direct_sum, acc10);
-    let mut sum11 = horizontal_sum_avx2_linear!(use_direct_sum, acc11);
-    let mut sum20 = horizontal_sum_avx2_linear!(use_direct_sum, acc20);
-    let mut sum21 = horizontal_sum_avx2_linear!(use_direct_sum, acc21);
-    let mut sum30 = horizontal_sum_avx2_linear!(use_direct_sum, acc30);
-    let mut sum31 = horizontal_sum_avx2_linear!(use_direct_sum, acc31);
+    let mut sum00 = horizontal_sum_avx2_explicit(acc00, use_direct_sum);
+    let mut sum01 = horizontal_sum_avx2_explicit(acc01, use_direct_sum);
+    let mut sum10 = horizontal_sum_avx2_explicit(acc10, use_direct_sum);
+    let mut sum11 = horizontal_sum_avx2_explicit(acc11, use_direct_sum);
+    let mut sum20 = horizontal_sum_avx2_explicit(acc20, use_direct_sum);
+    let mut sum21 = horizontal_sum_avx2_explicit(acc21, use_direct_sum);
+    let mut sum30 = horizontal_sum_avx2_explicit(acc30, use_direct_sum);
+    let mut sum31 = horizontal_sum_avx2_explicit(acc31, use_direct_sum);
     while index < in_dim {
         let x0 = xs_row0[index];
         let x1 = xs_row1[index];
@@ -1208,6 +1248,7 @@ pub(super) unsafe fn linear_dot4_two_rows_same_x_avx2_fma(
     weight_row1: &[f32],
     weight_row2: &[f32],
     weight_row3: &[f32],
+    use_direct_sum: bool,
 ) -> ([f32; 4], [f32; 4]) {
     debug_assert_eq!(xs_row0.len(), xs_row1.len());
     debug_assert_eq!(xs_row0.len(), weight_row0.len());
@@ -1242,16 +1283,14 @@ pub(super) unsafe fn linear_dot4_two_rows_same_x_avx2_fma(
         index += 8;
     }
 
-    let use_direct_sum =
-        native_linear_shared_direct_horizontal_sum_enabled() && fast_avx2_horizontal_sum_enabled();
-    let mut sum00 = horizontal_sum_avx2_linear!(use_direct_sum, acc00);
-    let mut sum01 = horizontal_sum_avx2_linear!(use_direct_sum, acc01);
-    let mut sum02 = horizontal_sum_avx2_linear!(use_direct_sum, acc02);
-    let mut sum03 = horizontal_sum_avx2_linear!(use_direct_sum, acc03);
-    let mut sum10 = horizontal_sum_avx2_linear!(use_direct_sum, acc10);
-    let mut sum11 = horizontal_sum_avx2_linear!(use_direct_sum, acc11);
-    let mut sum12 = horizontal_sum_avx2_linear!(use_direct_sum, acc12);
-    let mut sum13 = horizontal_sum_avx2_linear!(use_direct_sum, acc13);
+    let mut sum00 = horizontal_sum_avx2_explicit(acc00, use_direct_sum);
+    let mut sum01 = horizontal_sum_avx2_explicit(acc01, use_direct_sum);
+    let mut sum02 = horizontal_sum_avx2_explicit(acc02, use_direct_sum);
+    let mut sum03 = horizontal_sum_avx2_explicit(acc03, use_direct_sum);
+    let mut sum10 = horizontal_sum_avx2_explicit(acc10, use_direct_sum);
+    let mut sum11 = horizontal_sum_avx2_explicit(acc11, use_direct_sum);
+    let mut sum12 = horizontal_sum_avx2_explicit(acc12, use_direct_sum);
+    let mut sum13 = horizontal_sum_avx2_explicit(acc13, use_direct_sum);
     while index < xs_row0.len() {
         let x0 = xs_row0[index];
         let x1 = xs_row1[index];
@@ -1276,6 +1315,7 @@ pub(super) unsafe fn linear_dot4_two_rows_same_x_avx2_fma_ptr(
     xs_row1: &[f32],
     weight_ptr: *const f32,
     in_dim: usize,
+    use_direct_sum: bool,
 ) -> ([f32; 4], [f32; 4]) {
     debug_assert_eq!(xs_row0.len(), in_dim);
     debug_assert_eq!(xs_row1.len(), in_dim);
@@ -1307,16 +1347,14 @@ pub(super) unsafe fn linear_dot4_two_rows_same_x_avx2_fma_ptr(
         index += 8;
     }
 
-    let use_direct_sum =
-        native_linear_shared_direct_horizontal_sum_enabled() && fast_avx2_horizontal_sum_enabled();
-    let mut sum00 = horizontal_sum_avx2_linear!(use_direct_sum, acc00);
-    let mut sum01 = horizontal_sum_avx2_linear!(use_direct_sum, acc01);
-    let mut sum02 = horizontal_sum_avx2_linear!(use_direct_sum, acc02);
-    let mut sum03 = horizontal_sum_avx2_linear!(use_direct_sum, acc03);
-    let mut sum10 = horizontal_sum_avx2_linear!(use_direct_sum, acc10);
-    let mut sum11 = horizontal_sum_avx2_linear!(use_direct_sum, acc11);
-    let mut sum12 = horizontal_sum_avx2_linear!(use_direct_sum, acc12);
-    let mut sum13 = horizontal_sum_avx2_linear!(use_direct_sum, acc13);
+    let mut sum00 = horizontal_sum_avx2_explicit(acc00, use_direct_sum);
+    let mut sum01 = horizontal_sum_avx2_explicit(acc01, use_direct_sum);
+    let mut sum02 = horizontal_sum_avx2_explicit(acc02, use_direct_sum);
+    let mut sum03 = horizontal_sum_avx2_explicit(acc03, use_direct_sum);
+    let mut sum10 = horizontal_sum_avx2_explicit(acc10, use_direct_sum);
+    let mut sum11 = horizontal_sum_avx2_explicit(acc11, use_direct_sum);
+    let mut sum12 = horizontal_sum_avx2_explicit(acc12, use_direct_sum);
+    let mut sum13 = horizontal_sum_avx2_explicit(acc13, use_direct_sum);
     while index < in_dim {
         let x0 = xs_row0[index];
         let x1 = xs_row1[index];

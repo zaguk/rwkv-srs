@@ -124,6 +124,9 @@ fn layer_norm(
         stride >>= 1u;
     }
     let mean = reduction[0] / f32(count);
+    // Every invocation must capture the mean before reduction lanes reuse
+    // its shared slot for variance. Separate waves are not lockstep.
+    workgroupBarrier();
 
     var variance_sum = 0.0;
     index = lane;

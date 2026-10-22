@@ -14,6 +14,17 @@ const REDUCTION_LANES: u32 = 64u;
 const TRANSFORM_LANES_PER_ROW: u32 = /*__TRANSFORM_LANES_PER_ROW__*/u;
 const TRANSFORM_COLUMNS_PER_LANE: u32 = /*__TRANSFORM_COLUMNS_PER_LANE__*/u;
 
+// Quantize only committed card/note state. Arithmetic,
+// current-row activations, and hypothetical query state remain FP32.
+const HALF_CARD_NOTE_STATE: bool = false;
+fn stored_state(value: f32) -> f32 {
+    let stream_index = model_metadata.layers[params.layer_index].module_index;
+    if (HALF_CARD_NOTE_STATE && (stream_index == 0u || stream_index == 2u)) {
+        return unpack2x16float(pack_fp16_storage(vec2<f32>(value, 0.0))).x;
+    }
+    return value;
+}
+
 /*__TRANSFORM_LANE_SUM__*/
 
 const BUF_X: u32 = 0u;
@@ -277,6 +288,9 @@ fn layer_norm(
         stride >>= 1u;
     }
     let mean = extra[AUX_OFFSET] / f32(count);
+    // Every invocation must capture the mean before reduction lanes reuse
+    // its shared slot for variance. Separate waves are not lockstep.
+    workgroupBarrier();
 
     var variance_sum = 0.0;
     index = lane;
@@ -411,6 +425,13 @@ fn load_shifted_norm(
             );
         }
         copy_values(BUF_TMP0, BUF_X, CHANNELS, lane);
+        var channel = lane;
+        loop {
+            if (channel >= CHANNELS) { break; }
+            x[channel] = stored_state(x[channel]);
+            channel += 128u;
+        }
+        workgroupBarrier();
     } else if ((row_info.flags & ROW_HAS_STATE) != 0u) {
         var channel = lane;
         let offset = select(0u, CHANNEL_STATE_OFFSET, channel_mixer);
@@ -791,7 +812,7 @@ fn process_output(input_row: u32, lane: u32, state: ptr<function, array<f32, 32>
         let next = (*state)[column] * w_rows[vector_base + column]
             - deformation * k_rows[vector_base + column]
             + value * k_rows[vector_base + column];
-        (*state)[column] = next;
+        (*state)[column] = stored_state(next);
         output += next * r_rows[vector_base + column];
         column += 1u;
     }

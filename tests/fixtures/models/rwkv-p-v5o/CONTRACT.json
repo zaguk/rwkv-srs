@@ -1,0 +1,30 @@
+{
+  "canonical_version": "v5o",
+  "model_format": "srs_rwkv_binary_immediate_direct_v5o_v3",
+  "model_input_schema": "v5o_retained_shared_clock_summaries_275_v3",
+  "feature_state_schema": "v5o_retained_shared_feature_state_v1",
+  "output_schema": "v5o_optional_immediate_pass_with_compact_innovation_v1",
+  "training_variant": "v5o-a",
+  "source_checkpoint_sha256": "aabb4fe938043216034dfd4093ef789d5c70ce1c9215c91f5cfe5e27381e4be9",
+  "selected_decay_update": 18000,
+  "architecture_metadata_note": "model/model_config.json is the inherited original-port architecture/reference description, not V5o-a training provenance",
+  "stored_feature_width": 149,
+  "encoded_feature_width": 275,
+  "tensor_count": 502,
+  "parameter_count": 2574881,
+  "artifacts": {
+    "model/v5o-a.safetensors": "cbd926611b31642e4041421b8cc3b8d800f0bcf5c28db39d4a852f0488d35a9d",
+    "model/model_config.json": "f29b89b84782213571b6b064c03298acc2918af01913d75237c9ee5cc789f83b",
+    "model/feature_order.json": "80b1cf3be1b9190904c651bab69513006271db2496639f080a2d6ea83248e26d",
+    "model/temporal_statistics.json": "169b3d8ec0b2d4df69f246c729e22a34e9422fe628d2a6c97b44df6d734c4501",
+    "model/tensor_manifest.json": "acc4e6a71d723a742bc9a20348b8961b3bc4f2aba899c59405dda9b16011334e"
+  },
+  "release_reference": {
+    "repository_path": "tests/release/fixtures/v5o_frozen_outputs.json",
+    "sha256": "6961e5439431e6af0c89842d43f871540726159c3cba75dddb0bb61361857b40",
+    "synthetic": true,
+    "generated_using_rust": false,
+    "generator": "scripts/generate_v5o_causal_fixture.py",
+    "absolute_probability_tolerance": 0.000002
+  }
+}

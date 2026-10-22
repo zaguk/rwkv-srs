@@ -21,6 +21,8 @@ RUNTIME_PACKAGE_FILES = frozenset(
         "rwkv_srs/live.py",
         "rwkv_srs/prediction_batch.py",
         "rwkv_srs/review_batch.py",
+        "rwkv_srs/v5o_batch.py",
+        "rwkv_srs/backends/_v5o.py",
         "rwkv_srs/backends/__init__.py",
         "rwkv_srs/backends/rust.py",
     }

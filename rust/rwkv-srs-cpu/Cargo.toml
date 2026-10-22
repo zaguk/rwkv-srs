@@ -1,6 +1,6 @@
 [package]
 name = "rwkv-srs-cpu-rs"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.87"
 description = "Native Rust/PyO3 runtime for RWKV-SRS inference"
@@ -21,6 +21,19 @@ module-name = "rwkv_srs._native"
 # extension scripts opt into extension-module when building an importable cdylib.
 default = []
 extension-module = ["pyo3/extension-module"]
+# Development bridge for the retained-card V5o model while its public runtime
+# is integrated. Qualification never adds a Python/Torch runtime dependency.
+v5o-qualification = []
+
+[[bin]]
+name = "v5o-qualify"
+path = "src/bin/v5o_qualify.rs"
+required-features = ["v5o-qualification"]
+
+[[bin]]
+name = "v5o-population"
+path = "src/bin/v5o_population.rs"
+required-features = ["v5o-qualification"]
 
 [dependencies]
 anyhow = "1"
@@ -29,6 +42,8 @@ pyo3 = { version = "0.22", features = ["abi3-py39"] }
 candle-core = "0.9"
 candle-nn = "0.9"
 safetensors = "0.7"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+serde = { version = "1", features = ["derive"] }
 rayon = "1.7"
 num_cpus = "1"
 bytemuck = { version = "1.24", features = ["derive"] }

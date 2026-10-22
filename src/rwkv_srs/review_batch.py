@@ -25,6 +25,10 @@ def _native_review_batch_type() -> Any:
 class ReviewBatch:
     """Immutable native process rows for high-throughput history ingestion.
 
+    This compact record is the frozen V1 transport. V5o callers use
+    :class:`~rwkv_srs.V5oReviewBatch`, whose separate versioned schema retains
+    exact timestamp context.
+
     ``ReviewBatch(reviews)`` parses ordinary mapping rows once in Rust. For a
     columnar producer, :meth:`from_buffer` accepts contiguous fixed records in
     this little-endian layout::
@@ -58,9 +62,13 @@ class ReviewBatch:
         if not view.c_contiguous:
             raise ValueError("records must be C-contiguous.")
         try:
-            encoded = records if isinstance(records, bytes) else view.cast("B").tobytes()
+            encoded = (
+                records if isinstance(records, bytes) else view.cast("B").tobytes()
+            )
         except TypeError as exc:
-            raise ValueError("records must be castable to a contiguous byte buffer.") from exc
+            raise ValueError(
+                "records must be castable to a contiguous byte buffer."
+            ) from exc
         native_type = _native_review_batch_type()
         return cls._from_native(native_type.from_record_buffer(encoded))
 
@@ -79,10 +87,13 @@ class ReviewBatch:
         start, end, step = index.indices(len(self))
         if step != 1:
             raise ValueError("ReviewBatch slices must use a step of 1.")
-        return self._slice(start, end)
+        return self._slice(start, max(start, end))
 
     def __setattr__(self, name: str, value: Any) -> None:
         del name, value
+        raise AttributeError("ReviewBatch is immutable.")
+
+    def __delattr__(self, name: str) -> None:
         raise AttributeError("ReviewBatch is immutable.")
 
     def _slice(self, start: int, end: int) -> ReviewBatch:

@@ -80,19 +80,28 @@ thread_local! {
         RefCell::new(TimeMixerOutputScratchPool::default());
 }
 
-static PREDICT_MANY_LIGHTNING_APPROXIMATIONS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
-struct PredictManyLightningActivityGuard;
+thread_local! {
+    static PREDICT_MANY_LIGHTNING_APPROXIMATIONS_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+struct PredictManyLightningActivityGuard {
+    previous: bool,
+}
+
+fn predict_many_lightning_active() -> bool {
+    PREDICT_MANY_LIGHTNING_APPROXIMATIONS_ACTIVE.with(std::cell::Cell::get)
+}
 
 impl PredictManyLightningActivityGuard {
-    fn enter() -> Self {
-        PREDICT_MANY_LIGHTNING_APPROXIMATIONS_ACTIVE.fetch_add(1, Ordering::AcqRel);
-        Self
+    fn enter(active: bool) -> Self {
+        let previous =
+            PREDICT_MANY_LIGHTNING_APPROXIMATIONS_ACTIVE.with(|flag| flag.replace(active));
+        Self { previous }
     }
 }
 
 impl Drop for PredictManyLightningActivityGuard {
     fn drop(&mut self) {
-        PREDICT_MANY_LIGHTNING_APPROXIMATIONS_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+        PREDICT_MANY_LIGHTNING_APPROXIMATIONS_ACTIVE.with(|flag| flag.set(self.previous));
     }
 }
 
@@ -135,8 +144,8 @@ fn predict_many_lightning_decay_lut() -> Option<&'static TimeDecayLut> {
     .as_ref()
 }
 
-pub(super) fn predict_many_lightning_time_decay_w_scalar(d: f32) -> f32 {
-    if PREDICT_MANY_LIGHTNING_APPROXIMATIONS_ACTIVE.load(Ordering::Relaxed) == 0 {
+pub(super) fn predict_many_lightning_time_decay_w_scalar(d: f32, approximate: bool) -> f32 {
+    if !approximate {
         return time_decay_w_scalar(d);
     }
 
@@ -181,8 +190,8 @@ fn predict_many_lightning_activation_lut() -> Option<&'static ActivationLut> {
     .as_ref()
 }
 
-pub(super) fn predict_many_lightning_sigmoid_scalar(value: f32) -> f32 {
-    if PREDICT_MANY_LIGHTNING_APPROXIMATIONS_ACTIVE.load(Ordering::Relaxed) == 0 {
+pub(super) fn predict_many_lightning_sigmoid_scalar(value: f32, approximate: bool) -> f32 {
+    if !approximate {
         return sigmoid_scalar(value);
     }
 
@@ -206,8 +215,8 @@ pub(super) fn predict_many_lightning_sigmoid_scalar(value: f32) -> f32 {
         .unwrap_or_else(|| sigmoid_scalar(value))
 }
 
-pub(super) fn predict_many_lightning_tanh_scalar(value: f32) -> f32 {
-    if PREDICT_MANY_LIGHTNING_APPROXIMATIONS_ACTIVE.load(Ordering::Relaxed) == 0 {
+pub(super) fn predict_many_lightning_tanh_scalar(value: f32, approximate: bool) -> f32 {
+    if !approximate {
         return value.tanh();
     }
 
@@ -231,44 +240,61 @@ pub(super) fn predict_many_lightning_tanh_scalar(value: f32) -> f32 {
         .unwrap_or_else(|| value.tanh())
 }
 
-#[inline]
-pub(super) fn use_direct_time_mixer_activation_scalars() -> bool {
-    direct_time_mixer_activation_scalars_enabled()
-        && PREDICT_MANY_LIGHTNING_APPROXIMATIONS_ACTIVE.load(Ordering::Relaxed) == 0
+// Captured on the operation's calling thread and copied into Rayon closures.
+// Workers must not infer their policy from another runtime's active operation.
+#[derive(Clone, Copy)]
+pub(super) struct TimeMixerActivationPolicy {
+    direct: bool,
+    approximate: bool,
 }
 
 #[inline]
-pub(super) fn time_mixer_sigmoid_scalar(value: f32, use_direct_activation_scalars: bool) -> f32 {
-    if use_direct_activation_scalars {
-        sigmoid_scalar(value)
-    } else {
-        predict_many_lightning_sigmoid_scalar(value)
+pub(super) fn time_mixer_activation_policy() -> TimeMixerActivationPolicy {
+    let approximate = predict_many_lightning_active();
+    TimeMixerActivationPolicy {
+        direct: direct_time_mixer_activation_scalars_enabled() && !approximate,
+        approximate,
     }
 }
 
 #[inline]
-pub(super) fn time_mixer_tanh_scalar(value: f32, use_direct_activation_scalars: bool) -> f32 {
-    if use_direct_activation_scalars {
+pub(super) fn time_mixer_sigmoid_scalar(
+    value: f32,
+    activation_policy: TimeMixerActivationPolicy,
+) -> f32 {
+    if activation_policy.direct {
+        sigmoid_scalar(value)
+    } else {
+        predict_many_lightning_sigmoid_scalar(value, activation_policy.approximate)
+    }
+}
+
+#[inline]
+pub(super) fn time_mixer_tanh_scalar(
+    value: f32,
+    activation_policy: TimeMixerActivationPolicy,
+) -> f32 {
+    if activation_policy.direct {
         value.tanh()
     } else {
-        predict_many_lightning_tanh_scalar(value)
+        predict_many_lightning_tanh_scalar(value, activation_policy.approximate)
     }
 }
 
 #[inline]
 pub(super) fn time_mixer_time_decay_w_scalar(
     value: f32,
-    use_direct_activation_scalars: bool,
+    activation_policy: TimeMixerActivationPolicy,
 ) -> f32 {
-    if use_direct_activation_scalars {
+    if activation_policy.direct {
         time_decay_w_scalar(value)
     } else {
-        predict_many_lightning_time_decay_w_scalar(value)
+        predict_many_lightning_time_decay_w_scalar(value, activation_policy.approximate)
     }
 }
 
 pub(super) fn predict_many_lightning_time_decay_w_b1c(d: &Tensor) -> Result<Tensor> {
-    if PREDICT_MANY_LIGHTNING_APPROXIMATIONS_ACTIVE.load(Ordering::Relaxed) == 0 {
+    if !predict_many_lightning_active() {
         return time_decay_w_b1c(d);
     }
 
@@ -302,13 +328,13 @@ pub(super) fn predict_many_lightning_time_decay_w_b1c(d: &Tensor) -> Result<Tens
         }
     }
     for d in d_values {
-        w_values.push(predict_many_lightning_time_decay_w_scalar(*d));
+        w_values.push(predict_many_lightning_time_decay_w_scalar(*d, true));
     }
     Tensor::from_vec(w_values, (batch_size, 1usize, channels), d.device())
 }
 
 pub(super) fn predict_many_lightning_lora_rank_limit() -> Option<usize> {
-    if PREDICT_MANY_LIGHTNING_APPROXIMATIONS_ACTIVE.load(Ordering::Relaxed) == 0 {
+    if !predict_many_lightning_active() {
         return None;
     }
 
@@ -324,7 +350,11 @@ pub(super) fn predict_many_lightning_lora_effective_rank(lora_dim: usize) -> usi
 pub(super) fn with_predict_many_lightning_approximations<T>(
     f: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    let _activity = PredictManyLightningActivityGuard::enter();
+    with_time_mixer_prediction_scope(true, f)
+}
+
+pub(super) fn with_time_mixer_prediction_scope<T>(active: bool, f: impl FnOnce() -> T) -> T {
+    let _activity = PredictManyLightningActivityGuard::enter(active);
     f()
 }
 
@@ -591,14 +621,14 @@ pub(super) fn time_mixer_lora_decay_rank_zero_values(
         return None;
     }
 
-    let use_direct_activation_scalars = use_direct_time_mixer_activation_scalars();
+    let activation_policy = time_mixer_activation_policy();
     let a_channel_values = a_bias
         .iter()
-        .map(|value| time_mixer_sigmoid_scalar(*value, use_direct_activation_scalars))
+        .map(|value| time_mixer_sigmoid_scalar(*value, activation_policy))
         .collect::<Vec<_>>();
     let w_channel_values = d_bias
         .iter()
-        .map(|value| time_mixer_time_decay_w_scalar(*value, use_direct_activation_scalars))
+        .map(|value| time_mixer_time_decay_w_scalar(*value, activation_policy))
         .collect::<Vec<_>>();
     Some(TimeMixerLoraDecayScratchValues {
         batch_size,
@@ -669,17 +699,15 @@ pub(super) enum TimeMixerLoraProjectionActivation {
 pub(super) fn apply_time_mixer_lora_projection_activation(
     value: f32,
     activation: TimeMixerLoraProjectionActivation,
-    use_direct_activation_scalars: bool,
+    activation_policy: TimeMixerActivationPolicy,
 ) -> f32 {
     match activation {
         TimeMixerLoraProjectionActivation::Sigmoid => {
-            time_mixer_sigmoid_scalar(value, use_direct_activation_scalars)
+            time_mixer_sigmoid_scalar(value, activation_policy)
         }
-        TimeMixerLoraProjectionActivation::Tanh => {
-            time_mixer_tanh_scalar(value, use_direct_activation_scalars)
-        }
+        TimeMixerLoraProjectionActivation::Tanh => time_mixer_tanh_scalar(value, activation_policy),
         TimeMixerLoraProjectionActivation::TimeDecayW => {
-            time_mixer_time_decay_w_scalar(value, use_direct_activation_scalars)
+            time_mixer_time_decay_w_scalar(value, activation_policy)
         }
     }
 }
@@ -695,7 +723,7 @@ pub(super) fn time_mixer_lora_project_row_activated(
     bias_values: Option<&[f32]>,
     output_row: &mut [f32],
     activation: TimeMixerLoraProjectionActivation,
-    use_direct_activation_scalars: bool,
+    activation_policy: TimeMixerActivationPolicy,
 ) {
     time_mixer_lora_project_row(
         dot_kernel,
@@ -708,11 +736,7 @@ pub(super) fn time_mixer_lora_project_row_activated(
         output_row,
     );
     for value in &mut output_row[..output_count] {
-        *value = apply_time_mixer_lora_projection_activation(
-            *value,
-            activation,
-            use_direct_activation_scalars,
-        );
+        *value = apply_time_mixer_lora_projection_activation(*value, activation, activation_policy);
     }
 }
 
@@ -776,7 +800,7 @@ pub(super) fn time_mixer_lora_decay_scratch_values_native_with_kernel(
 
     let a_lora_dim = a_lora_a.out_dim;
     let a_lora_effective_dim = predict_many_lightning_lora_effective_rank(a_lora_dim);
-    let use_direct_activation_scalars = use_direct_time_mixer_activation_scalars();
+    let activation_policy = time_mixer_activation_policy();
     let fuse_lora_activations = native_time_mixer_lora_activation_fusion_enabled();
     let mut a_hidden = vec![0.0f32; batch_size * a_lora_dim];
     let a_total_start = ProfileTimer::start(profile.is_some());
@@ -816,7 +840,7 @@ pub(super) fn time_mixer_lora_decay_scratch_values_native_with_kernel(
                 Some(a_bias),
                 out_row,
                 TimeMixerLoraProjectionActivation::Sigmoid,
-                use_direct_activation_scalars,
+                activation_policy,
             );
         }
         let elapsed_ns = start.elapsed_ns();
@@ -845,8 +869,7 @@ pub(super) fn time_mixer_lora_decay_scratch_values_native_with_kernel(
 
         let start = ProfileTimer::start(profile.is_some());
         for index in 0..bxc_len {
-            a_values[index] =
-                time_mixer_sigmoid_scalar(a_raw[index], use_direct_activation_scalars);
+            a_values[index] = time_mixer_sigmoid_scalar(a_raw[index], activation_policy);
         }
         profile_add!(profile, time_mixer.lora_a_activation_ns, start.elapsed_ns());
     }
@@ -872,7 +895,7 @@ pub(super) fn time_mixer_lora_decay_scratch_values_native_with_kernel(
                 None,
                 hidden_row,
                 TimeMixerLoraProjectionActivation::Sigmoid,
-                use_direct_activation_scalars,
+                activation_policy,
             );
         } else {
             time_mixer_lora_project_row(
@@ -894,7 +917,7 @@ pub(super) fn time_mixer_lora_decay_scratch_values_native_with_kernel(
     if !fuse_lora_activations {
         let start = ProfileTimer::start(profile.is_some());
         for value in &mut gate_hidden {
-            *value = time_mixer_sigmoid_scalar(*value, use_direct_activation_scalars);
+            *value = time_mixer_sigmoid_scalar(*value, activation_policy);
         }
         profile_add!(
             profile,
@@ -948,7 +971,7 @@ pub(super) fn time_mixer_lora_decay_scratch_values_native_with_kernel(
                 None,
                 hidden_row,
                 TimeMixerLoraProjectionActivation::Tanh,
-                use_direct_activation_scalars,
+                activation_policy,
             );
         } else {
             time_mixer_lora_project_row(
@@ -970,7 +993,7 @@ pub(super) fn time_mixer_lora_decay_scratch_values_native_with_kernel(
     if !fuse_lora_activations {
         let start = ProfileTimer::start(profile.is_some());
         for value in &mut d_hidden {
-            *value = time_mixer_tanh_scalar(*value, use_direct_activation_scalars);
+            *value = time_mixer_tanh_scalar(*value, activation_policy);
         }
         profile_add!(profile, time_mixer.lora_d_activation_ns, start.elapsed_ns());
     }
@@ -992,7 +1015,7 @@ pub(super) fn time_mixer_lora_decay_scratch_values_native_with_kernel(
                 Some(d_bias),
                 out_row,
                 TimeMixerLoraProjectionActivation::TimeDecayW,
-                use_direct_activation_scalars,
+                activation_policy,
             );
         }
         let elapsed_ns = start.elapsed_ns();
@@ -1021,8 +1044,7 @@ pub(super) fn time_mixer_lora_decay_scratch_values_native_with_kernel(
 
         let start = ProfileTimer::start(profile.is_some());
         for index in 0..bxc_len {
-            w_values[index] =
-                time_mixer_time_decay_w_scalar(d_raw[index], use_direct_activation_scalars);
+            w_values[index] = time_mixer_time_decay_w_scalar(d_raw[index], activation_policy);
         }
         profile_add!(
             profile,
@@ -1077,7 +1099,7 @@ pub(super) fn time_mixer_lora_decay_scratch_values_native_from_input_values_with
 
     let a_lora_dim = a_lora_a.out_dim;
     let a_lora_effective_dim = predict_many_lightning_lora_effective_rank(a_lora_dim);
-    let use_direct_activation_scalars = use_direct_time_mixer_activation_scalars();
+    let activation_policy = time_mixer_activation_policy();
     let fuse_lora_activations = native_time_mixer_lora_activation_fusion_enabled();
     let mut a_hidden = vec![0.0f32; batch_size * a_lora_dim];
     let a_total_start = ProfileTimer::start(profile.is_some());
@@ -1117,7 +1139,7 @@ pub(super) fn time_mixer_lora_decay_scratch_values_native_from_input_values_with
                 Some(a_bias),
                 out_row,
                 TimeMixerLoraProjectionActivation::Sigmoid,
-                use_direct_activation_scalars,
+                activation_policy,
             );
         }
         let elapsed_ns = start.elapsed_ns();
@@ -1146,8 +1168,7 @@ pub(super) fn time_mixer_lora_decay_scratch_values_native_from_input_values_with
 
         let start = ProfileTimer::start(profile.is_some());
         for index in 0..bxc_len {
-            a_values[index] =
-                time_mixer_sigmoid_scalar(a_raw[index], use_direct_activation_scalars);
+            a_values[index] = time_mixer_sigmoid_scalar(a_raw[index], activation_policy);
         }
         profile_add!(profile, time_mixer.lora_a_activation_ns, start.elapsed_ns());
     }
@@ -1173,7 +1194,7 @@ pub(super) fn time_mixer_lora_decay_scratch_values_native_from_input_values_with
                 None,
                 hidden_row,
                 TimeMixerLoraProjectionActivation::Sigmoid,
-                use_direct_activation_scalars,
+                activation_policy,
             );
         } else {
             time_mixer_lora_project_row(
@@ -1195,7 +1216,7 @@ pub(super) fn time_mixer_lora_decay_scratch_values_native_from_input_values_with
     if !fuse_lora_activations {
         let start = ProfileTimer::start(profile.is_some());
         for value in &mut gate_hidden {
-            *value = time_mixer_sigmoid_scalar(*value, use_direct_activation_scalars);
+            *value = time_mixer_sigmoid_scalar(*value, activation_policy);
         }
         profile_add!(
             profile,
@@ -1249,7 +1270,7 @@ pub(super) fn time_mixer_lora_decay_scratch_values_native_from_input_values_with
                 None,
                 hidden_row,
                 TimeMixerLoraProjectionActivation::Tanh,
-                use_direct_activation_scalars,
+                activation_policy,
             );
         } else {
             time_mixer_lora_project_row(
@@ -1271,7 +1292,7 @@ pub(super) fn time_mixer_lora_decay_scratch_values_native_from_input_values_with
     if !fuse_lora_activations {
         let start = ProfileTimer::start(profile.is_some());
         for value in &mut d_hidden {
-            *value = time_mixer_tanh_scalar(*value, use_direct_activation_scalars);
+            *value = time_mixer_tanh_scalar(*value, activation_policy);
         }
         profile_add!(profile, time_mixer.lora_d_activation_ns, start.elapsed_ns());
     }
@@ -1293,7 +1314,7 @@ pub(super) fn time_mixer_lora_decay_scratch_values_native_from_input_values_with
                 Some(d_bias),
                 out_row,
                 TimeMixerLoraProjectionActivation::TimeDecayW,
-                use_direct_activation_scalars,
+                activation_policy,
             );
         }
         let elapsed_ns = start.elapsed_ns();
@@ -1322,8 +1343,7 @@ pub(super) fn time_mixer_lora_decay_scratch_values_native_from_input_values_with
 
         let start = ProfileTimer::start(profile.is_some());
         for index in 0..bxc_len {
-            w_values[index] =
-                time_mixer_time_decay_w_scalar(d_raw[index], use_direct_activation_scalars);
+            w_values[index] = time_mixer_time_decay_w_scalar(d_raw[index], activation_policy);
         }
         profile_add!(
             profile,
@@ -1365,8 +1385,47 @@ pub(super) fn time_mixer_forward_profiled_options(
     v0_bc: &Tensor,
     state: Option<(&Tensor, &Tensor)>,
     return_state: bool,
+    profile: Option<&mut ForwardProfile>,
+) -> Result<(Tensor, Tensor, Option<Tensor>, Option<Tensor>)> {
+    time_mixer_forward_profiled_options_with_rows(
+        weights,
+        in_bc,
+        v0_bc,
+        state,
+        return_state,
+        None,
+        profile,
+    )
+}
+
+pub(super) fn time_mixer_forward_profiled_options_with_rows(
+    weights: &Rwkv7RnnTimeMixerWeights,
+    in_bc: &Tensor,
+    v0_bc: &Tensor,
+    state: Option<(&Tensor, &Tensor)>,
+    return_state: bool,
+    borrowed_state: Option<(&Tensor, &[&Tensor])>,
     mut profile: Option<&mut ForwardProfile>,
 ) -> Result<(Tensor, Tensor, Option<Tensor>, Option<Tensor>)> {
+    if borrowed_state.is_some() && (return_state || state.is_some()) {
+        bail!("borrowed WKV rows require an exclusively observational state input");
+    }
+    let widened = state
+        .map(|(shift, state)| -> Result<_> {
+            let keep_half = !return_state
+                && state.dtype() == DType::F16
+                && crate::ops::half_state_readout_enabled();
+            Ok((
+                shift.to_dtype(DType::F32)?,
+                if keep_half {
+                    state.clone()
+                } else {
+                    state.to_dtype(DType::F32)?
+                },
+            ))
+        })
+        .transpose()?;
+    let state = widened.as_ref().map(|(shift, state)| (shift, state));
     let total_start = ProfileTimer::start(profile.is_some());
     profile_inc!(profile, time_mixer.calls);
 
@@ -1389,7 +1448,7 @@ pub(super) fn time_mixer_forward_profiled_options(
     profile_add!(profile, time_mixer.layer_norm_ns, start.elapsed_ns());
 
     let start = ProfileTimer::start(profile.is_some());
-    let zero_state = if state.is_none() {
+    let zero_state = if state.is_none() && borrowed_state.is_none() {
         Some(Tensor::zeros(
             (batch_size, 1usize, heads, head_size, head_size),
             DType::F32,
@@ -1398,8 +1457,8 @@ pub(super) fn time_mixer_forward_profiled_options(
     } else {
         None
     };
-    let (x_shift_b1c, state_b1hkk) = match state {
-        Some((x_shift_b1c, state_b1hkk)) => {
+    let (x_shift_b1c, state_b1hkk) = match (state, borrowed_state) {
+        (Some((x_shift_b1c, state_b1hkk)), None) => {
             validate_time_mixer_state_shapes(
                 x_shift_b1c,
                 state_b1hkk,
@@ -1408,9 +1467,22 @@ pub(super) fn time_mixer_forward_profiled_options(
                 heads,
                 head_size,
             )?;
-            (x_shift_b1c, state_b1hkk)
+            (
+                x_shift_b1c,
+                crate::ops::TimestepStateInput::Packed(state_b1hkk),
+            )
         }
-        None => (&x_b1c, zero_state.as_ref().expect("zero state is set")),
+        (None, Some((shift, rows))) => {
+            if shift.dims() != [batch_size, 1, channels] || rows.len() != batch_size {
+                bail!("invalid borrowed TimeMixer shift/row count");
+            }
+            (shift, crate::ops::TimestepStateInput::Rows(rows))
+        }
+        (None, None) => (
+            &x_b1c,
+            crate::ops::TimestepStateInput::Packed(zero_state.as_ref().expect("zero state is set")),
+        ),
+        (Some(_), Some(_)) => unreachable!("exclusive state inputs checked above"),
     };
     profile_add!(profile, time_mixer.state_ns, start.elapsed_ns());
 
@@ -1501,7 +1573,7 @@ pub(super) fn time_mixer_forward_profiled_options(
                                         &projection_values,
                                         &v_mix_values,
                                         &lora_values,
-                                        state_b1hkk,
+                                        state_b1hkk.packed_tensor()?,
                                         weights,
                                         heads,
                                         head_size,
@@ -1515,7 +1587,7 @@ pub(super) fn time_mixer_forward_profiled_options(
                                         &projection_values,
                                         &v_mix_values,
                                         &lora_values,
-                                        state_b1hkk,
+                                        state_b1hkk.packed_tensor()?,
                                         weights,
                                         heads,
                                         head_size,
@@ -1622,7 +1694,7 @@ pub(super) fn time_mixer_forward_profiled_options(
                                     &lora_values,
                                     &k_scale_b1h,
                                     &v_scale_b1h,
-                                    state_b1hkk,
+                                    state_b1hkk.packed_tensor()?,
                                     weights,
                                     heads,
                                     head_size,
@@ -1639,7 +1711,7 @@ pub(super) fn time_mixer_forward_profiled_options(
                                     &lora_values,
                                     &k_scale_b1h,
                                     &v_scale_b1h,
-                                    state_b1hkk,
+                                    state_b1hkk.packed_tensor()?,
                                     weights,
                                     heads,
                                     head_size,
@@ -1788,7 +1860,7 @@ pub(super) fn time_mixer_forward_profiled_options(
                             &lora_values,
                             &k_scale_b1h,
                             &v_scale_b1h,
-                            state_b1hkk,
+                            state_b1hkk.packed_tensor()?,
                             weights,
                             heads,
                             head_size,
@@ -1805,7 +1877,7 @@ pub(super) fn time_mixer_forward_profiled_options(
                             &lora_values,
                             &k_scale_b1h,
                             &v_scale_b1h,
-                            state_b1hkk,
+                            state_b1hkk.packed_tensor()?,
                             weights,
                             heads,
                             head_size,
@@ -1897,7 +1969,7 @@ pub(super) fn time_mixer_forward_profiled_options(
                         &lora_values,
                         &k_scale_b1h,
                         &v_scale_b1h,
-                        state_b1hkk,
+                        state_b1hkk.packed_tensor()?,
                         weights,
                         heads,
                         head_size,
@@ -1914,7 +1986,7 @@ pub(super) fn time_mixer_forward_profiled_options(
                         &lora_values,
                         &k_scale_b1h,
                         &v_scale_b1h,
-                        state_b1hkk,
+                        state_b1hkk.packed_tensor()?,
                         weights,
                         heads,
                         head_size,
@@ -1983,7 +2055,7 @@ pub(super) fn time_mixer_forward_profiled_options(
                 &a_b1c,
                 &k_scale_b1h,
                 &v_scale_b1h,
-                state_b1hkk,
+                state_b1hkk.packed_tensor()?,
                 weights,
                 heads,
                 head_size,
@@ -2001,7 +2073,7 @@ pub(super) fn time_mixer_forward_profiled_options(
                 &a_b1c,
                 &k_scale_b1h,
                 &v_scale_b1h,
-                state_b1hkk,
+                state_b1hkk.packed_tensor()?,
                 weights,
                 heads,
                 head_size,
@@ -2136,7 +2208,7 @@ pub(super) fn time_mixer_forward_profiled_options(
                     &a_b1c,
                     &k_scale_b1h,
                     &v_scale_b1h,
-                    state_b1hkk,
+                    state_b1hkk.packed_tensor()?,
                     heads,
                     head_size,
                     Some(&mut profile.time_mixer.single_timestep),
@@ -2150,7 +2222,7 @@ pub(super) fn time_mixer_forward_profiled_options(
                     &a_b1c,
                     &k_scale_b1h,
                     &v_scale_b1h,
-                    state_b1hkk,
+                    state_b1hkk.packed_tensor()?,
                     heads,
                     head_size,
                     None,
@@ -2167,7 +2239,7 @@ pub(super) fn time_mixer_forward_profiled_options(
                     &a_b1c,
                     &k_scale_b1h,
                     &v_scale_b1h,
-                    state_b1hkk,
+                    state_b1hkk.packed_tensor()?,
                     heads,
                     head_size,
                     Some(&mut profile.time_mixer.single_timestep),
@@ -2181,7 +2253,7 @@ pub(super) fn time_mixer_forward_profiled_options(
                     &a_b1c,
                     &k_scale_b1h,
                     &v_scale_b1h,
-                    state_b1hkk,
+                    state_b1hkk.packed_tensor()?,
                     heads,
                     head_size,
                     None,
@@ -2199,7 +2271,10 @@ pub(super) fn time_mixer_forward_profiled_options(
         let w_bhk = w_b1hk.squeeze(1)?;
         let a_bhk = a_b1hk.squeeze(1)?;
         let k_deformed_bhk = k_deformed_b1hk.squeeze(1)?;
-        let state_bhkk = state_b1hkk.squeeze(1)?;
+        let packed_state_bhkk = match state_b1hkk {
+            crate::ops::TimestepStateInput::Packed(tensor) => Some(tensor.squeeze(1)?),
+            crate::ops::TimestepStateInput::Rows(_) => None,
+        };
         profile_add!(
             profile,
             time_mixer.recurrence_squeeze_ns,
@@ -2208,6 +2283,9 @@ pub(super) fn time_mixer_forward_profiled_options(
 
         let start = ProfileTimer::start(profile.is_some());
         let (out_bhk, next_state_bhkk) = if return_state {
+            let state_bhkk = packed_state_bhkk
+                .as_ref()
+                .expect("state-producing WKV is packed");
             let (out_bhk, next_state_bhkk) = if let Some(profile) = profile.as_deref_mut() {
                 single_timestep_profiled(
                     &r_bhk,
@@ -2233,26 +2311,30 @@ pub(super) fn time_mixer_forward_profiled_options(
             };
             (out_bhk, Some(next_state_bhkk))
         } else {
+            let source = match packed_state_bhkk.as_ref() {
+                Some(tensor) => crate::ops::TimestepStateInput::Packed(tensor),
+                None => state_b1hkk,
+            };
             let out_bhk = if let Some(profile) = profile.as_deref_mut() {
-                single_timestep_output_profiled(
+                crate::ops::single_timestep_output_with_state_profiled(
                     &r_bhk,
                     &k_bhk,
                     &v_bhk,
                     &w_bhk,
                     &a_bhk,
                     &k_deformed_bhk,
-                    &state_bhkk,
+                    source,
                     Some(&mut profile.time_mixer.single_timestep),
                 )?
             } else {
-                single_timestep_output_profiled(
+                crate::ops::single_timestep_output_with_state_profiled(
                     &r_bhk,
                     &k_bhk,
                     &v_bhk,
                     &w_bhk,
                     &a_bhk,
                     &k_deformed_bhk,
-                    &state_bhkk,
+                    source,
                     None,
                 )?
             };
@@ -3285,7 +3367,7 @@ pub(super) fn time_mixer_lerp_projection_scratch_native_with_kernel(
     let mut k_row = vec![0.0f32; channels];
     let mut k_scale_row = vec![0.0f32; channels];
     let mut v_scale_row = vec![0.0f32; channels];
-    let use_direct_activation_scalars = use_direct_time_mixer_activation_scalars();
+    let activation_policy = time_mixer_activation_policy();
     for batch_index in 0..batch_size {
         let batch_base = batch_index * channels;
         for channel_index in 0..channels {
@@ -3342,11 +3424,11 @@ pub(super) fn time_mixer_lerp_projection_scratch_native_with_kernel(
                 );
                 k_scale_values[scale_base + head_index] = time_mixer_sigmoid_scalar(
                     k_scale_bias_values[head_index] + k_scale_value,
-                    use_direct_activation_scalars,
+                    activation_policy,
                 );
                 v_scale_values[scale_base + head_index] = time_mixer_sigmoid_scalar(
                     v_scale_bias_values[head_index] + v_scale_value,
-                    use_direct_activation_scalars,
+                    activation_policy,
                 );
             }
         } else {
@@ -3358,12 +3440,12 @@ pub(super) fn time_mixer_lerp_projection_scratch_native_with_kernel(
                 k_scale_values[scale_base + head_index] = time_mixer_sigmoid_scalar(
                     k_scale_bias_values[head_index]
                         + linear_dot(dot_kernel, &k_scale_row, k_scale_weight_row),
-                    use_direct_activation_scalars,
+                    activation_policy,
                 );
                 v_scale_values[scale_base + head_index] = time_mixer_sigmoid_scalar(
                     v_scale_bias_values[head_index]
                         + linear_dot(dot_kernel, &v_scale_row, v_scale_weight_row),
-                    use_direct_activation_scalars,
+                    activation_policy,
                 );
             }
         }
@@ -3499,7 +3581,7 @@ pub(super) fn time_mixer_lerp_projection_scratch_values_native_with_kernel(
             vec![0.0f32; channels],
         )
     };
-    let use_direct_activation_scalars = use_direct_time_mixer_activation_scalars();
+    let activation_policy = time_mixer_activation_policy();
     for batch_index in 0..batch_size {
         let batch_base = batch_index * channels;
         for channel_index in 0..channels {
@@ -3556,11 +3638,11 @@ pub(super) fn time_mixer_lerp_projection_scratch_values_native_with_kernel(
                 );
                 k_scale_values[scale_base + head_index] = time_mixer_sigmoid_scalar(
                     k_scale_bias_values[head_index] + k_scale_value,
-                    use_direct_activation_scalars,
+                    activation_policy,
                 );
                 v_scale_values[scale_base + head_index] = time_mixer_sigmoid_scalar(
                     v_scale_bias_values[head_index] + v_scale_value,
-                    use_direct_activation_scalars,
+                    activation_policy,
                 );
             }
         } else {
@@ -3572,12 +3654,12 @@ pub(super) fn time_mixer_lerp_projection_scratch_values_native_with_kernel(
                 k_scale_values[scale_base + head_index] = time_mixer_sigmoid_scalar(
                     k_scale_bias_values[head_index]
                         + linear_dot(dot_kernel, &k_scale_row, k_scale_weight_row),
-                    use_direct_activation_scalars,
+                    activation_policy,
                 );
                 v_scale_values[scale_base + head_index] = time_mixer_sigmoid_scalar(
                     v_scale_bias_values[head_index]
                         + linear_dot(dot_kernel, &v_scale_row, v_scale_weight_row),
-                    use_direct_activation_scalars,
+                    activation_policy,
                 );
             }
         }
@@ -3716,7 +3798,7 @@ pub(super) fn time_mixer_lerp_projection_scratch_values_native_from_values_with_
         )
     };
 
-    let use_direct_activation_scalars = use_direct_time_mixer_activation_scalars();
+    let activation_policy = time_mixer_activation_policy();
     for batch_index in 0..batch_size {
         let batch_base = batch_index * channels;
         for channel_index in 0..channels {
@@ -3773,11 +3855,11 @@ pub(super) fn time_mixer_lerp_projection_scratch_values_native_from_values_with_
                 );
                 k_scale_values[scale_base + head_index] = time_mixer_sigmoid_scalar(
                     k_scale_bias_values[head_index] + k_scale_value,
-                    use_direct_activation_scalars,
+                    activation_policy,
                 );
                 v_scale_values[scale_base + head_index] = time_mixer_sigmoid_scalar(
                     v_scale_bias_values[head_index] + v_scale_value,
-                    use_direct_activation_scalars,
+                    activation_policy,
                 );
             }
         } else {
@@ -3789,12 +3871,12 @@ pub(super) fn time_mixer_lerp_projection_scratch_values_native_from_values_with_
                 k_scale_values[scale_base + head_index] = time_mixer_sigmoid_scalar(
                     k_scale_bias_values[head_index]
                         + linear_dot(dot_kernel, &k_scale_row, k_scale_weight_row),
-                    use_direct_activation_scalars,
+                    activation_policy,
                 );
                 v_scale_values[scale_base + head_index] = time_mixer_sigmoid_scalar(
                     v_scale_bias_values[head_index]
                         + linear_dot(dot_kernel, &v_scale_row, v_scale_weight_row),
-                    use_direct_activation_scalars,
+                    activation_policy,
                 );
             }
         }
@@ -3993,17 +4075,17 @@ pub(super) fn time_mixer_batched_lerp_projection_scratch_values_native_from_valu
         return Ok(None);
     }
 
-    let use_direct_activation_scalars = use_direct_time_mixer_activation_scalars();
+    let activation_policy = time_mixer_activation_policy();
     for batch_index in 0..batch_size {
         let scale_base = batch_index * heads;
         for head_index in 0..heads {
             k_scale_values[scale_base + head_index] = time_mixer_sigmoid_scalar(
                 k_scale_bias_values[head_index] + k_scale_values[scale_base + head_index],
-                use_direct_activation_scalars,
+                activation_policy,
             );
             v_scale_values[scale_base + head_index] = time_mixer_sigmoid_scalar(
                 v_scale_bias_values[head_index] + v_scale_values[scale_base + head_index],
-                use_direct_activation_scalars,
+                activation_policy,
             );
         }
 
@@ -4142,7 +4224,7 @@ pub(super) fn time_mixer_projection_group_native_with_kernel(
     let mut k_output_values = vec![0.0f32; bxc_len];
     let mut k_scale_values = vec![0.0f32; batch_size * heads];
     let mut v_scale_values = vec![0.0f32; batch_size * heads];
-    let use_direct_activation_scalars = use_direct_time_mixer_activation_scalars();
+    let activation_policy = time_mixer_activation_policy();
     for batch_index in 0..batch_size {
         let batch_base = batch_index * channels;
         let r_row = &r_input_values[batch_base..batch_base + channels];
@@ -4170,12 +4252,12 @@ pub(super) fn time_mixer_projection_group_native_with_kernel(
             k_scale_values[scale_base + head_index] = time_mixer_sigmoid_scalar(
                 k_scale_bias_values[head_index]
                     + linear_dot(dot_kernel, k_scale_row, k_scale_weight_row),
-                use_direct_activation_scalars,
+                activation_policy,
             );
             v_scale_values[scale_base + head_index] = time_mixer_sigmoid_scalar(
                 v_scale_bias_values[head_index]
                     + linear_dot(dot_kernel, v_scale_row, v_scale_weight_row),
-                use_direct_activation_scalars,
+                activation_policy,
             );
         }
     }
@@ -4457,7 +4539,7 @@ pub(super) fn time_mixer_v_mix_values_native_with_kernel(
 
     let mut output_values = vec![0.0f32; bxc_len];
     let mut lora_hidden = vec![0.0f32; lora_dim];
-    let use_direct_activation_scalars = use_direct_time_mixer_activation_scalars();
+    let activation_policy = time_mixer_activation_policy();
     if time_mixer_v_mix_project_dot4_values(
         &mut output_values,
         &mut lora_hidden,
@@ -4471,7 +4553,7 @@ pub(super) fn time_mixer_v_mix_values_native_with_kernel(
         lora_b_bias_values,
         w_v,
         dot_kernel,
-        use_direct_activation_scalars,
+        activation_policy,
     ) {
         return Ok(Some(TimeMixerVMixScratchValues {
             batch_size,
@@ -4495,7 +4577,7 @@ pub(super) fn time_mixer_v_mix_values_native_with_kernel(
                 &lora_b_values[channel_index * lora_dim..(channel_index + 1) * lora_dim];
             let lora_value = lora_b_bias_values[channel_index]
                 + linear_dot(dot_kernel, &lora_hidden, lora_weight_row);
-            let v_lerp = time_mixer_sigmoid_scalar(lora_value, use_direct_activation_scalars);
+            let v_lerp = time_mixer_sigmoid_scalar(lora_value, activation_policy);
 
             let projection_weight_row =
                 &w_v_values[channel_index * channels..(channel_index + 1) * channels];
@@ -4563,7 +4645,7 @@ pub(super) fn time_mixer_v_mix_values_native_from_input_values_with_kernel(
 
     let mut output_values = vec![0.0f32; bxc_len];
     let mut lora_hidden = vec![0.0f32; lora_dim];
-    let use_direct_activation_scalars = use_direct_time_mixer_activation_scalars();
+    let activation_policy = time_mixer_activation_policy();
     if time_mixer_v_mix_project_dot4_values(
         &mut output_values,
         &mut lora_hidden,
@@ -4577,7 +4659,7 @@ pub(super) fn time_mixer_v_mix_values_native_from_input_values_with_kernel(
         lora_b_bias_values,
         w_v,
         dot_kernel,
-        use_direct_activation_scalars,
+        activation_policy,
     ) {
         return Ok(Some(TimeMixerVMixScratchValues {
             batch_size,
@@ -4601,7 +4683,7 @@ pub(super) fn time_mixer_v_mix_values_native_from_input_values_with_kernel(
                 &lora_b_values[channel_index * lora_dim..(channel_index + 1) * lora_dim];
             let lora_value = lora_b_bias_values[channel_index]
                 + linear_dot(dot_kernel, &lora_hidden, lora_weight_row);
-            let v_lerp = time_mixer_sigmoid_scalar(lora_value, use_direct_activation_scalars);
+            let v_lerp = time_mixer_sigmoid_scalar(lora_value, activation_policy);
 
             let projection_weight_row =
                 &w_v_values[channel_index * channels..(channel_index + 1) * channels];
@@ -4663,7 +4745,7 @@ pub(super) fn time_mixer_v_mix_values_native_from_flat_v0_with_kernel(
 
     let mut output_values = vec![0.0f32; bxc_len];
     let mut lora_hidden = vec![0.0f32; lora_dim];
-    let use_direct_activation_scalars = use_direct_time_mixer_activation_scalars();
+    let activation_policy = time_mixer_activation_policy();
     if time_mixer_v_mix_project_dot4_values(
         &mut output_values,
         &mut lora_hidden,
@@ -4677,7 +4759,7 @@ pub(super) fn time_mixer_v_mix_values_native_from_flat_v0_with_kernel(
         lora_b_bias_values,
         w_v,
         dot_kernel,
-        use_direct_activation_scalars,
+        activation_policy,
     ) {
         return Ok(Some(TimeMixerVMixScratchValues {
             batch_size,
@@ -4701,7 +4783,7 @@ pub(super) fn time_mixer_v_mix_values_native_from_flat_v0_with_kernel(
                 &lora_b_values[channel_index * lora_dim..(channel_index + 1) * lora_dim];
             let lora_value = lora_b_bias_values[channel_index]
                 + linear_dot(dot_kernel, &lora_hidden, lora_weight_row);
-            let v_lerp = time_mixer_sigmoid_scalar(lora_value, use_direct_activation_scalars);
+            let v_lerp = time_mixer_sigmoid_scalar(lora_value, activation_policy);
 
             let projection_weight_row =
                 &w_v_values[channel_index * channels..(channel_index + 1) * channels];
@@ -4732,7 +4814,7 @@ pub(super) fn time_mixer_v_mix_project_dot4_values(
     lora_b_bias_values: &[f32],
     w_v: &LinearF32Weights,
     dot_kernel: NativeLinearDotKernel,
-    use_direct_activation_scalars: bool,
+    activation_policy: TimeMixerActivationPolicy,
 ) -> bool {
     if !(native_time_mixer_v_mix_project_dot4_enabled() && native_linear_dot4_same_x_enabled()) {
         return false;
@@ -4775,7 +4857,7 @@ pub(super) fn time_mixer_v_mix_project_dot4_values(
                 &lora_b_values[channel_index * lora_dim..(channel_index + 1) * lora_dim];
             let lora_value = lora_b_bias_values[channel_index]
                 + linear_dot(dot_kernel, lora_hidden, lora_weight_row);
-            let v_lerp = time_mixer_sigmoid_scalar(lora_value, use_direct_activation_scalars);
+            let v_lerp = time_mixer_sigmoid_scalar(lora_value, activation_policy);
             let projected_v = output_row[channel_index];
             output_row[channel_index] =
                 projected_v + (v0_values[batch_base + channel_index] - projected_v) * v_lerp;
@@ -6359,4 +6441,73 @@ pub(super) fn time_mixer_group_output_cached_aux_head32_stack_values(
     }
 
     output_values
+}
+
+#[cfg(test)]
+mod approximation_scope_tests {
+    use super::*;
+
+    #[test]
+    fn activation_policy_is_local_but_can_be_copied_to_workers() -> Result<()> {
+        assert!(!predict_many_lightning_active());
+        let exact = TimeMixerActivationPolicy {
+            direct: false,
+            approximate: false,
+        };
+        with_predict_many_lightning_approximations(|| {
+            let approximate = time_mixer_activation_policy();
+            assert!(approximate.approximate);
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(move || {
+                        assert!(!predict_many_lightning_active());
+                        assert!(!time_mixer_activation_policy().approximate);
+                        for value in [-32.0, -0.12345, 0.0, 0.67891, 32.0] {
+                            assert_eq!(
+                                time_mixer_sigmoid_scalar(value, exact).to_bits(),
+                                sigmoid_scalar(value).to_bits()
+                            );
+                            assert_eq!(
+                                time_mixer_tanh_scalar(value, exact).to_bits(),
+                                value.tanh().to_bits()
+                            );
+                            assert_eq!(
+                                time_mixer_time_decay_w_scalar(value, exact).to_bits(),
+                                time_decay_w_scalar(value).to_bits()
+                            );
+                            assert_eq!(
+                                time_mixer_time_decay_w_scalar(value, approximate).to_bits(),
+                                predict_many_lightning_time_decay_w_scalar(value, true).to_bits()
+                            );
+                        }
+                    })
+                    .join()
+                    .unwrap();
+            });
+            Ok(())
+        })?;
+        assert!(!predict_many_lightning_active());
+        Ok(())
+    }
+
+    #[test]
+    fn activation_scope_restores_after_nested_error_and_unwind() -> Result<()> {
+        with_predict_many_lightning_approximations(|| {
+            let error = with_predict_many_lightning_approximations(|| -> Result<()> {
+                bail!("deliberate scope error")
+            });
+            assert!(error.is_err());
+            assert!(predict_many_lightning_active());
+            Ok(())
+        })?;
+        assert!(!predict_many_lightning_active());
+        assert!(std::panic::catch_unwind(|| {
+            let _ = with_predict_many_lightning_approximations(|| -> Result<()> {
+                panic!("deliberate scope unwind")
+            });
+        })
+        .is_err());
+        assert!(!predict_many_lightning_active());
+        Ok(())
+    }
 }

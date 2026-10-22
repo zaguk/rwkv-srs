@@ -132,6 +132,7 @@ fn parse_prediction_record_buffer(records: &[u8]) -> Result<Vec<ReviewInput>, St
             rating: None,
             duration: None,
             state: None,
+            exact: None,
         });
     }
     Ok(rows)

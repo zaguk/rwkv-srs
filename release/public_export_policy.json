@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "policy_id": "rwkv-srs-rust-python-public",
-  "policy_version": 5,
+  "policy_version": 61,
   "source_repository": "rwkv-srs",
-  "tracked_paths_sha256": "2be5d941c1fcadbdb051cff7d8b90fd1ec7b7f5efb5af11b9d654873a9d940d2",
+  "tracked_paths_sha256": "23b730e2c116fe08720d59abf36a0d8a73c75f90f69fa4286b6685db6c78f4da",
   "rules": [
     {
       "id": "public-root-build",
@@ -29,7 +29,9 @@
       "id": "public-documentation",
       "action": "include",
       "paths": [
-        "docs/PUBLIC_RELEASE.md"
+        "docs/PUBLIC_RELEASE.md",
+        "docs/RELEASE_NOTES.md",
+        "docs/V5O_DOWNSTREAM_INTEGRATION.md"
       ]
     },
     {
@@ -56,9 +58,11 @@
         "src/rwkv_srs/_rust.py",
         "src/rwkv_srs/backends/__init__.py",
         "src/rwkv_srs/backends/rust.py",
+        "src/rwkv_srs/backends/_v5o.py",
         "src/rwkv_srs/live.py",
         "src/rwkv_srs/prediction_batch.py",
-        "src/rwkv_srs/review_batch.py"
+        "src/rwkv_srs/review_batch.py",
+        "src/rwkv_srs/v5o_batch.py"
       ]
     },
     {
@@ -90,7 +94,14 @@
       "paths": [
         "tests/fixtures/models/PROVENANCE.md",
         "tests/fixtures/models/RWKV_trained_on_101_4999.safetensors",
-        "tests/fixtures/models/RWKV_trained_on_5000_10000.safetensors"
+        "tests/fixtures/models/RWKV_trained_on_5000_10000.safetensors",
+        "tests/fixtures/models/rwkv-p-v5o/CONTRACT.json",
+        "tests/fixtures/models/rwkv-p-v5o/PROVENANCE.md",
+        "tests/fixtures/models/rwkv-p-v5o/model/feature_order.json",
+        "tests/fixtures/models/rwkv-p-v5o/model/model_config.json",
+        "tests/fixtures/models/rwkv-p-v5o/model/temporal_statistics.json",
+        "tests/fixtures/models/rwkv-p-v5o/model/tensor_manifest.json",
+        "tests/fixtures/models/rwkv-p-v5o/model/v5o-a.safetensors"
       ]
     },
     {
@@ -123,12 +134,16 @@
       "action": "exclude",
       "paths": [
         "docs/ANKI_ADDON_INTEGRATION.md",
+        "docs/ANKI10K_DELETED_CARD_REVIEW_EXPERIMENT.md",
         "docs/ARTIFACT_POLICY.md",
         "docs/BF16_LOW_MEMORY_EXPERIMENT.md",
         "docs/BUILD_AND_TEST.md",
         "docs/CHECKPOINTS.md",
         "docs/CPU_FAST_PATH_PORTABILITY.md",
         "docs/CPU_REPLAY_AND_PROCESS_MANY_EXPERIMENT_PLAN.md",
+        "docs/FP16_GPU_EIGHT_HOUR_20261013.md",
+        "docs/FP16_PREDICT_TUNING_20261012.md",
+        "docs/REPOSITORY_REVIEW_20261012.md",
         "docs/GPU_PREDICT_MANY.md",
         "docs/GPU_PREDICT_MANY_EXPERIMENTS.md",
         "docs/GPU_PROCESS_MANY_BENCHMARK.md",
@@ -150,7 +165,10 @@
         "docs/RWKV_P_REFERENCE_METRICS_PLAN.md",
         "docs/SIMD_PERFORMANCE_INVESTIGATION_PLAN.md",
         "docs/SMOKE_AND_BENCHMARKS.md",
-        "docs/SUMMARY.md"
+        "docs/SUMMARY.md",
+        "docs/V5O_IMPLEMENTATION_PLAN.md",
+        "docs/V5O_FP16_PARITY_20261014.md",
+        "docs/V1_V5O_PERFORMANCE_PORT_AUDIT.md"
       ]
     },
     {
@@ -170,10 +188,15 @@
         "scripts/build_rust_pgo_wheel.py",
         "scripts/build_rust_release_extension.sh",
         "scripts/convert_rwkv_srs_weights.py",
+        "scripts/generate_v5o_causal_fixture.py",
         "scripts/manual_source_export.py",
         "scripts/prepare_srs_benchmark_checkout.py",
         "scripts/profile_rust_predict.py",
-        "scripts/profile_rust_process.py"
+        "scripts/profile_rust_process.py",
+        "scripts/qualify_v5o_native.py",
+        "scripts/qualify_v5o_population.py",
+        "scripts/qualify_v5o_reference.py",
+        "scripts/v5o_population_reference.py"
       ]
     },
     {
@@ -211,7 +234,9 @@
         "tests/rust/",
         "tests/smoke/",
         "tests/tools/",
-        "tests/torch/"
+        "tests/torch/",
+        "tests/v5o/",
+        "tests/fixtures/correction/"
       ]
     }
   ]

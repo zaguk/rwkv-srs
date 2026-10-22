@@ -16,13 +16,63 @@ pub(crate) struct UndoFrame {
 
 #[derive(Debug)]
 pub(crate) struct RuntimeUndoFrame {
-    pub(crate) model: UndoFrame,
+    pub(crate) model: RuntimeModelUndoFrame,
     pub(crate) live: Option<LiveIndexUndoFrame>,
+}
+
+#[derive(Debug)]
+pub(crate) enum RuntimeModelUndoFrame {
+    V1(UndoFrame),
+
+    V5o(super::v5o_runtime::V5oMutation),
 }
 
 impl RuntimeUndoFrame {
     pub(crate) fn model_only(model: UndoFrame) -> Self {
-        Self { model, live: None }
+        Self {
+            model: RuntimeModelUndoFrame::V1(model),
+            live: None,
+        }
+    }
+}
+
+impl From<UndoFrame> for RuntimeModelUndoFrame {
+    fn from(value: UndoFrame) -> Self {
+        Self::V1(value)
+    }
+}
+
+impl RuntimeModelUndoFrame {
+    pub(crate) fn restore(
+        self,
+        rnn: &mut NativeRnn,
+        deterministic: &mut FeatureState,
+        v5o_state: &mut Option<crate::v5o::runtime::RuntimeState>,
+    ) -> std::result::Result<(), String> {
+        match self {
+            Self::V1(frame) => {
+                frame.restore(rnn, deterministic);
+                Ok(())
+            }
+
+            Self::V5o(frame) => frame.restore(rnn, v5o_state).map_err(|e| e.to_string()),
+        }
+    }
+
+    pub(crate) fn rollback_unpublished(
+        self,
+        rnn: &mut NativeRnn,
+        deterministic: &mut FeatureState,
+        v5o_state: &mut Option<crate::v5o::runtime::RuntimeState>,
+    ) -> std::result::Result<(), String> {
+        match self {
+            Self::V1(frame) => {
+                frame.restore(rnn, deterministic);
+                Ok(())
+            }
+
+            Self::V5o(frame) => frame.restore(rnn, v5o_state).map_err(|e| e.to_string()),
+        }
     }
 }
 
@@ -85,6 +135,52 @@ pub(crate) struct BatchDeterministicUndoFrame {
     id_encodings: Vec<IdEncodingUndoEntry>,
     recurrent_keys: BatchRecurrentKeyUndoFrame,
     id_rng: TorchMt19937,
+}
+
+/// Rollback owner for in-place deterministic feature preparation. CPU pipelines
+/// transfer the journal to their publication token; GPU replay discards it only
+/// after the corresponding recurrent prefix has successfully committed.
+pub(crate) struct BatchDeterministicTransaction<'a> {
+    deterministic: &'a mut FeatureState,
+    undo: Option<BatchDeterministicUndoFrame>,
+    committed: bool,
+}
+
+impl<'a> BatchDeterministicTransaction<'a> {
+    pub(crate) fn new(deterministic: &'a mut FeatureState, ids: &[ReviewIds]) -> Self {
+        let undo = BatchDeterministicUndoFrame::capture(deterministic, ids);
+        Self {
+            deterministic,
+            undo: Some(undo),
+            committed: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn state_mut(&mut self) -> &mut FeatureState {
+        self.deterministic
+    }
+
+    pub(crate) fn into_undo(mut self) -> BatchDeterministicUndoFrame {
+        self.committed = true;
+        self.undo
+            .take()
+            .expect("deterministic journal is present before publication")
+    }
+
+    pub(crate) fn commit(self) {
+        drop(self.into_undo());
+    }
+}
+
+impl Drop for BatchDeterministicTransaction<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Some(frame) = self.undo.take() {
+                frame.restore(self.deterministic);
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -150,22 +246,38 @@ impl UndoFrame {
         process_row: &PreparedRow,
         ids: ReviewIds,
     ) -> Result<Self> {
-        let (card_id, note_id, deck_id, preset_id) = ids;
-
         Ok(Self {
-            recurrent: RecurrentUndoFrame {
-                card_id,
-                note_id,
-                deck_id,
-                preset_id,
-                card_state: rnn.card_states.get(&card_id).cloned(),
-                note_state: rnn.note_states.get(&note_id).cloned(),
-                deck_state: rnn.deck_states.get(&deck_id).cloned(),
-                preset_state: rnn.preset_states.get(&preset_id).cloned(),
-                global_state: rnn.global_state.clone(),
-            },
+            recurrent: Self::capture_recurrent(rnn, ids),
             deterministic: DeterministicUndoFrame::capture(deterministic, process_row, ids)?,
         })
+    }
+
+    /// Capture before typed preparation advances deterministic state or ID RNG.
+    pub(crate) fn capture_ids(
+        rnn: &NativeRnn,
+        deterministic: &FeatureState,
+        ids: ReviewIds,
+    ) -> Self {
+        Self {
+            recurrent: Self::capture_recurrent(rnn, ids),
+            deterministic: DeterministicUndoFrame::capture_ids(deterministic, ids),
+        }
+    }
+
+    fn capture_recurrent(rnn: &NativeRnn, ids: ReviewIds) -> RecurrentUndoFrame {
+        let (card_id, note_id, deck_id, preset_id) = ids;
+
+        RecurrentUndoFrame {
+            card_id,
+            note_id,
+            deck_id,
+            preset_id,
+            card_state: rnn.card_states.get(&card_id).cloned(),
+            note_state: rnn.note_states.get(&note_id).cloned(),
+            deck_state: rnn.deck_states.get(&deck_id).cloned(),
+            preset_state: rnn.preset_states.get(&preset_id).cloned(),
+            global_state: rnn.global_state.clone(),
+        }
     }
 
     pub(crate) fn restore(self, rnn: &mut NativeRnn, deterministic: &mut FeatureState) {
@@ -211,7 +323,6 @@ impl DeterministicUndoFrame {
         process_row: &PreparedRow,
         ids: ReviewIds,
     ) -> Result<Self> {
-        let (card_id, note_id, deck_id, preset_id) = ids;
         let id_encodings = ID_SUBMODULES
             .iter()
             .map(|&(submodule, _)| {
@@ -228,7 +339,33 @@ impl DeterministicUndoFrame {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        Ok(Self {
+        Ok(Self::with_id_encodings(deterministic, ids, id_encodings))
+    }
+
+    fn capture_ids(deterministic: &FeatureState, ids: ReviewIds) -> Self {
+        let id_encodings = ID_SUBMODULES
+            .iter()
+            .zip([ids.0, ids.1, ids.2, ids.3])
+            .map(|(&(submodule, _), id)| IdEncodingUndoEntry {
+                submodule,
+                id,
+                previous: deterministic
+                    .id_encodings
+                    .get(submodule)
+                    .and_then(|encodings| encodings.get(&id))
+                    .cloned(),
+            })
+            .collect();
+        Self::with_id_encodings(deterministic, ids, id_encodings)
+    }
+
+    fn with_id_encodings(
+        deterministic: &FeatureState,
+        ids: ReviewIds,
+        id_encodings: Vec<IdEncodingUndoEntry>,
+    ) -> Self {
+        let (card_id, note_id, deck_id, preset_id) = ids;
+        Self {
             first_day_offset: deterministic.first_day_offset,
             prev_day_offset: deterministic.prev_day_offset,
             card_set_contains: deterministic.card_set.contains(&card_id),
@@ -273,7 +410,7 @@ impl DeterministicUndoFrame {
                 global_state_present: deterministic.recurrent_state_keys.global_state,
             },
             id_rng: deterministic.id_rng.clone(),
-        })
+        }
     }
 
     pub(crate) fn restore(self, deterministic: &mut FeatureState) {
@@ -667,6 +804,7 @@ mod tests {
             rating: Some(3),
             duration: Some(2.0),
             state: Some(2.0),
+            exact: None,
         }
     }
 
@@ -715,6 +853,81 @@ mod tests {
             actual.id_rng.to_torch_rng_state_bytes(),
             expected.id_rng.to_torch_rng_state_bytes()
         );
+    }
+
+    #[test]
+    fn typed_scalar_deterministic_undo_restores_id_rng_and_every_feature_field() {
+        let mut initial = FeatureState::with_torch_seed(1729);
+        let existing = review(1, 1, 11, 21, 31, 100.125);
+        initial
+            .append_process_feature_pair(&existing, &mut Vec::new())
+            .unwrap();
+        for input in [
+            review(2, 1, 11, 21, 31, 101.25),
+            review(3, 1, 12, 21, 31, 102.5),
+            review(4, 2, 12, 22, 32, 103.75),
+        ] {
+            let mut missing = input.clone();
+            missing.note_id = MaybeId::Missing;
+            missing.deck_id = MaybeId::Present(0);
+            missing.preset_id = MaybeId::Missing;
+            for input in [input, missing] {
+                let ids = FeatureState::normalized_review_ids(&input);
+                let prepared = initial.prepare_process_row(&input).unwrap();
+                let mut typed = initial.clone();
+                let mut control = initial.clone();
+                let typed_undo = DeterministicUndoFrame::capture_ids(&typed, ids);
+                let control_undo =
+                    DeterministicUndoFrame::capture(&control, &prepared, ids).unwrap();
+                typed
+                    .append_process_feature_pair(&input, &mut Vec::new())
+                    .unwrap();
+                control
+                    .append_process_feature_pair(&input, &mut Vec::new())
+                    .unwrap();
+                typed_undo.restore(&mut typed);
+                control_undo.restore(&mut control);
+                assert_feature_state_eq(&typed, &initial);
+                assert_feature_state_eq(&control, &initial);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_feature_transaction_transfers_or_discards_its_rollback_owner() {
+        let input = review(1, 7, 17, 27, 37, 10.0);
+        let ids = [FeatureState::normalized_review_ids(&input)];
+        let mut state = FeatureState::with_torch_seed(4321);
+        let before = state.clone();
+        {
+            let mut transaction = BatchDeterministicTransaction::new(&mut state, &ids);
+            transaction
+                .state_mut()
+                .append_process_feature_pair(&input, &mut Vec::new())
+                .unwrap();
+        }
+        assert_feature_state_eq(&state, &before);
+        let journal = {
+            let mut transaction = BatchDeterministicTransaction::new(&mut state, &ids);
+            transaction
+                .state_mut()
+                .append_process_feature_pair(&input, &mut Vec::new())
+                .unwrap();
+            transaction.into_undo()
+        };
+        assert_eq!(state.i, 1);
+        journal.restore(&mut state);
+        assert_feature_state_eq(&state, &before);
+        {
+            let mut transaction = BatchDeterministicTransaction::new(&mut state, &ids);
+            transaction
+                .state_mut()
+                .append_process_feature_pair(&input, &mut Vec::new())
+                .unwrap();
+            transaction.commit();
+        }
+        assert_eq!(state.i, 1);
+        assert!(state.card_set.contains(&7));
     }
 
     #[test]

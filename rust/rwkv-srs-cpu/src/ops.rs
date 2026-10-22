@@ -1,9 +1,12 @@
 #![allow(clippy::useless_conversion)]
 
-use std::{
-    cell::{Cell, RefCell},
-    sync::atomic::{AtomicUsize, Ordering},
-};
+mod half_readout;
+pub(crate) use half_readout::enabled as half_state_readout_enabled;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub(crate) use half_readout::half_matrix_readout_avx2_fma;
+pub(crate) use half_readout::HalfTensorData;
+
+use std::cell::{Cell, RefCell};
 
 use candle_core::{bail, Device, Result, Storage, Tensor, D};
 use candle_nn::ops as nn_ops;
@@ -39,24 +42,11 @@ const MAX_E: f32 = 21.0;
 const L2_NORM_MIN: f32 = 1e-12;
 const TIME_MIXER_ZERO_STATE_STACK_ROW_CAP: usize = 64;
 const ALGEBRAIC_WKV_STACK_HEAD_SIZE_CAP: usize = 64;
-static LIGHTNING_RECURRENCE_APPROXIMATIONS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
-struct LightningRecurrenceActivityGuard;
-
-impl LightningRecurrenceActivityGuard {
-    fn enter() -> Self {
-        LIGHTNING_RECURRENCE_APPROXIMATIONS_ACTIVE.fetch_add(1, Ordering::AcqRel);
-        Self
-    }
-}
-
-impl Drop for LightningRecurrenceActivityGuard {
-    fn drop(&mut self) {
-        LIGHTNING_RECURRENCE_APPROXIMATIONS_ACTIVE.fetch_sub(1, Ordering::AcqRel);
-    }
-}
 
 thread_local! {
+    static LIGHTNING_RECURRENCE_LOCAL_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static FAST_LAYER_NORM_ENABLED: Cell<bool> = const { Cell::new(false) };
+    static CENTERED_LAYER_NORM_OVERRIDE: Cell<bool> = const { Cell::new(false) };
     static TIME_MIXER_MIDDLE_SCRATCH_POOL: RefCell<TimeMixerMiddleScratchPool> =
         RefCell::new(TimeMixerMiddleScratchPool::default());
 }
@@ -71,39 +61,98 @@ struct TimeMixerMiddleScratchPool {
 
 type TimestepOutputKernel = CpuSimdKernel;
 
+struct LayerNormOverrideGuard<'a> {
+    flag: &'a Cell<bool>,
+    previous: bool,
+}
+
+impl Drop for LayerNormOverrideGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.set(self.previous);
+    }
+}
+
 pub(crate) fn with_fast_layer_norm<T>(enabled: bool, f: impl FnOnce() -> Result<T>) -> Result<T> {
     if !enabled {
         return f();
     }
     FAST_LAYER_NORM_ENABLED.with(|flag| {
-        let previous = flag.replace(true);
-        let result = f();
-        flag.set(previous);
-        result
+        let _guard = LayerNormOverrideGuard {
+            flag,
+            previous: flag.replace(true),
+        };
+        f()
+    })
+}
+
+/// Scope fused, Candle-ordered centered normalization to an observational operation.
+/// Unlike a process-wide CPU profile change, this does not select other Fast
+/// kernels and is restored before subsequent scalar/state-producing work.
+pub(crate) fn with_centered_layer_norm<T>(
+    enabled: bool,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if !enabled {
+        return f();
+    }
+    CENTERED_LAYER_NORM_OVERRIDE.with(|flag| {
+        let _guard = LayerNormOverrideGuard {
+            flag,
+            previous: flag.replace(true),
+        };
+        f()
     })
 }
 
 pub(crate) fn with_lightning_recurrence_approximations<T>(
     f: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    let _activity = LightningRecurrenceActivityGuard::enter();
-    f()
+    with_recurrence_scope(true, f)
+}
+
+pub(crate) fn with_recurrence_scope<T>(active: bool, f: impl FnOnce() -> T) -> T {
+    LIGHTNING_RECURRENCE_LOCAL_ACTIVE.with(|flag| {
+        let _local = LayerNormOverrideGuard {
+            flag,
+            previous: flag.replace(active),
+        };
+        f()
+    })
+}
+
+fn lightning_recurrence_local_active() -> bool {
+    LIGHTNING_RECURRENCE_LOCAL_ACTIVE.with(Cell::get)
+}
+
+pub(crate) fn with_exact_observation_scope<T>(f: impl FnOnce() -> T) -> T {
+    FAST_LAYER_NORM_ENABLED.with(|fast| {
+        CENTERED_LAYER_NORM_OVERRIDE.with(|centered| {
+            let _fast = LayerNormOverrideGuard {
+                flag: fast,
+                previous: fast.replace(false),
+            };
+            let _centered = LayerNormOverrideGuard {
+                flag: centered,
+                previous: centered.replace(false),
+            };
+            with_recurrence_scope(false, f)
+        })
+    })
 }
 
 fn lightning_skip_deformation_enabled() -> bool {
-    LIGHTNING_RECURRENCE_APPROXIMATIONS_ACTIVE.load(Ordering::Relaxed) > 0
-        && lightning_skip_deformation_configured()
+    lightning_recurrence_local_active() && lightning_skip_deformation_configured()
 }
 
 fn lightning_deformation_left_threshold() -> Option<f32> {
-    if LIGHTNING_RECURRENCE_APPROXIMATIONS_ACTIVE.load(Ordering::Relaxed) == 0 {
+    if !lightning_recurrence_local_active() {
         return None;
     }
     lightning_deformation_left_threshold_configured()
 }
 
 fn lightning_algebraic_wkv_enabled() -> bool {
-    LIGHTNING_RECURRENCE_APPROXIMATIONS_ACTIVE.load(Ordering::Relaxed) > 0
+    lightning_recurrence_local_active()
         && lightning_deformation_left_threshold().is_none()
         && lightning_algebraic_wkv_configured()
 }
@@ -111,6 +160,22 @@ fn lightning_algebraic_wkv_enabled() -> bool {
 fn timestep_output_kernel() -> TimestepOutputKernel {
     cpu_simd_kernel(!simd_disabled())
 }
+
+// Capture recurrence policy before parallel dispatch. A global activity count
+// can leak Fast approximations into unrelated runtime mutations; worker-local
+// defaults alone would instead lose the intended prediction policy.
+trait RecurrenceParallelIterator: ParallelIterator + Sized {
+    fn for_each_recurrence<F>(self, operation: F)
+    where
+        F: Fn(Self::Item) + Sync + Send,
+    {
+        let active = lightning_recurrence_local_active();
+        ParallelIterator::for_each(self, |item| {
+            with_recurrence_scope(active, || operation(item));
+        });
+    }
+}
+impl<I: ParallelIterator> RecurrenceParallelIterator for I {}
 
 fn timestep_state_output_kernel() -> TimestepOutputKernel {
     if !state_simd_enabled() {
@@ -315,6 +380,56 @@ unsafe fn timestep_output_head_algebraic_avx2_fma(
     k_deformed_vector: &[f32],
 ) {
     let head_size = out_head.len();
+    let mut query_stack = [0.0f32; ALGEBRAIC_WKV_STACK_HEAD_SIZE_CAP];
+    let mut query_heap = Vec::new();
+    let query = if head_size <= query_stack.len() {
+        &mut query_stack[..head_size]
+    } else {
+        query_heap.resize(head_size, 0.0);
+        query_heap.as_mut_slice()
+    };
+    let key_readout = prepare_algebraic_query_avx2_fma(
+        query,
+        r_vector,
+        k_vector,
+        w_vector,
+        a_vector,
+        k_deformed_vector,
+    );
+    let use_direct_sum =
+        recurrence_direct_horizontal_sum_enabled() && fast_avx2_horizontal_sum_enabled();
+    let mut index;
+    for row_index in 0..head_size {
+        let state_row = state_head.as_ptr().add(row_index * head_size);
+        let mut output_acc = x86_arch::_mm256_setzero_ps();
+        index = 0;
+        while index + 8 <= head_size {
+            let state = x86_arch::_mm256_loadu_ps(state_row.add(index));
+            let query_values = x86_arch::_mm256_loadu_ps(query.as_ptr().add(index));
+            output_acc = x86_arch::_mm256_fmadd_ps(state, query_values, output_acc);
+            index += 8;
+        }
+        let mut output = horizontal_sum_avx2_recurrence(output_acc, use_direct_sum);
+        while index < head_size {
+            output += *state_row.add(index) * query[index];
+            index += 1;
+        }
+        out_head[row_index] = output + v_vector[row_index] * key_readout;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn prepare_algebraic_query_avx2_fma(
+    query: &mut [f32],
+    r_vector: &[f32],
+    k_vector: &[f32],
+    w_vector: &[f32],
+    a_vector: &[f32],
+    k_deformed_vector: &[f32],
+) -> f32 {
+    let head_size = query.len();
     let skip_deformation = lightning_skip_deformation_enabled();
     let reuse_deformed_key = recurrence_reuse_deformed_key_values_enabled();
     let mut key_readout_acc = x86_arch::_mm256_setzero_ps();
@@ -356,14 +471,6 @@ unsafe fn timestep_output_head_algebraic_avx2_fma(
         index += 1;
     }
 
-    let mut query_stack = [0.0f32; ALGEBRAIC_WKV_STACK_HEAD_SIZE_CAP];
-    let mut query_heap = Vec::new();
-    let query = if head_size <= query_stack.len() {
-        &mut query_stack[..head_size]
-    } else {
-        query_heap.resize(head_size, 0.0);
-        query_heap.as_mut_slice()
-    };
     let deformation = x86_arch::_mm256_set1_ps(deformation_readout);
     index = 0;
     while index + 8 <= head_size {
@@ -381,23 +488,7 @@ unsafe fn timestep_output_head_algebraic_avx2_fma(
         index += 1;
     }
 
-    for row_index in 0..head_size {
-        let state_row = state_head.as_ptr().add(row_index * head_size);
-        let mut output_acc = x86_arch::_mm256_setzero_ps();
-        index = 0;
-        while index + 8 <= head_size {
-            let state = x86_arch::_mm256_loadu_ps(state_row.add(index));
-            let query_values = x86_arch::_mm256_loadu_ps(query.as_ptr().add(index));
-            output_acc = x86_arch::_mm256_fmadd_ps(state, query_values, output_acc);
-            index += 8;
-        }
-        let mut output = horizontal_sum_avx2_recurrence(output_acc, use_direct_sum);
-        while index < head_size {
-            output += *state_row.add(index) * query[index];
-            index += 1;
-        }
-        out_head[row_index] = output + v_vector[row_index] * key_readout;
-    }
+    key_readout
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -988,6 +1079,23 @@ pub(crate) enum F32TensorData<'a> {
     Owned(Vec<f32>),
 }
 
+/// Packed recurrent input, or immutable canonical rows for an observation.
+/// Rows require no hypothetical successor or batched WKV tensor.
+#[derive(Clone, Copy)]
+pub(crate) enum TimestepStateInput<'a> {
+    Packed(&'a Tensor),
+    Rows(&'a [&'a Tensor]),
+}
+
+impl<'a> TimestepStateInput<'a> {
+    pub(crate) fn packed_tensor(self) -> Result<&'a Tensor> {
+        match self {
+            Self::Packed(tensor) => Ok(tensor),
+            Self::Rows(_) => bail!("borrowed WKV rows cannot enter a packed-state kernel"),
+        }
+    }
+}
+
 impl F32TensorData<'_> {
     pub(crate) fn as_slice(&self) -> Result<&[f32]> {
         match self {
@@ -1005,6 +1113,14 @@ impl F32TensorData<'_> {
 }
 
 pub(crate) fn f32_tensor_data<'a>(tensor: &'a Tensor) -> Result<F32TensorData<'a>> {
+    if tensor.dtype() == candle_core::DType::F16 {
+        return Ok(F32TensorData::Owned(
+            tensor
+                .to_dtype(candle_core::DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?,
+        ));
+    }
     if let Some((start, end)) = tensor.layout().contiguous_offsets() {
         let (storage_guard, _) = tensor.storage_and_layout();
         match &*storage_guard {
@@ -1210,6 +1326,9 @@ pub fn layer_norm_last_dim(
     bias: &Tensor,
     eps: f32,
 ) -> Result<Tensor> {
+    if CENTERED_LAYER_NORM_OVERRIDE.with(Cell::get) {
+        return layer_norm_last_dim_centered_impl::<true>(xs, weight, bias, eps);
+    }
     if native_centered_layer_norm_enabled() {
         return layer_norm_last_dim_native_centered(xs, weight, bias, eps);
     }
@@ -1225,6 +1344,25 @@ pub fn layer_norm_last_dim(
 }
 
 fn layer_norm_last_dim_native_centered(
+    xs: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+    eps: f32,
+) -> Result<Tensor> {
+    layer_norm_last_dim_centered_impl::<false>(xs, weight, bias, eps)
+}
+
+fn candle_f32_sum(values: &[f32]) -> f32 {
+    use candle_core::cpu::kernels::VecOps;
+    let mut sum = 0.0;
+    // SAFETY: the slice supplies exactly len initialized values and sum is a
+    // valid output. Reuse Candle's target-specific reduction, including NEON
+    // and native-AVX2 builds, instead of assuming portable x86 summation order.
+    unsafe { f32::vec_reduce_sum(values.as_ptr(), &mut sum, values.len()) };
+    sum
+}
+
+fn layer_norm_last_dim_centered_impl<const CANDLE_ORDER: bool>(
     xs: &Tensor,
     weight: &Tensor,
     bias: &Tensor,
@@ -1253,10 +1391,41 @@ fn layer_norm_last_dim_native_centered(
     let weight_values = weight_data.as_slice()?;
     let bias_values = bias_data.as_slice()?;
     let mut out = vec![0.0f32; xs_values.len()];
+    let mut squared = if CANDLE_ORDER {
+        vec![0.0f32; width]
+    } else {
+        Vec::new()
+    };
+    let contiguous_input = xs.layout().contiguous_offsets().is_some();
+    let mean_scale = (1.0 / width as f64) as f32;
 
     for row_index in 0..row_count {
         let row_base = row_index * width;
         let row = &xs_values[row_base..row_base + width];
+        if CANDLE_ORDER {
+            // layer_norm_slow keeps logical-order sums for strided inputs,
+            // then produces contiguous centered/squared intermediates. Scalar
+            // Tensor division uses affine multiplication by the rounded
+            // reciprocal; normalization itself uses elementwise division.
+            let sum = if contiguous_input {
+                candle_f32_sum(row)
+            } else {
+                row.iter().fold(0.0f32, |sum, value| sum + *value)
+            };
+            let mean = sum * mean_scale + 0.0;
+            for (square, value) in squared.iter_mut().zip(row) {
+                let centered = *value - mean;
+                *square = centered * centered;
+            }
+            let variance = candle_f32_sum(&squared) * mean_scale + 0.0;
+            let std = (variance + eps).sqrt();
+            for channel in 0..width {
+                out[row_base + channel] =
+                    (row[channel] - mean) / std * weight_values[channel] + bias_values[channel];
+            }
+            continue;
+        }
+        // The established Fast primitive retains its existing arithmetic.
         let mean = row.iter().copied().sum::<f32>() / width as f32;
         let variance = row
             .iter()
@@ -1563,7 +1732,7 @@ pub(crate) fn single_timestep_profiled(
             .par_chunks_mut(state_batch_stride)
             .zip(out_values.par_chunks_mut(vector_batch_stride))
             .enumerate()
-            .for_each(|(batch_index, (next_state_batch, out_batch))| {
+            .for_each_recurrence(|(batch_index, (next_state_batch, out_batch))| {
                 for head_index in 0..heads {
                     let vector_base = (batch_index * heads + head_index) * head_size;
                     let state_base = vector_base * head_size;
@@ -1656,14 +1825,14 @@ pub(crate) fn single_timestep_profiled(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn single_timestep_output_profiled(
+pub(crate) fn single_timestep_output_with_state_profiled(
     r_bhk: &Tensor,
     k_bhk: &Tensor,
     v_bhk: &Tensor,
     w_bhk: &Tensor,
     a_bhk: &Tensor,
     k_deformed_bhk: &Tensor,
-    state_bhkk: &Tensor,
+    state: TimestepStateInput<'_>,
     mut profile: Option<&mut SingleTimestepProfile>,
 ) -> Result<Tensor> {
     let total_start = ProfileTimer::start(profile.is_some());
@@ -1690,11 +1859,28 @@ pub(crate) fn single_timestep_output_profiled(
     }
 
     let (batch_size, heads, head_size) = dims;
-    if state_bhkk.dims4()? != (batch_size, heads, head_size, head_size) {
-        bail!(
-            "single_timestep expected state shape [{batch_size}, {heads}, {head_size}, {head_size}], got {:?}",
-            state_bhkk.dims()
-        );
+    match state {
+        TimestepStateInput::Packed(tensor) => {
+            if tensor.dims4()? != (batch_size, heads, head_size, head_size) {
+                bail!(
+                    "single_timestep expected state shape [{batch_size}, {heads}, {head_size}, {head_size}], got {:?}",
+                    tensor.dims()
+                );
+            }
+        }
+        TimestepStateInput::Rows(rows) => {
+            if rows.len() != batch_size {
+                bail!("single_timestep borrowed state row count differs from batch");
+            }
+            for row in rows {
+                if row.dims() != [1, 1, heads, head_size, head_size] {
+                    bail!(
+                        "single_timestep invalid borrowed state shape {:?}",
+                        row.dims()
+                    );
+                }
+            }
+        }
     }
     if let Some(profile) = profile.as_deref_mut() {
         profile.validate_ns += start.elapsed_ns();
@@ -1707,14 +1893,47 @@ pub(crate) fn single_timestep_output_profiled(
     let w_data = f32_tensor_data(w_bhk)?;
     let a_data = f32_tensor_data(a_bhk)?;
     let k_deformed_data = f32_tensor_data(k_deformed_bhk)?;
-    let state_data = f32_tensor_data(state_bhkk)?;
+    let state_data = match state {
+        TimestepStateInput::Packed(tensor) => Some(f32_tensor_data(tensor)?),
+        TimestepStateInput::Rows(_) => None,
+    };
+    // Shared global/preset/note state needs one guard (and at most one FP16
+    // widening), not a duplicate payload for every query in the batch.
+    let shared_rows = match state {
+        TimestepStateInput::Rows(rows) => rows
+            .first()
+            .is_some_and(|first| rows.iter().all(|row| row.id() == first.id())),
+        TimestepStateInput::Packed(_) => false,
+    };
+    let row_data = match state {
+        TimestepStateInput::Rows(rows) if shared_rows => vec![f32_tensor_data(rows[0])?],
+        TimestepStateInput::Rows(rows) => rows
+            .iter()
+            .map(|row| f32_tensor_data(row))
+            .collect::<Result<Vec<_>>>()?,
+        TimestepStateInput::Packed(_) => Vec::new(),
+    };
     let r_values = r_data.as_slice()?;
     let k_values = k_data.as_slice()?;
     let v_values = v_data.as_slice()?;
     let w_values = w_data.as_slice()?;
     let a_values = a_data.as_slice()?;
     let k_deformed_values = k_deformed_data.as_slice()?;
-    let state_values = state_data.as_slice()?;
+    let state_values = state_data
+        .as_ref()
+        .map(F32TensorData::as_slice)
+        .transpose()?;
+    let row_values = row_data
+        .iter()
+        .map(F32TensorData::as_slice)
+        .collect::<Result<Vec<_>>>()?;
+    let state_stride = heads * head_size * head_size;
+    let state_row = |batch: usize| -> &[f32] {
+        match state_values {
+            Some(values) => &values[batch * state_stride..(batch + 1) * state_stride],
+            None => row_values[if shared_rows { 0 } else { batch }],
+        }
+    };
     if let Some(profile) = profile.as_deref_mut() {
         profile.tensor_read_ns += start.elapsed_ns();
     }
@@ -1732,10 +1951,11 @@ pub(crate) fn single_timestep_output_profiled(
         out_values
             .par_chunks_mut(vector_batch_stride)
             .enumerate()
-            .for_each(|(batch_index, out_batch)| {
+            .for_each_recurrence(|(batch_index, out_batch)| {
+                let state_batch = state_row(batch_index);
                 for head_index in 0..heads {
                     let vector_base = (batch_index * heads + head_index) * head_size;
-                    let state_base = vector_base * head_size;
+                    let state_base = head_index * head_size * head_size;
                     let local_vector_base = head_index * head_size;
                     let r_vector = &r_values[vector_base..vector_base + head_size];
                     let k_vector = &k_values[vector_base..vector_base + head_size];
@@ -1745,7 +1965,7 @@ pub(crate) fn single_timestep_output_profiled(
                         &k_deformed_values[vector_base..vector_base + head_size];
                     timestep_output_head(
                         kernel,
-                        &state_values[state_base..state_base + head_size * head_size],
+                        &state_batch[state_base..state_base + head_size * head_size],
                         &mut out_batch[local_vector_base..local_vector_base + head_size],
                         r_vector,
                         k_vector,
@@ -1758,9 +1978,10 @@ pub(crate) fn single_timestep_output_profiled(
             });
     } else {
         for batch_index in 0..batch_size {
+            let state_batch = state_row(batch_index);
             for head_index in 0..heads {
                 let vector_base = (batch_index * heads + head_index) * head_size;
-                let state_base = vector_base * head_size;
+                let state_base = head_index * head_size * head_size;
                 let local_vector_base = head_index * head_size;
                 let out_batch =
                     &mut out_values[batch_index * vector_batch_stride..][..vector_batch_stride];
@@ -1771,7 +1992,7 @@ pub(crate) fn single_timestep_output_profiled(
                 let k_deformed_vector = &k_deformed_values[vector_base..vector_base + head_size];
                 timestep_output_head(
                     kernel,
-                    &state_values[state_base..state_base + head_size * head_size],
+                    &state_batch[state_base..state_base + head_size * head_size],
                     &mut out_batch[local_vector_base..local_vector_base + head_size],
                     r_vector,
                     k_vector,
@@ -1899,7 +2120,7 @@ pub(crate) fn single_timestep_b1c_profiled(
             .par_chunks_mut(state_batch_stride)
             .zip(out_values.par_chunks_mut(vector_batch_stride))
             .enumerate()
-            .for_each(|(batch_index, (next_state_batch, out_batch))| {
+            .for_each_recurrence(|(batch_index, (next_state_batch, out_batch))| {
                 for head_index in 0..heads {
                     let vector_base = (batch_index * heads + head_index) * head_size;
                     let state_base = vector_base * head_size;
@@ -2088,7 +2309,7 @@ pub(crate) fn single_timestep_output_b1c_profiled(
         out_values
             .par_chunks_mut(vector_batch_stride)
             .enumerate()
-            .for_each(|(batch_index, out_batch)| {
+            .for_each_recurrence(|(batch_index, out_batch)| {
                 let state_batch =
                     &state_values[batch_index * state_batch_stride..][..state_batch_stride];
                 for head_index in 0..heads {
@@ -2329,7 +2550,7 @@ pub(crate) fn time_mixer_middle_scratch_profiled(
             .zip(k_values.par_chunks_mut(vector_batch_stride))
             .zip(v_values.par_chunks_mut(vector_batch_stride))
             .enumerate()
-            .for_each(|(batch_index, ((k_deformed_batch, k_batch), v_batch))| {
+            .for_each_recurrence(|(batch_index, ((k_deformed_batch, k_batch), v_batch))| {
                 for head_index in 0..heads {
                     let vector_base = (batch_index * heads + head_index) * head_size;
                     let local_vector_base = head_index * head_size;
@@ -2391,7 +2612,7 @@ pub(crate) fn time_mixer_middle_scratch_profiled(
                 .par_chunks_mut(state_batch_stride)
                 .zip(out_values.par_chunks_mut(vector_batch_stride))
                 .enumerate()
-                .for_each(|(batch_index, (next_state_batch, out_batch))| {
+                .for_each_recurrence(|(batch_index, (next_state_batch, out_batch))| {
                     for head_index in 0..heads {
                         let vector_base = (batch_index * heads + head_index) * head_size;
                         let state_base = vector_base * head_size;
@@ -2467,7 +2688,7 @@ pub(crate) fn time_mixer_middle_scratch_profiled(
         out_values
             .par_chunks_mut(vector_batch_stride)
             .enumerate()
-            .for_each(|(batch_index, out_batch)| {
+            .for_each_recurrence(|(batch_index, out_batch)| {
                 let state_batch =
                     &state_values[batch_index * state_batch_stride..][..state_batch_stride];
                 for head_index in 0..heads {
@@ -2664,7 +2885,7 @@ pub(crate) fn time_mixer_middle_scratch_values_profiled(
             .zip(k_values.par_chunks_mut(vector_batch_stride))
             .zip(v_values.par_chunks_mut(vector_batch_stride))
             .enumerate()
-            .for_each(|(batch_index, ((k_deformed_batch, k_batch), v_batch))| {
+            .for_each_recurrence(|(batch_index, ((k_deformed_batch, k_batch), v_batch))| {
                 for head_index in 0..heads {
                     let vector_base = (batch_index * heads + head_index) * head_size;
                     let local_vector_base = head_index * head_size;
@@ -2726,7 +2947,7 @@ pub(crate) fn time_mixer_middle_scratch_values_profiled(
                 .par_chunks_mut(state_batch_stride)
                 .zip(out_values.par_chunks_mut(vector_batch_stride))
                 .enumerate()
-                .for_each(|(batch_index, (next_state_batch, out_batch))| {
+                .for_each_recurrence(|(batch_index, (next_state_batch, out_batch))| {
                     for head_index in 0..heads {
                         let vector_base = (batch_index * heads + head_index) * head_size;
                         let state_base = vector_base * head_size;
@@ -2802,7 +3023,7 @@ pub(crate) fn time_mixer_middle_scratch_values_profiled(
         out_values
             .par_chunks_mut(vector_batch_stride)
             .enumerate()
-            .for_each(|(batch_index, out_batch)| {
+            .for_each_recurrence(|(batch_index, out_batch)| {
                 let state_batch =
                     &state_values[batch_index * state_batch_stride..][..state_batch_stride];
                 for head_index in 0..heads {
@@ -2996,7 +3217,7 @@ pub(crate) fn time_mixer_middle_scratch_wav_values_profiled(
             .zip(k_values.par_chunks_mut(vector_batch_stride))
             .zip(v_values.par_chunks_mut(vector_batch_stride))
             .enumerate()
-            .for_each(|(batch_index, ((k_deformed_batch, k_batch), v_batch))| {
+            .for_each_recurrence(|(batch_index, ((k_deformed_batch, k_batch), v_batch))| {
                 for head_index in 0..heads {
                     let vector_base = (batch_index * heads + head_index) * head_size;
                     let local_vector_base = head_index * head_size;
@@ -3058,7 +3279,7 @@ pub(crate) fn time_mixer_middle_scratch_wav_values_profiled(
                 .par_chunks_mut(state_batch_stride)
                 .zip(out_values.par_chunks_mut(vector_batch_stride))
                 .enumerate()
-                .for_each(|(batch_index, (next_state_batch, out_batch))| {
+                .for_each_recurrence(|(batch_index, (next_state_batch, out_batch))| {
                     for head_index in 0..heads {
                         let vector_base = (batch_index * heads + head_index) * head_size;
                         let state_base = vector_base * head_size;
@@ -3134,7 +3355,7 @@ pub(crate) fn time_mixer_middle_scratch_wav_values_profiled(
         out_values
             .par_chunks_mut(vector_batch_stride)
             .enumerate()
-            .for_each(|(batch_index, out_batch)| {
+            .for_each_recurrence(|(batch_index, out_batch)| {
                 let state_batch =
                     &state_values[batch_index * state_batch_stride..][..state_batch_stride];
                 for head_index in 0..heads {
@@ -3299,8 +3520,24 @@ pub(crate) fn time_mixer_middle_scratch_all_values_profiled(
     }
 
     let start = ProfileTimer::start(profile.is_some());
-    let state_data = f32_tensor_data(state_b1hkk)?;
-    let state_values = state_data.as_slice()?;
+    let half_data = if !return_state
+        && state_b1hkk.dtype() == candle_core::DType::F16
+        && half_state_readout_enabled()
+    {
+        half_readout::HalfTensorData::try_new(state_b1hkk)?
+    } else {
+        None
+    };
+    let state_data = if half_data.is_none() {
+        Some(f32_tensor_data(state_b1hkk)?)
+    } else {
+        None
+    };
+    let state_values = state_data
+        .as_ref()
+        .map(F32TensorData::as_slice)
+        .transpose()?
+        .unwrap_or(&[]);
     if let Some(profile) = profile.as_deref_mut() {
         profile.tensor_read_ns += start.elapsed_ns();
     }
@@ -3318,7 +3555,7 @@ pub(crate) fn time_mixer_middle_scratch_all_values_profiled(
             .zip(k_values.par_chunks_mut(vector_batch_stride))
             .zip(v_values.par_chunks_mut(vector_batch_stride))
             .enumerate()
-            .for_each(|(batch_index, ((k_deformed_batch, k_batch), v_batch))| {
+            .for_each_recurrence(|(batch_index, ((k_deformed_batch, k_batch), v_batch))| {
                 for head_index in 0..heads {
                     let vector_base = (batch_index * heads + head_index) * head_size;
                     let local_vector_base = head_index * head_size;
@@ -3371,7 +3608,24 @@ pub(crate) fn time_mixer_middle_scratch_all_values_profiled(
         timestep_output_kernel()
     };
     let start = ProfileTimer::start(profile.is_some());
-    if return_state {
+    if let Some(half_data) = half_data.as_ref() {
+        let algebraic_rows = half_readout::readout_batch(
+            half_data.as_slice()?,
+            &mut out_values,
+            r_values,
+            &k_values,
+            &v_values,
+            w_values,
+            a_values,
+            &k_deformed_values,
+            heads,
+            head_size,
+        );
+        if let Some(profile) = profile.as_deref_mut() {
+            profile.output_f16c_rows += batch_size * heads * head_size;
+            profile.output_f16c_algebraic_rows += algebraic_rows;
+        }
+    } else if return_state {
         let next_state_values = next_state_values
             .as_mut()
             .expect("next state is allocated when return_state is true");
@@ -3380,7 +3634,7 @@ pub(crate) fn time_mixer_middle_scratch_all_values_profiled(
                 .par_chunks_mut(state_batch_stride)
                 .zip(out_values.par_chunks_mut(vector_batch_stride))
                 .enumerate()
-                .for_each(|(batch_index, (next_state_batch, out_batch))| {
+                .for_each_recurrence(|(batch_index, (next_state_batch, out_batch))| {
                     for head_index in 0..heads {
                         let vector_base = (batch_index * heads + head_index) * head_size;
                         let state_base = vector_base * head_size;
@@ -3456,7 +3710,7 @@ pub(crate) fn time_mixer_middle_scratch_all_values_profiled(
         out_values
             .par_chunks_mut(vector_batch_stride)
             .enumerate()
-            .for_each(|(batch_index, out_batch)| {
+            .for_each_recurrence(|(batch_index, out_batch)| {
                 let state_batch =
                     &state_values[batch_index * state_batch_stride..][..state_batch_stride];
                 for head_index in 0..heads {
@@ -3648,7 +3902,7 @@ pub(crate) fn time_mixer_middle_scratch_all_values_flat_state_profiled(
             .zip(k_values.par_chunks_mut(vector_batch_stride))
             .zip(v_values.par_chunks_mut(vector_batch_stride))
             .enumerate()
-            .for_each(|(batch_index, ((k_deformed_batch, k_batch), v_batch))| {
+            .for_each_recurrence(|(batch_index, ((k_deformed_batch, k_batch), v_batch))| {
                 for head_index in 0..heads {
                     let vector_base = (batch_index * heads + head_index) * head_size;
                     let local_vector_base = head_index * head_size;
@@ -3721,7 +3975,7 @@ pub(crate) fn time_mixer_middle_scratch_all_values_flat_state_profiled(
                     .par_chunks_mut(state_batch_stride)
                     .zip(out_values.par_chunks_mut(vector_batch_stride))
                     .enumerate()
-                    .for_each(|(batch_index, (next_state_batch, out_batch))| {
+                    .for_each_recurrence(|(batch_index, (next_state_batch, out_batch))| {
                         for head_index in 0..heads {
                             let vector_base = (batch_index * heads + head_index) * head_size;
                             let local_state_base = head_index * head_size * head_size;
@@ -3811,7 +4065,7 @@ pub(crate) fn time_mixer_middle_scratch_all_values_flat_state_profiled(
             out_values
                 .par_chunks_mut(vector_batch_stride)
                 .enumerate()
-                .for_each(|(batch_index, out_batch)| {
+                .for_each_recurrence(|(batch_index, out_batch)| {
                     for head_index in 0..heads {
                         let vector_base = (batch_index * heads + head_index) * head_size;
                         let local_vector_base = head_index * head_size;
@@ -3892,7 +4146,7 @@ pub(crate) fn time_mixer_middle_scratch_all_values_flat_state_profiled(
                 .par_chunks_mut(state_batch_stride)
                 .zip(out_values.par_chunks_mut(vector_batch_stride))
                 .enumerate()
-                .for_each(|(batch_index, (next_state_batch, out_batch))| {
+                .for_each_recurrence(|(batch_index, (next_state_batch, out_batch))| {
                     for head_index in 0..heads {
                         let vector_base = (batch_index * heads + head_index) * head_size;
                         let state_base = vector_base * head_size;
@@ -3986,7 +4240,7 @@ pub(crate) fn time_mixer_middle_scratch_all_values_flat_state_profiled(
         out_values
             .par_chunks_mut(vector_batch_stride)
             .enumerate()
-            .for_each(|(batch_index, out_batch)| {
+            .for_each_recurrence(|(batch_index, out_batch)| {
                 let state_batch =
                     &state_values[batch_index * state_batch_stride..][..state_batch_stride];
                 for head_index in 0..heads {
@@ -4372,6 +4626,7 @@ pub fn simd_status_py(py: Python<'_>) -> PyResult<Py<PyDict>> {
     dict.set_item("avx2_available", avx2_available())?;
     dict.set_item("fma_available", fma_available())?;
     dict.set_item("custom_avx2_fma_available", custom_avx2_fma_available())?;
+    dict.set_item("half_state_readout_enabled", half_state_readout_enabled())?;
     dict.set_item("pulp_available", pulp_simd_available())?;
     dict.set_item("pulp_arch", pulp_arch_name())?;
     dict.set_item("pulp_f32_lanes", pulp_f32_lanes())?;
@@ -4397,6 +4652,298 @@ pub fn simd_status_py(py: Python<'_>) -> PyResult<Py<PyDict>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recurrence_scope_is_forwarded_and_exact_task_scope_restores_outer_flags() -> Result<()> {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            with_lightning_recurrence_approximations(|| {
+                (0..128).into_par_iter().for_each_recurrence(|_| {
+                    assert!(lightning_recurrence_local_active());
+                });
+                Ok(())
+            })
+        })?;
+        pool.install(|| {
+            (0..128)
+                .into_par_iter()
+                .for_each_recurrence(|_| assert!(!lightning_recurrence_local_active()));
+        });
+        with_fast_layer_norm(true, || {
+            with_centered_layer_norm(true, || {
+                with_lightning_recurrence_approximations(|| {
+                    with_exact_observation_scope(|| {
+                        assert!(!lightning_recurrence_local_active());
+                        assert!(!FAST_LAYER_NORM_ENABLED.with(Cell::get));
+                        assert!(!CENTERED_LAYER_NORM_OVERRIDE.with(Cell::get));
+                    });
+                    assert!(lightning_recurrence_local_active());
+                    assert!(FAST_LAYER_NORM_ENABLED.with(Cell::get));
+                    assert!(CENTERED_LAYER_NORM_OVERRIDE.with(Cell::get));
+                    Ok(())
+                })
+            })
+        })?;
+        assert!(!lightning_recurrence_local_active());
+        Ok(())
+    }
+
+    #[test]
+    fn lightning_local_scope_restores_after_nesting_error_and_panic() -> Result<()> {
+        assert!(!lightning_recurrence_local_active());
+        with_lightning_recurrence_approximations(|| {
+            assert!(lightning_recurrence_local_active());
+            let inner = with_lightning_recurrence_approximations(|| -> Result<()> {
+                assert!(lightning_recurrence_local_active());
+                bail!("deliberate scoped error")
+            });
+            assert!(inner.is_err());
+            assert!(lightning_recurrence_local_active());
+            // An independent runtime thread must not inherit this scope.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        assert!(!lightning_recurrence_local_active());
+                    })
+                    .join()
+                    .unwrap();
+            });
+            Ok(())
+        })?;
+        assert!(!lightning_recurrence_local_active());
+        assert!(std::panic::catch_unwind(|| {
+            let _ = with_lightning_recurrence_approximations(|| -> Result<()> {
+                panic!("deliberate scoped unwind")
+            });
+        })
+        .is_err());
+        assert!(!lightning_recurrence_local_active());
+        Ok(())
+    }
+
+    #[test]
+    fn observational_borrowed_wkv_matches_packed_exactly() -> Result<()> {
+        use candle_core::DType;
+        let heads = 2;
+        let width = 8;
+        for dtype in [DType::F32, DType::F16] {
+            for layout in ["contiguous", "offset", "strided"] {
+                let mut rows = Vec::new();
+                for row in 0..3 {
+                    let values = (0..2 * heads * width * width)
+                        .map(|i| ((i + row * 23) as f32 - 53.0) / 211.0)
+                        .collect::<Vec<_>>();
+                    let base = Tensor::from_vec(values, (2, 1, heads, width, width), &Device::Cpu)?
+                        .to_dtype(dtype)?;
+                    let row = base.narrow(0, usize::from(layout == "offset"), 1)?;
+                    rows.push(if layout == "strided" {
+                        row.transpose(3, 4)?
+                    } else {
+                        row
+                    });
+                }
+                for membership in [[0, 1, 2], [0, 0, 0], [0, 1, 0]] {
+                    let refs = membership.iter().map(|&i| &rows[i]).collect::<Vec<_>>();
+                    let packed = Tensor::cat(&refs, 0)?.to_dtype(DType::F32)?.squeeze(1)?;
+                    let vectors = (0..6)
+                        .map(|v| {
+                            Tensor::from_vec(
+                                (0..3 * heads * width)
+                                    .map(|i| ((i + v * 3) as f32 - 13.0) / 71.0)
+                                    .collect::<Vec<_>>(),
+                                (3, heads, width),
+                                &Device::Cpu,
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let call = |state| {
+                        single_timestep_output_with_state_profiled(
+                            &vectors[0],
+                            &vectors[1],
+                            &vectors[2],
+                            &vectors[3],
+                            &vectors[4],
+                            &vectors[5],
+                            state,
+                            None,
+                        )
+                    };
+                    let expected = call(TimestepStateInput::Packed(&packed))?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    let actual = call(TimestepStateInput::Rows(&refs))?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    assert_eq!(
+                        actual.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        "{dtype:?}/{layout}/{membership:?}",
+                    );
+                    assert!(call(TimestepStateInput::Rows(&refs[..2])).is_err());
+                    assert!(TimestepStateInput::Rows(&refs).packed_tensor().is_err());
+                    let invalid = [&packed, &packed, &packed];
+                    assert!(call(TimestepStateInput::Rows(&invalid)).is_err());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn centered_layer_norm_override_restores_nested_errors_and_unwind() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            assert!(!CENTERED_LAYER_NORM_OVERRIDE.with(Cell::get));
+            with_centered_layer_norm(false, || {
+                assert!(!CENTERED_LAYER_NORM_OVERRIDE.with(Cell::get));
+                Ok(())
+            })
+            .unwrap();
+            let panic = catch_unwind(AssertUnwindSafe(|| {
+                let _: Result<()> = with_centered_layer_norm(true, || {
+                    assert!(CENTERED_LAYER_NORM_OVERRIDE.with(Cell::get));
+                    for enabled in [false, true] {
+                        let error: Result<()> = with_centered_layer_norm(enabled, || {
+                            assert!(CENTERED_LAYER_NORM_OVERRIDE.with(Cell::get));
+                            bail!("expected nested error")
+                        });
+                        assert!(error.is_err());
+                        assert!(CENTERED_LAYER_NORM_OVERRIDE.with(Cell::get));
+                    }
+                    panic!("expected scoped unwind")
+                });
+            }));
+            assert!(panic.is_err());
+            assert!(!CENTERED_LAYER_NORM_OVERRIDE.with(Cell::get));
+            assert!(!FAST_LAYER_NORM_ENABLED.with(Cell::get));
+        });
+        pool.install(|| assert!(!CENTERED_LAYER_NORM_OVERRIDE.with(Cell::get)));
+    }
+
+    #[test]
+    fn centered_layer_norm_override_matches_candle_offsets_and_strides_exactly() {
+        for width in [3, 4, 31, 32, 128, 129, 512] {
+            let weight = Tensor::from_vec(
+                (0..width).map(|i| 1.0 + (i % 3) as f32 * 0.125).collect(),
+                width,
+                &Device::Cpu,
+            )
+            .unwrap();
+            let bias = Tensor::from_vec(
+                (0..width).map(|i| (i % 5) as f32 * 0.07 - 0.125).collect(),
+                width,
+                &Device::Cpu,
+            )
+            .unwrap();
+            let values: Vec<_> = (0..width)
+                .flat_map(|column| {
+                    [0.0f32, 1024.0, -1024.0, 100000.0]
+                        .map(|offset| offset + (column % 9) as f32 * 0.0625)
+                })
+                .collect();
+            let strided = Tensor::from_vec(values, (width, 4), &Device::Cpu)
+                .unwrap()
+                .transpose(0, 1)
+                .unwrap();
+            let contiguous = strided.contiguous().unwrap();
+            let offset = contiguous.narrow(0, 1, 2).unwrap();
+            for input in [&strided, &contiguous, &offset] {
+                for input in [input.clone(), input.unsqueeze(1).unwrap()] {
+                    let expected = nn_ops::layer_norm_slow(&input, &weight, &bias, 1e-5).unwrap();
+                    let actual = crate::cpu_config::with_oracle_cpu_config(|| {
+                        with_centered_layer_norm(true, || {
+                            layer_norm_last_dim(&input, &weight, &bias, 1e-5)
+                        })
+                    })
+                    .unwrap();
+                    let expected = expected.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                    let actual = actual.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                    assert!(actual.iter().all(|value| value.is_finite()));
+                    assert_eq!(
+                        actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "width={width}, input={:?}",
+                        input.layout()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_layer_norm_scope_preserves_nested_success_error_and_disabled_calls() {
+        assert!(!FAST_LAYER_NORM_ENABLED.with(Cell::get));
+        with_fast_layer_norm(false, || {
+            assert!(!FAST_LAYER_NORM_ENABLED.with(Cell::get));
+            Ok(())
+        })
+        .unwrap();
+        with_fast_layer_norm(true, || {
+            assert!(FAST_LAYER_NORM_ENABLED.with(Cell::get));
+            for enabled in [false, true] {
+                with_fast_layer_norm(enabled, || {
+                    assert!(FAST_LAYER_NORM_ENABLED.with(Cell::get));
+                    Ok(())
+                })?;
+                let error: Result<()> = with_fast_layer_norm(enabled, || {
+                    assert!(FAST_LAYER_NORM_ENABLED.with(Cell::get));
+                    bail!("expected nested error")
+                });
+                assert!(error.is_err());
+                assert!(FAST_LAYER_NORM_ENABLED.with(Cell::get));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(!FAST_LAYER_NORM_ENABLED.with(Cell::get));
+        let error: Result<()> = with_fast_layer_norm(true, || bail!("expected error"));
+        assert!(error.is_err());
+        assert!(!FAST_LAYER_NORM_ENABLED.with(Cell::get));
+    }
+
+    #[test]
+    fn fast_layer_norm_scope_restores_after_nested_unwind_on_reused_rayon_worker() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let worker_id = pool.install(|| {
+            assert!(!FAST_LAYER_NORM_ENABLED.with(Cell::get));
+            std::thread::current().id()
+        });
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            pool.install(|| {
+                let _: Result<()> = with_fast_layer_norm(true, || {
+                    let nested = catch_unwind(|| {
+                        let _: Result<()> = with_fast_layer_norm(true, || panic!("nested scope"));
+                    });
+                    assert!(nested.is_err());
+                    assert!(FAST_LAYER_NORM_ENABLED.with(Cell::get));
+                    panic!("outer scope");
+                });
+            });
+        }));
+        assert!(panic.is_err());
+        pool.install(|| {
+            assert_eq!(std::thread::current().id(), worker_id);
+            assert!(!FAST_LAYER_NORM_ENABLED.with(Cell::get));
+            with_fast_layer_norm(true, || {
+                assert!(FAST_LAYER_NORM_ENABLED.with(Cell::get));
+                Ok(())
+            })
+            .unwrap();
+            assert!(!FAST_LAYER_NORM_ENABLED.with(Cell::get));
+        });
+    }
 
     fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32) {
         assert_eq!(actual.len(), expected.len());

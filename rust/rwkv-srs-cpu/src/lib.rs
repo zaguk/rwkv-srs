@@ -8,6 +8,7 @@ mod features;
 mod id_encoding;
 #[macro_use]
 mod profile;
+pub(crate) mod binary_model;
 mod gpu;
 mod model;
 pub mod model_weights;
@@ -15,11 +16,16 @@ mod ops;
 mod portable_simd;
 mod py_state;
 mod state;
+mod state_precision;
 mod tensor_io;
+pub mod v5o;
 pub mod weights;
 
-use pyo3::exceptions::PyRuntimeError;
+use std::path::PathBuf;
+
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
 #[pyfunction]
 fn backend_name() -> &'static str {
@@ -37,7 +43,48 @@ fn build_profile() -> &'static str {
 
 #[pyfunction]
 fn native_api_version() -> u32 {
-    33
+    80
+}
+
+pub(crate) fn model_artifact_info_to_pydict(
+    py: Python<'_>,
+    info: &weights::ModelArtifactInfo,
+) -> PyResult<Py<PyDict>> {
+    let identity = PyDict::new_bound(py);
+    identity.set_item("model_version", info.identity.model_version.as_str())?;
+    identity.set_item("model_format", &info.identity.model_format)?;
+    identity.set_item("model_input_schema", &info.identity.model_input_schema)?;
+    identity.set_item("feature_state_schema", &info.identity.feature_state_schema)?;
+    identity.set_item("output_schema", &info.identity.output_schema)?;
+    identity.set_item("artifact_sha256", &info.identity.artifact_sha256)?;
+    identity.set_item(
+        "source_checkpoint_sha256",
+        info.identity.source_checkpoint_sha256.as_deref(),
+    )?;
+    identity.set_item(
+        "source_weights_sha256",
+        info.identity.source_weights_sha256.as_deref(),
+    )?;
+
+    let capabilities = PyDict::new_bound(py);
+    capabilities.set_item("feature_width", info.capabilities.feature_width)?;
+    capabilities.set_item("supports_curves", info.capabilities.supports_curves)?;
+    capabilities.set_item("output_kind", info.capabilities.output_kind.as_str())?;
+
+    let result = PyDict::new_bound(py);
+    result.set_item("identity", identity)?;
+    result.set_item("capabilities", capabilities)?;
+    result.set_item("tensor_count", info.tensor_count)?;
+    result.set_item("parameter_count", info.parameter_count)?;
+    result.set_item("artifact_size_bytes", info.artifact_size_bytes)?;
+    Ok(result.unbind())
+}
+
+#[pyfunction(name = "inspect_model_artifact")]
+fn inspect_model_artifact_py(py: Python<'_>, path: PathBuf) -> PyResult<Py<PyDict>> {
+    let info = weights::inspect_model_artifact(path)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    model_artifact_info_to_pydict(py, &info)
 }
 
 #[pyfunction]
@@ -56,6 +103,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(backend_name, module)?)?;
     module.add_function(wrap_pyfunction!(build_profile, module)?)?;
     module.add_function(wrap_pyfunction!(native_api_version, module)?)?;
+    module.add_function(wrap_pyfunction!(inspect_model_artifact_py, module)?)?;
     module.add_function(wrap_pyfunction!(claim_cpu_profile, module)?)?;
     module.add_function(wrap_pyfunction!(physical_cpu_count, module)?)?;
     module.add_function(wrap_pyfunction!(gpu::gpu_device_info_py, module)?)?;
@@ -109,6 +157,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<model::NativeRuntime>()?;
     module.add_class::<model::NativePredictionBatch>()?;
     module.add_class::<model::NativeReviewBatch>()?;
+    module.add_class::<model::NativeV5oReviewBatch>()?;
     module.add_class::<py_state::DeterministicState>()?;
     Ok(())
 }

@@ -43,9 +43,15 @@ LIVE_ORDERS: tuple[LiveOrder, ...] = (
 class LiveCandidateSeed:
     """Seed one generic candidate from the row used for its initial prediction.
 
-    ``row`` supplies the candidate identities and initial elapsed-time values.
-    The session derives immutable last-review anchors from those elapsed values
-    and the explicit initial target timestamp/day passed to the runtime.
+    For V1, ``row`` is the ordinary prediction row and supplies initial elapsed
+    timing. V5o needs only ``card_id`` in the row: its retained runtime owns identities
+    and prior-review anchors, while the session's integer millisecond target
+    and rollover phase also determine the day. A V5o candidate must already
+    have retained answer state; the model has no cold-card prediction. Extra
+    prediction-row timing fields are ignored for convenient source ingestion.
+    User/global state is the owning runtime's implicit singleton, as in V1.
+    For V5o, the two fields retaining ``target_retrievability`` in their names
+    are immediate Pass-probability thresholds rather than curve targets.
     ``random_key`` is caller-generated, session-stable ordering state used only
     by ``order="random"``; preserve it when reseeding the same candidate.
     """
@@ -59,11 +65,16 @@ class LiveCandidateSeed:
 
 @dataclass(frozen=True, slots=True)
 class LiveSelection:
-    """One compact candidate selected by a live refresh."""
+    """One compact candidate selected by a live refresh.
+
+    The retained ``retrievability`` name is the generic ranking probability.
+    For V5o it is the immediate Pass probability rather than a curve value.
+    """
 
     card_id: int
     retrievability: float
     target_retrievability: float
+    randomly_selected: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,10 +91,16 @@ class LiveRefreshResult:
 
 @dataclass(frozen=True, slots=True)
 class LiveCandidateSnapshot:
-    """Explicit diagnostic snapshot for one live candidate."""
+    """Explicit diagnostic snapshot for one live candidate.
+
+    ``last_review_finish_ms`` and ``query_timestamp_ms`` expose V5o's exact
+    timestamp anchors. They are ``None`` for V1, whose contract remains
+    floating-point seconds. A V5o identity-only seed has ``review_id=None``
+    until an answer supplies an actual review ID to that candidate.
+    """
 
     card_id: int
-    review_id: int
+    review_id: int | None
     note_id: int | None
     deck_id: int | None
     preset_id: int | None
@@ -97,8 +114,10 @@ class LiveCandidateSnapshot:
     eligible: bool
     has_prior_review: bool
     last_review_timestamp_seconds: float | None
+    last_review_finish_ms: int | None
     last_review_day_offset: float | None
     query_timestamp_seconds: float
+    query_timestamp_ms: int | None
     query_day_offset: float
     elapsed_seconds: float
     elapsed_days: float
@@ -127,23 +146,27 @@ class LivePredictionSessionProtocol(Protocol):
     def refresh(
         self,
         *,
-        target_timestamp_seconds: float,
-        target_day_offset: float,
+        target_day_offset: float | None = None,
+        target_timestamp_seconds: float | None = None,
+        target_timestamp_ms: int | None = None,
         select_limit: int = 2,
         exclude_card_ids: Any = (),
         exclude_refresh_card_ids: Any = (),
         retention_extra: float = 0.0,
+        rollover_phase_ms: int | None = None,
     ) -> LiveRefreshResult: ...
 
     def reconcile_candidates(
         self,
         candidates: Any,
         *,
-        target_timestamp_seconds: float,
-        target_day_offset: float,
+        target_day_offset: float | None = None,
+        target_timestamp_seconds: float | None = None,
+        target_timestamp_ms: int | None = None,
         select_limit: int = 2,
         exclude_card_ids: Any = (),
         retention_extra: float = 0.0,
+        rollover_phase_ms: int | None = None,
     ) -> LiveRefreshResult: ...
 
     def reconcile_membership(
@@ -151,11 +174,13 @@ class LivePredictionSessionProtocol(Protocol):
         card_ids: Any,
         changed_candidates: Any = (),
         *,
-        target_timestamp_seconds: float,
-        target_day_offset: float,
+        target_day_offset: float | None = None,
+        target_timestamp_seconds: float | None = None,
+        target_timestamp_ms: int | None = None,
         select_limit: int = 2,
         exclude_card_ids: Any = (),
         retention_extra: float = 0.0,
+        rollover_phase_ms: int | None = None,
     ) -> LiveRefreshResult: ...
 
     def process_answer(
@@ -163,7 +188,7 @@ class LivePredictionSessionProtocol(Protocol):
         review_row: ReviewInput,
         *,
         requeue_after_prediction: bool = False,
-        return_curves: bool = True,
+        return_curves: bool = ...,
         num_threads: int | None = None,
     ) -> float | tuple[float, Any]: ...
 
@@ -339,6 +364,7 @@ def _refresh_result_from_mapping(value: Mapping[str, Any]) -> LiveRefreshResult:
                 card_id=int(item["card_id"]),
                 retrievability=float(item["retrievability"]),
                 target_retrievability=float(item["target_retrievability"]),
+                randomly_selected=bool(item.get("randomly_selected", False)),
             )
             for item in value["selected"]
         ),
@@ -353,7 +379,7 @@ def _refresh_result_from_mapping(value: Mapping[str, Any]) -> LiveRefreshResult:
 def _candidate_snapshot_from_mapping(value: Mapping[str, Any]) -> LiveCandidateSnapshot:
     return LiveCandidateSnapshot(
         card_id=int(value["card_id"]),
-        review_id=int(value["review_id"]),
+        review_id=None if value["review_id"] is None else int(value["review_id"]),
         note_id=None if value["note_id"] is None else int(value["note_id"]),
         deck_id=None if value["deck_id"] is None else int(value["deck_id"]),
         preset_id=None if value["preset_id"] is None else int(value["preset_id"]),
@@ -373,12 +399,22 @@ def _candidate_snapshot_from_mapping(value: Mapping[str, Any]) -> LiveCandidateS
             if value["last_review_timestamp_seconds"] is None
             else float(value["last_review_timestamp_seconds"])
         ),
+        last_review_finish_ms=(
+            None
+            if value["last_review_finish_ms"] is None
+            else int(value["last_review_finish_ms"])
+        ),
         last_review_day_offset=(
             None
             if value["last_review_day_offset"] is None
             else float(value["last_review_day_offset"])
         ),
         query_timestamp_seconds=float(value["query_timestamp_seconds"]),
+        query_timestamp_ms=(
+            None
+            if value["query_timestamp_ms"] is None
+            else int(value["query_timestamp_ms"])
+        ),
         query_day_offset=float(value["query_day_offset"]),
         elapsed_seconds=float(value["elapsed_seconds"]),
         elapsed_days=float(value["elapsed_days"]),
@@ -533,9 +569,10 @@ class ReferenceLivePredictionSession:
             if (
                 candidate.card_id in refresh_excluded
                 or candidate.card_id in chosen
-                or candidate.status not in {
-                "active",
-                "pending_refresh",
+                or candidate.status
+                not in {
+                    "active",
+                    "pending_refresh",
                 }
             ):
                 continue
@@ -1158,8 +1195,10 @@ class ReferenceLivePredictionSession:
             eligible=self._eligible(candidate),
             has_prior_review=candidate.has_prior_review,
             last_review_timestamp_seconds=candidate.last_review_timestamp_seconds,
+            last_review_finish_ms=None,
             last_review_day_offset=candidate.last_review_day_offset,
             query_timestamp_seconds=candidate.query_timestamp_seconds,
+            query_timestamp_ms=None,
             query_day_offset=candidate.query_day_offset,
             elapsed_seconds=candidate.elapsed_seconds,
             elapsed_days=candidate.elapsed_days,

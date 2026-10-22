@@ -98,6 +98,10 @@ pub(super) fn channel_mixer_forward_profiled(
     state_b1c: Option<&Tensor>,
     mut profile: Option<&mut ForwardProfile>,
 ) -> Result<(Tensor, Tensor)> {
+    let widened = state_b1c
+        .map(|state| state.to_dtype(DType::F32))
+        .transpose()?;
+    let state_b1c = widened.as_ref();
     let total_start = ProfileTimer::start(profile.is_some());
     profile_inc!(profile, channel_mixer.calls);
 

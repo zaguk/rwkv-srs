@@ -6,8 +6,8 @@ use candle_core::Tensor;
 use thiserror::Error;
 
 use crate::weights::{
-    load_rwkv_srs_weights, LoadedWeights, ModuleConfig, WeightLoadError, WeightValidationError,
-    HEAD_SIZE, MODULE_CONFIGS, N_HEADS,
+    load_rwkv_srs_weights, LoadedWeights, ModelVersion, ModuleConfig, WeightLoadError,
+    WeightValidationError, HEAD_SIZE, MODULE_CONFIGS, N_HEADS,
 };
 
 #[derive(Debug)]
@@ -28,6 +28,7 @@ impl SrsRwkvRnnWeights {
         let LoadedWeights {
             tensors,
             validation,
+            artifact: _,
         } = weights;
         if !validation.ok() {
             return Err(ModelWeightsError::Validation(Box::new(
@@ -97,6 +98,44 @@ impl TryFrom<LoadedWeights> for SrsRwkvRnnWeights {
 
     fn try_from(weights: LoadedWeights) -> Result<Self, Self::Error> {
         Self::from_loaded_weights(weights)
+    }
+}
+
+/// Common typed feature projection, RWKV7 blocks and binary head. Model
+/// identity, layer scheduling and any output correction belong to the model
+/// owner; the same immutable tensors can serve all execution modes.
+#[derive(Debug)]
+pub(crate) struct BinaryBackboneWeights {
+    pub(crate) features2card: Features2CardWeights,
+    pub(crate) rwkv_modules: Vec<Rwkv7RnnWeights>,
+    pub(crate) prehead_norm: LayerNormWeights,
+    pub(crate) head_p: LinearWeights,
+    pub(crate) pass_linear: LinearWeights,
+}
+
+impl BinaryBackboneWeights {
+    pub(crate) fn from_tensor_map(
+        tensors: BTreeMap<String, Tensor>,
+    ) -> Result<Self, ModelWeightsError> {
+        let mut tensors = TensorConsumer::new(tensors);
+        let features2card = Features2CardWeights::consume(&mut tensors)?;
+        let mut rwkv_modules = Vec::with_capacity(MODULE_CONFIGS.len());
+        for (module_index, config) in MODULE_CONFIGS.iter().copied().enumerate() {
+            rwkv_modules.push(Rwkv7RnnWeights::consume(
+                &mut tensors,
+                module_index,
+                config,
+            )?);
+        }
+        let model = Self {
+            features2card,
+            rwkv_modules,
+            prehead_norm: tensors.layer_norm("prehead_norm")?,
+            head_p: tensors.linear("head_p.0", true)?,
+            pass_linear: tensors.linear("pass_linear", true)?,
+        };
+        tensors.finish()?;
+        Ok(model)
     }
 }
 
@@ -432,6 +471,11 @@ pub enum ModelWeightsError {
     Load(#[from] WeightLoadError),
     #[error("{0}")]
     Validation(Box<WeightValidationError>),
+    #[error("expected {expected} model weights, but received {actual}")]
+    WrongModelVersion {
+        expected: ModelVersion,
+        actual: ModelVersion,
+    },
     #[error("missing tensor while constructing model weights: {key}")]
     MissingTensor { key: String },
     #[error("unused tensors after constructing model weights: {}", preview_keys(.keys, 12))]

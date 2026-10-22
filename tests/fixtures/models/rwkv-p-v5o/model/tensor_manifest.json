@@ -1,0 +1,5415 @@
+{
+  "parameter_count": 2574881,
+  "runtime_sha256": "cbd926611b31642e4041421b8cc3b8d800f0bcf5c28db39d4a852f0488d35a9d",
+  "tensor_count": 502,
+  "tensors": [
+    {
+      "bytes": 0,
+      "dtype": "U8",
+      "name": "_committed_history_summaries_v4",
+      "numel": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "shape": [
+        0
+      ]
+    },
+    {
+      "bytes": 0,
+      "dtype": "U8",
+      "name": "_compact_prediction_innovation_architecture_v1",
+      "numel": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "shape": [
+        0
+      ]
+    },
+    {
+      "bytes": 0,
+      "dtype": "U8",
+      "name": "_interleaved_architecture_v1",
+      "numel": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "shape": [
+        0
+      ]
+    },
+    {
+      "bytes": 0,
+      "dtype": "U8",
+      "name": "_presentation_day_context_v1",
+      "numel": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "shape": [
+        0
+      ]
+    },
+    {
+      "bytes": 0,
+      "dtype": "U8",
+      "name": "_v5o_retained_card_sibling_scope_inputs_v3",
+      "numel": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "shape": [
+        0
+      ]
+    },
+    {
+      "bytes": 0,
+      "dtype": "U8",
+      "name": "_v5o_shared_query_clock_split_inputs_v2",
+      "numel": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "shape": [
+        0
+      ]
+    },
+    {
+      "bytes": 32,
+      "dtype": "F32",
+      "name": "compact_prediction_innovation_card_decay_logit",
+      "numel": 8,
+      "sha256": "9319f8aa70722fa203ed1409ea8f3959fe72fb6956f247a74b7925b45ce33b85",
+      "shape": [
+        8
+      ]
+    },
+    {
+      "bytes": 32,
+      "dtype": "F32",
+      "name": "compact_prediction_innovation_card_read",
+      "numel": 8,
+      "sha256": "7873f6ab05c3c10bb34a4c173e82bb1c7a10ab6a020a7bd38804cdb2a36d185c",
+      "shape": [
+        8
+      ]
+    },
+    {
+      "bytes": 32,
+      "dtype": "F32",
+      "name": "compact_prediction_innovation_user_decay_logit",
+      "numel": 8,
+      "sha256": "e33c81781d30174ec9043c9fa985b2fcb831a70457c11160334ec17e6dc17283",
+      "shape": [
+        8
+      ]
+    },
+    {
+      "bytes": 32,
+      "dtype": "F32",
+      "name": "compact_prediction_innovation_user_read",
+      "numel": 8,
+      "sha256": "72e89c5c6e09e12f6a853cf2389260dceff9f1110611c23a56951058e9de2efe",
+      "shape": [
+        8
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "features2card.0.bias",
+      "numel": 512,
+      "sha256": "3c1748e5927e0b66fbb0d096ca81d738f8071f743a98cb182d66c4865bd4150a",
+      "shape": [
+        512
+      ]
+    },
+    {
+      "bytes": 563200,
+      "dtype": "F32",
+      "name": "features2card.0.weight",
+      "numel": 140800,
+      "sha256": "0d89434ee426e6100b7f39e4eaca6e7d33a8a427db45485dd2fca43537600b02",
+      "shape": [
+        512,
+        275
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "features2card.2.bias",
+      "numel": 512,
+      "sha256": "3b0d90155cc8ba5864c6c4cfb12066945a8e74b717d3628413853560a056d2e4",
+      "shape": [
+        512
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "features2card.2.weight",
+      "numel": 512,
+      "sha256": "925cb184a1ca6ac5b9f4b6cb4022e2e16af0c4ac0c2769f4fcea4dbcae1bb7bf",
+      "shape": [
+        512
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "features2card.3.bias",
+      "numel": 128,
+      "sha256": "b5768753c399ccdb1967aace9ee714dd3ccf499256825267584a49d68c6bb453",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 262144,
+      "dtype": "F32",
+      "name": "features2card.3.weight",
+      "numel": 65536,
+      "sha256": "d3514bded334aba25dd699ddbed58c126e51c625c61428299ff3034bcb9767f5",
+      "shape": [
+        128,
+        512
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "head_p.0.bias",
+      "numel": 512,
+      "sha256": "9a04aa67dc479aa2f9f7bea903d53c913bc05555f9f71366bcd4d25dbb7000a6",
+      "shape": [
+        512
+      ]
+    },
+    {
+      "bytes": 262144,
+      "dtype": "F32",
+      "name": "head_p.0.weight",
+      "numel": 65536,
+      "sha256": "c159a521836ce95e3bbbddb7cd0e4c25fd48eabee357e861706fa6013eb8f91c",
+      "shape": [
+        512,
+        128
+      ]
+    },
+    {
+      "bytes": 4,
+      "dtype": "F32",
+      "name": "pass_linear.bias",
+      "numel": 1,
+      "sha256": "555e5eccebecaf677e111524d9f58055336e318f73fa56b088183939e5267dca",
+      "shape": [
+        1
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "pass_linear.weight",
+      "numel": 512,
+      "sha256": "264c52b1f21c12a79fa73ac69838194ae951c1493c8571c28fe4f545f824aab4",
+      "shape": [
+        1,
+        512
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "prehead_norm.bias",
+      "numel": 128,
+      "sha256": "97b46c243aa248a3eff6a8875bb1cd9492422daf4e97635be6bd8352f542af88",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "prehead_norm.weight",
+      "numel": 128,
+      "sha256": "3dc9c45d02a5d776d1c3bbd67d5b4151e9c4e311b09a28eed91cc3850c635c3f",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 98304,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.channel_mixer.W_k.weight",
+      "numel": 24576,
+      "sha256": "5cd20e0097daaac60c31abe6ccdcc7ad81ef0e2c27c944abd88a661c16d20735",
+      "shape": [
+        192,
+        128
+      ]
+    },
+    {
+      "bytes": 98304,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.channel_mixer.W_v.weight",
+      "numel": 24576,
+      "sha256": "bb47959ee66bbb4d09e724faeedfe2ebca8acfa31c76d52a11570458573b7f69",
+      "shape": [
+        128,
+        192
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.channel_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "72e15858d7834eb27e097b08835c1e03f89e89e532620bd446020aac14cb51fc",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.channel_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "83da7e41f8408c75429dabab23f1e11aa63f989012c74fd22d4eb116adeafac1",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.channel_mixer.lerp_k",
+      "numel": 128,
+      "sha256": "9faf3f13e8a82aa404880dc3ad637ba9e130c0237aa854b45ac0034f66862371",
+      "shape": [
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.W_k.weight",
+      "numel": 16384,
+      "sha256": "8e8701506617d50e58024532683cfaf481478f6c22467a6ed34c5f53eb5d9d2d",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.W_o.weight",
+      "numel": 16384,
+      "sha256": "c6876481ce4b61ab7bc7c2609d7391a89cc57230e5f59820468d2be2d6870584",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.W_r.weight",
+      "numel": 16384,
+      "sha256": "04bd6626007d88dafe05a80d28c3c53412858fed36d76031693add33b1c73ce4",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.W_v.weight",
+      "numel": 16384,
+      "sha256": "800435f38f04a774f29850ac39f18858cefb304088509dd6376561ccf64c408c",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.a_lora_simple.A.weight",
+      "numel": 2048,
+      "sha256": "bea82b446da4c19dc82c41e32b51b5690c5ed2faccf43ba6b0eec2fa91d1ac81",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.a_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "07957df27d3a65a7dd0b99fa6606be323ecdc5826df8074410279da73d3c4b27",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.a_lora_simple.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "f83706ae8b6c69f1ac23ecb20e91016cf250b7fcf9e2b031793e9503c4b88565",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.bonus",
+      "numel": 128,
+      "sha256": "2e48f0a3d1d7e561725bf071d8574e2614202c3a4de0496a532012384e1437a3",
+      "shape": [
+        1,
+        1,
+        4,
+        32
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.d_lora_mlp.A.weight",
+      "numel": 2048,
+      "sha256": "12863f11b706ef5a6149bbf5540ff79667d2e6fa4e1975e049866058be960433",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.d_lora_mlp.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "7a20fe9068328dc3fa00f5e6f6bced360d32acfe47752b9abcc453c9a7df2556",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.d_lora_mlp.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "ab2b8feb40ffb9229f913cc77976a1107b40d5bcb3ff929f73aa57e7c94cccba",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.k_scale_linear.bias",
+      "numel": 4,
+      "sha256": "a56e5fbdacce0147f9665a6d24a777e58e9f6bf695f1c15d54579a5a3b18475f",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.k_scale_linear.weight",
+      "numel": 512,
+      "sha256": "447cf403fb28479fac3cae1a30530f09c9833fc3e1be3d03d3a69f14bf1ed760",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "77eb963b6d7449125806bf661f863a46149fecaa70a4780706991cb72ed0eefd",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "f42870c7dc726584382d728533e6048ef4f7ccff47097c278b81eb4a36f7a414",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.lora_A_g.weight",
+      "numel": 2048,
+      "sha256": "1010cee2a01895c9f82f6b7dfa122bbc6c226da3dbde2f5902ec60f1b1d4f95e",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.lora_B_g.weight",
+      "numel": 2048,
+      "sha256": "f21ea2aaf806ee47baa6bb7f58acc97fcc606cdbcd08708f2c353c0247d0c506",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.out_group_norm.bias",
+      "numel": 128,
+      "sha256": "b837e52f15b1573254e199a9c1c199ac9cd13cc07d93cc9647238bd961362b71",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.out_group_norm.weight",
+      "numel": 128,
+      "sha256": "576e4533dd83b1d0cad78ac56dac567b97467ec7fb22218f6b19470a78b58282",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.rkvdag_lerp",
+      "numel": 1024,
+      "sha256": "580883ab13601c154ad8d754e6bc1990c86278df6dc2a77ab1e494a5c0d8f30d",
+      "shape": [
+        8,
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.v_lora_simple.A.weight",
+      "numel": 1024,
+      "sha256": "ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7",
+      "shape": [
+        8,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.v_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "02722f124d0f1736a9dd7c4ddcd05630dcf16ee1ce3454e9a876005ce005d4ac",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.v_lora_simple.B_and_lamb.weight",
+      "numel": 1024,
+      "sha256": "fb307247beb0d07085c9d8c26aa20bbd8ffd272bde49f46540e7366e3cb53fb8",
+      "shape": [
+        128,
+        8
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.v_scale_linear.bias",
+      "numel": 4,
+      "sha256": "0c8b261d94134a2e0eb869608c98ecb68b9d167c598b0f4497fbd9e1626f2105",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.0.time_mixer.v_scale_linear.weight",
+      "numel": 512,
+      "sha256": "814b3fca88887f0f2b92a55526280f9374401e755d438eddfef15feb082d1c5b",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 98304,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.channel_mixer.W_k.weight",
+      "numel": 24576,
+      "sha256": "f72928e111c78b25989683911d730a9d3c620c21598a014adc86c6e650bef65d",
+      "shape": [
+        192,
+        128
+      ]
+    },
+    {
+      "bytes": 98304,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.channel_mixer.W_v.weight",
+      "numel": 24576,
+      "sha256": "043219469a906ad58e0ff6a20ab553b57cdc862fc2a5feb9e0852a683c4328e6",
+      "shape": [
+        128,
+        192
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.channel_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "0df9534562e1450371df04316e8b1f12f37827a44a7a0a07d50289533732e4bd",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.channel_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "3589df8eb38226e20b324cd6aec4ba047f646314599372b099d091b4cb858afa",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.channel_mixer.lerp_k",
+      "numel": 128,
+      "sha256": "3e153f62693119c40d6c138312386acea19ccf0b5a51031e4a2ba36b54bd8750",
+      "shape": [
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.W_k.weight",
+      "numel": 16384,
+      "sha256": "f3d0b24aa94e946986a1acb1ea059463984031ef422f12a39e461e11acfdc8e5",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.W_o.weight",
+      "numel": 16384,
+      "sha256": "a751802cb143ab5225be02c8de8f6a62f90a6b56484404c61a10c7c46b8d6d6e",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.W_r.weight",
+      "numel": 16384,
+      "sha256": "5956b3f7a4a685ec929183a505eb4097af595dfeaa633c0cd179bf446191b1dd",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.W_v.weight",
+      "numel": 16384,
+      "sha256": "45d0c2811d0ad3f0c894358f60ff341a4de9353f0175242153ee4dbc27c98eb9",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.a_lora_simple.A.weight",
+      "numel": 2048,
+      "sha256": "90c1c601f7224dcf70fc8a8525121f0552730eee4385a21fa91950aa9b55fe3c",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.a_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "e69922bf3f9eda90423fe56d49520da586c8dfb665a5a32110336479357e9359",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.a_lora_simple.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "8a5ff5255ae52a821b1c83aa15c8dcacabef03c42717746d502314aabca1fad8",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.bonus",
+      "numel": 128,
+      "sha256": "6218eeeb7629cdf7f91cda9583a633b528dbd99979967456d74cc38777bef36b",
+      "shape": [
+        1,
+        1,
+        4,
+        32
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.d_lora_mlp.A.weight",
+      "numel": 2048,
+      "sha256": "090331d85cf02a6f8ba67726a1d188a335a76eb3f8b741982bd9998c81de8634",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.d_lora_mlp.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "54c9f6602fcfc174dab5b0c86fc98b0b3499f58a86194a5797daf1d01f8b207e",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.d_lora_mlp.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "054703bd5c5d25907a45971811e69fe35daccb4167bd03dd858232fbed09736d",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.k_scale_linear.bias",
+      "numel": 4,
+      "sha256": "aa2628ddfb61333725504ce86a367f9954a11c8025a186386dbb7b989bf53b59",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.k_scale_linear.weight",
+      "numel": 512,
+      "sha256": "d62c59538e3a94b32378f64ae7fb6c2770b5db4cd4b3abc1faa3661d84053405",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "121fd51cabdcd45173131be4c2a15bd3318dc86b5464421c5b6a9b096a465860",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "f38d145d83282fe7f96a9e30bdd12ea902242390919f478ddb30d1f9bd9195ea",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.lora_A_g.weight",
+      "numel": 2048,
+      "sha256": "cf19dfa1e4a04770f4f7b9714401a11bebababa6e12f15535cb20c545ad95b25",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.lora_B_g.weight",
+      "numel": 2048,
+      "sha256": "80046a3a390fac7a9dd8bea32a7e29fad20fd3ffa16ace45e758150b2d4db7bd",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.out_group_norm.bias",
+      "numel": 128,
+      "sha256": "75ed43ee7b0ddb7e722e6c3d004af1c4572ab0b856f8b1c36b02a5e4a8c45822",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.out_group_norm.weight",
+      "numel": 128,
+      "sha256": "c8079d69068e211e06a34ce83a92b412149ffd2cf48811786c8ab875c84bb3b4",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.rkvdag_lerp",
+      "numel": 1024,
+      "sha256": "34fe88a8f89a4ede549782a9a43390f99963362265f1734b5d8537a04cf1e622",
+      "shape": [
+        8,
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.v_lora_simple.A.weight",
+      "numel": 1024,
+      "sha256": "95138ef9fbc02bd43a5192c33b355bdfffd88997b2b28b1091e984abb992e2ce",
+      "shape": [
+        8,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.v_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "ea72243fccc0ecdf6a2b7ef83eb065886e35cf184da1cada5a1f8ff5627eeb32",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.v_lora_simple.B_and_lamb.weight",
+      "numel": 1024,
+      "sha256": "b7035bb847b81f840acb84b4242d1e09a463600ab49dd937577b0c434b7637fc",
+      "shape": [
+        128,
+        8
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.v_scale_linear.bias",
+      "numel": 4,
+      "sha256": "5e59ed306a2836cfa46777cc18bb31f56db64385f6f917dcfa2fd15ecf93655a",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.1.time_mixer.v_scale_linear.weight",
+      "numel": 512,
+      "sha256": "0895c70ea9431106730b015258b1f67a890f00eb5a27b5d6138d0a388a66d7a1",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 98304,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.channel_mixer.W_k.weight",
+      "numel": 24576,
+      "sha256": "a879b1ed325770d42a7f9bc370f9a3cf16d549413545434ec88676721e5713d2",
+      "shape": [
+        192,
+        128
+      ]
+    },
+    {
+      "bytes": 98304,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.channel_mixer.W_v.weight",
+      "numel": 24576,
+      "sha256": "0095377c9738ed025b96b8c74550fa8aca1158a1d7b3ac18684bc1f748501776",
+      "shape": [
+        128,
+        192
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.channel_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "8406f948ab22b1db4a6f8418e37d2f1ae4f7554abb6c144d6814e0b6e8f8f04a",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.channel_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "825bae180f5bf00be7c28cb53f56aca8157e065c421be5c4bf07f339228f0183",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.channel_mixer.lerp_k",
+      "numel": 128,
+      "sha256": "a21ada02bd44c9ce0cad77b195e4e139f4253afec0c531b8c295eba21258b5ec",
+      "shape": [
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.W_k.weight",
+      "numel": 16384,
+      "sha256": "fde6e4ef14191fe21d08e93aa5e0c95c99ab3422547b40e522eaf6794fc5cf0e",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.W_o.weight",
+      "numel": 16384,
+      "sha256": "036f735987d26adbdae4f6e313b83143050ea4d0acaf2bcbf63cf284a301c864",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.W_r.weight",
+      "numel": 16384,
+      "sha256": "65504d8f2ec24a721afc0bfd68af79d98b9464c659ffadcce0d064d1cfde972f",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.W_v.weight",
+      "numel": 16384,
+      "sha256": "7094f9b6aa0d1e145ec3bce60e7ec4441725f950e910ddc14f7f349a2d79ee33",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.a_lora_simple.A.weight",
+      "numel": 2048,
+      "sha256": "ff764190afe6aae5c293b2346acc9e08481f6d9b2b4c8aba349c712b3395efa5",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.a_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "14faf235c2925365f803897f64631b3948e472d0b8d36a6a44db386acf72ef34",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.a_lora_simple.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "70dda71bd31a6e55b9cd970483fd2ce00039716605df208d6b84f7c2446cce30",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.bonus",
+      "numel": 128,
+      "sha256": "de69e0a4a00c87fe184c44618f90de000f44c18f9a0962a880c4f407c60809bc",
+      "shape": [
+        1,
+        1,
+        4,
+        32
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.d_lora_mlp.A.weight",
+      "numel": 2048,
+      "sha256": "51c81b4e3d34b0c3593fdb0d1e3a3b4682e8cd30de9424cbe24194cd1a2b0751",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.d_lora_mlp.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "5f3a635d4e4e45b4e2fb5dd0cd583345d5f6d4dcd4428122844e7b0e38768967",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.d_lora_mlp.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "ad15ee041cb8d0030fe7de52f55e01397fe9650a3d6bfd3760e5a3c9b10e0a9d",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.k_scale_linear.bias",
+      "numel": 4,
+      "sha256": "5cd6fa3d4de4dadf26cb551ae93dda84df1939ae84a40a12a4ae2737ea65ff49",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.k_scale_linear.weight",
+      "numel": 512,
+      "sha256": "2a2e31de822430a622b60908314b0f331bedfc8bd134d492683a41a89f48d3fb",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "23e1561d4179878a082e497a59243afc87d2724ea38294b583590a852f2767b5",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "2072e6a9fd1de114a85fb9fbc0a9285c60cfd44ffd0b9c4745b12cae622ad6fb",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.lora_A_g.weight",
+      "numel": 2048,
+      "sha256": "d60618506c4f6afbd86ed2e6ec1c16f5efb7ecaedfa6c0e3e4b792b3c6267059",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.lora_B_g.weight",
+      "numel": 2048,
+      "sha256": "124ba7c752864079aa60a5a4d7c0b86e97871948712370e09aa0a1fdcbc9a9ab",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.out_group_norm.bias",
+      "numel": 128,
+      "sha256": "a96211c88a3cfff5b63945bc2e2aa8023d383609cb7a321bd62d912dc563baf9",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.out_group_norm.weight",
+      "numel": 128,
+      "sha256": "68bedd3bf43a4437963a8161380fae361e03b31d59ce31625cc628538429bbe3",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.rkvdag_lerp",
+      "numel": 1024,
+      "sha256": "56bdbd75ee39fdf59dbfda4275aed391b7c2a5cc7b302bee76514f4f694cab6b",
+      "shape": [
+        8,
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.v_lora_simple.A.weight",
+      "numel": 1024,
+      "sha256": "9953b0281b2e0c8ddde79fe74ff6707d5fe1443f1d79c9764ac4e6e7fbe1394b",
+      "shape": [
+        8,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.v_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "6a9a9e82bf53f3e1768815e8fead15744f688c0451df1990d3e2014e4c293ed5",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.v_lora_simple.B_and_lamb.weight",
+      "numel": 1024,
+      "sha256": "7a41ce85a289c625f407e538251c3b14bccf053a7b7a80758f7d682898c17062",
+      "shape": [
+        128,
+        8
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.v_scale_linear.bias",
+      "numel": 4,
+      "sha256": "95651ffa1eb23d20a139989e8012ba1676d0da7d9e6fc163d87d801307d45b38",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.0.blocks.2.time_mixer.v_scale_linear.weight",
+      "numel": 512,
+      "sha256": "280aa2572ed26d3a15f6a1e09744c865c40145bd5260c11762c09adf7b1943ee",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.channel_mixer.W_k.weight",
+      "numel": 32768,
+      "sha256": "73100009d90022838d9c6e43b66624ff436acc40b28de643101f101c6d0c0ee3",
+      "shape": [
+        256,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.channel_mixer.W_v.weight",
+      "numel": 32768,
+      "sha256": "f4bafd8ccb6de7b3cf36eecbe2fd0dbbd64a6f4ba8af4acb23fd868bab4b31a6",
+      "shape": [
+        128,
+        256
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.channel_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "73cfe9745bea3c5a6d2c975cf6ba8aea5dcc87e47e8ae828eaef9dc4e84b802e",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.channel_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "f6cd80e31ba2d696f31c404c6953e3fde6127a97da205fb01c5829a0d9927825",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.channel_mixer.lerp_k",
+      "numel": 128,
+      "sha256": "b17c1e4cf642f782cc80e40195007f302025ef2b7b85ba313dbe9c38744d0d97",
+      "shape": [
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.W_k.weight",
+      "numel": 16384,
+      "sha256": "fc0761805b8d29df7913b307dc1ced42d68deac533bc9cd8de0505f090d39465",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.W_o.weight",
+      "numel": 16384,
+      "sha256": "39efd5d723070e05f161b893d19d28f73e40057338419abce7c696ba5453dff6",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.W_r.weight",
+      "numel": 16384,
+      "sha256": "c69b541c146c4b664ae9a727bec9e199db883440a757dbebce0b14ff6d52096e",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.W_v.weight",
+      "numel": 16384,
+      "sha256": "f9abaa8928151a074f89131fc75b131697f99cac094956446339561eda10e58d",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.a_lora_simple.A.weight",
+      "numel": 2048,
+      "sha256": "318cb4b4840e55a7d6b6431c5060c33b74c872063ce585146e26f7ab58995085",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.a_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "3557efefb01f616eda9d8a11c2ca4b180399978c02e1795569ddfd868a2de749",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.a_lora_simple.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "b60b102ae21008e65958c424ff739b8e2ce8fc93c00a2e01c4c73ac884eac9c9",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.bonus",
+      "numel": 128,
+      "sha256": "e708b2a5beb6b17a15f5a32da8ab6723dba1bfd58d275971797cd1cbf8398b89",
+      "shape": [
+        1,
+        1,
+        4,
+        32
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.d_lora_mlp.A.weight",
+      "numel": 2048,
+      "sha256": "e69993d8f46739c07a14c3650f921dd7ec2b1be6b83911f76b0e6864eae81705",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.d_lora_mlp.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "f95fc0fa3e1c9fca78f54c62714fc3b13584b201d85de1407fc8b63d954da04d",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.d_lora_mlp.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "5b74c5f33a2e8231615275559c2a933832038851e44c22bb56516abe9404bece",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.k_scale_linear.bias",
+      "numel": 4,
+      "sha256": "4e32d8af6f5652545aefdf687ec8371b19cb8a7388bd99fb6b43c17feadb4bf9",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.k_scale_linear.weight",
+      "numel": 512,
+      "sha256": "fa60aa4d8ce40061e5c420cd870dd8cba9913491061e616bad0daf95f96a65ee",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "78cf7d857b4ec193c81f72d660dc8bd29c2abc40d9f6ac06c9701eed46085a1a",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "0d5fc1b9555d057bdd5f3410243f5df124b6f782700602904789fe0a4529b9c8",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.lora_A_g.weight",
+      "numel": 2048,
+      "sha256": "a205291ccf75ef9a4e2dcd7a4fed90ecbaf3a3fb8e3c8f288bbea8b1a5f15cfb",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.lora_B_g.weight",
+      "numel": 2048,
+      "sha256": "20157576627457e1415fbf6a8579e19d49bf1f4025d22b910705b04c71b25773",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.out_group_norm.bias",
+      "numel": 128,
+      "sha256": "5e9f39a51cc103574aa65868f2258b6e9273693c464af7eac011b25957ed3e7f",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.out_group_norm.weight",
+      "numel": 128,
+      "sha256": "25c40e15fad4daafce3bb157cf0811db336939a90ba33f16be94646ed0acfd16",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.rkvdag_lerp",
+      "numel": 1024,
+      "sha256": "55f7d2de083d1a38361412ce0a18046abc54f70bf14f6a4c95f275a4f250c6ca",
+      "shape": [
+        8,
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.v_lora_simple.A.weight",
+      "numel": 1024,
+      "sha256": "ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7",
+      "shape": [
+        8,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.v_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "02722f124d0f1736a9dd7c4ddcd05630dcf16ee1ce3454e9a876005ce005d4ac",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.v_lora_simple.B_and_lamb.weight",
+      "numel": 1024,
+      "sha256": "36e380e902622257908c06fe422010c6e14d7fef0cbde18deaf58a9f52ccb770",
+      "shape": [
+        128,
+        8
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.v_scale_linear.bias",
+      "numel": 4,
+      "sha256": "669b4a592c137176ade5cd4009b9c3801d675e856b2f68cc7b554b02bceca952",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.0.time_mixer.v_scale_linear.weight",
+      "numel": 512,
+      "sha256": "b840f80703fe8baf9852e92070003a6001380ffb19e3b887d7ebcfd6a92a36e4",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.channel_mixer.W_k.weight",
+      "numel": 32768,
+      "sha256": "6b639de8452224b6c041b703ecb0c7e9632944235ef1c8da37baf6a4cfb1b5b2",
+      "shape": [
+        256,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.channel_mixer.W_v.weight",
+      "numel": 32768,
+      "sha256": "646c52235f7d851d28d2e52291fd27884a18aca6665e9217fdba2ce8648a7122",
+      "shape": [
+        128,
+        256
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.channel_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "327797297ff397aa96ce9793733c4773d8b3942670ea989193ad970d0ae714e8",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.channel_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "0270148deb77e638e74c945c852bf19ce1b3103da2f4fd3b127a032eb9dfed63",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.channel_mixer.lerp_k",
+      "numel": 128,
+      "sha256": "9b503fb219e5ab51084b980305be7131df7ced155e689e992531544bce452d78",
+      "shape": [
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.W_k.weight",
+      "numel": 16384,
+      "sha256": "0f444f2b2f32450274873e8c734f7a6a3edae85b807cd2a010c861d85bd4ee8c",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.W_o.weight",
+      "numel": 16384,
+      "sha256": "e135217fcef3f1f77c8039303916cebf9473d50f5e0d3b1328f8d10b61b9cbfc",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.W_r.weight",
+      "numel": 16384,
+      "sha256": "8f45722089307d6899a736db10677431e437edb208a5ccd9eaca90dcbe3e17ad",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.W_v.weight",
+      "numel": 16384,
+      "sha256": "0c7a9a0dd19b88baebcd2d5cbafb4812c185e2147aa777612a550f41a662c5e8",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.a_lora_simple.A.weight",
+      "numel": 2048,
+      "sha256": "7393b49a0e49116c88eede2fcd6189ce3f0878334cf8dec4bf4b49342972809d",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.a_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "7fda1052799de4285016b682cfd9c83ce68e58f1e64cf69ece7ec627a0ef1ebd",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.a_lora_simple.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "be4b776671f2d6dfe4f7745db9a7f0c0687cb1e744271b936b293aca2f82a1c8",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.bonus",
+      "numel": 128,
+      "sha256": "ecfb819d5fb529194248ee09d0481461c3b6ec6610b4f77aa77783568655da12",
+      "shape": [
+        1,
+        1,
+        4,
+        32
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.d_lora_mlp.A.weight",
+      "numel": 2048,
+      "sha256": "08218ed65b223d51fe9f2e40bdec99caa6fa7745a968c39a14f97e836609b5c6",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.d_lora_mlp.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "69be4044e9b39affa48feaa1e3f8b7e054e3d1cf60a570267efdf95eb2d6b550",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.d_lora_mlp.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "d901b41e8e860aad89884c54772ff47841ffd37e53160e5b638b6f30fddabe59",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.k_scale_linear.bias",
+      "numel": 4,
+      "sha256": "03978acb03469b3f7652c840a6b28bdffc4b4e231181c2ce736dae519708ae8c",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.k_scale_linear.weight",
+      "numel": 512,
+      "sha256": "945f9c6830c18f491f7d029b12d0ba9bec5abe1b421756099341236cd3771eed",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "91233fe7486f6937609ff5beaada6f0d63e48835935724f95dc7b2190003f0ec",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "4dc0e13e48a06b1f0296b515622fb284286541e3336be0ecae3c18514f3ccd24",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.lora_A_g.weight",
+      "numel": 2048,
+      "sha256": "78d7ce6f45c9808fc8551f9b733cc912372b02ff0a1f25f3cb72bbf3e30dd4f7",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.lora_B_g.weight",
+      "numel": 2048,
+      "sha256": "a31ea7e9494bac852f41021b4935c8ec36651b28ff2bacdafdd2ef514232fa9d",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.out_group_norm.bias",
+      "numel": 128,
+      "sha256": "f3e99c17ac105e891a3faa273a6ac97955618ccf8b411fa5ecbc3cd42d180946",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.out_group_norm.weight",
+      "numel": 128,
+      "sha256": "0a9b51c8f22fbb5054190c2084584c61ad447dc1879e98a3c42e39c5187c1643",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.rkvdag_lerp",
+      "numel": 1024,
+      "sha256": "bc6c3c01cfa17027486584d3faf3d2c3cd4824e4286948dc91a558ad6af5e6da",
+      "shape": [
+        8,
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.v_lora_simple.A.weight",
+      "numel": 1024,
+      "sha256": "a75289dacefff7c074472f2c1c087f83a39cce024574f0ace1cc724c7eca2efd",
+      "shape": [
+        8,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.v_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "2e1d2780b0a318955e0e708de0a07901791b9be0cf69c8df59e8c071b8b055a6",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.v_lora_simple.B_and_lamb.weight",
+      "numel": 1024,
+      "sha256": "09bee53c050825bb814c09ecd1b883f34c3c3d01a01c92e20eca8ac87029387c",
+      "shape": [
+        128,
+        8
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.v_scale_linear.bias",
+      "numel": 4,
+      "sha256": "b16c816e7b6eada3855d1d40ccbf19e15a8af632c16a854d501c44847537a1ef",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.1.time_mixer.v_scale_linear.weight",
+      "numel": 512,
+      "sha256": "2db8db40b5075e028d0431cd6acb99deaef71789994830f2c18c3768c924a436",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.channel_mixer.W_k.weight",
+      "numel": 32768,
+      "sha256": "c22f6e0a549b5755edb9a9d535e063ee8a8fe40d16e5ff05e329c2e640639750",
+      "shape": [
+        256,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.channel_mixer.W_v.weight",
+      "numel": 32768,
+      "sha256": "b3474aa9876e0d2c4398b17043d1a6b83a52aa2fa34968638ad660a71a09bf86",
+      "shape": [
+        128,
+        256
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.channel_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "3e615d76b4b164340ba1d3de1c75c6238879707cca4002c9e08e16546be58b11",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.channel_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "6d2534cb061a09977b5f5fe50347196b7368ab48c3c35f180aef9642c7611461",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.channel_mixer.lerp_k",
+      "numel": 128,
+      "sha256": "bd99b66c4eb7dcd96abdec1eca92e5a957db8a4b014f28b46ac71ff52f112249",
+      "shape": [
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.W_k.weight",
+      "numel": 16384,
+      "sha256": "47bdea2ee053283434aa513fabc025784a405a3d9b39e5d940e3bb8e629ae2f5",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.W_o.weight",
+      "numel": 16384,
+      "sha256": "d76bc8236106340573c72145bc9ed2d37ba5a846770236e795953e0bca8c1389",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.W_r.weight",
+      "numel": 16384,
+      "sha256": "23e43f00c510d49b2d671a5001363937fdd2b11086bb93a400baddc0d9482574",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.W_v.weight",
+      "numel": 16384,
+      "sha256": "ae4710cfb1d96de1e7857a7df30f5ef8689d1a3e7db6ee9fb67c3bec6abd7a14",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.a_lora_simple.A.weight",
+      "numel": 2048,
+      "sha256": "61c6d5a72e940ae9c8dd9bc1ee90e7ef9f34af4ee804bd396e634242fa75282e",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.a_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "d639a6f08a9173bc104ef0aa0f0c549db263c15ef281f332d9b9d132c98785d5",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.a_lora_simple.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "3ad6f29faea3ab66a0d93fd1e1d8f9c22397dfa5387de09fa8c584f21d5051ce",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.bonus",
+      "numel": 128,
+      "sha256": "dbd68c29d9ee75dde0919afd04cdfe4852e7503d6ba61b305be90d86ebcceab4",
+      "shape": [
+        1,
+        1,
+        4,
+        32
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.d_lora_mlp.A.weight",
+      "numel": 2048,
+      "sha256": "27e1957fce2b376e7cc80f2baf9caacbf62dbf30bf1e5fb5f7eda9513db74f96",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.d_lora_mlp.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "60548ed494c932a962caa74206763d5eb495c4076e2e77fc3be00f410165ac42",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.d_lora_mlp.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "8547dd707c70c9c240e3a40adaca1759ce7e126c7850b4c875021ae13bb135e2",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.k_scale_linear.bias",
+      "numel": 4,
+      "sha256": "c5c72959669a16770de44901a1d64822a058f928edf71bdd7fd47c0ca479db1a",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.k_scale_linear.weight",
+      "numel": 512,
+      "sha256": "e51ea851387d81a4e0dcc442b77947d7673dfe2313a7cd19205d1b05471e7d2b",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "06ed9e86e5e429b68f2809bd015621e0ec0b30e4337cea73da3e54a284777a49",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "90feddf0aaa5c7334005fdb2c2f847d9bb7b233106b40a92fe572997cd5bcb39",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.lora_A_g.weight",
+      "numel": 2048,
+      "sha256": "dce88e0a37c707807fe36498d19870a44a068ac7c8685b14d615edd8d7aab1e2",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.lora_B_g.weight",
+      "numel": 2048,
+      "sha256": "581b400fb0093de36d9a0750a99e51750ca0a55927f0f7d76e087ec8f5f62acf",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.out_group_norm.bias",
+      "numel": 128,
+      "sha256": "a900fa8ffbfd00ce392f5da3ae1aa1b51f2a696354734177a3f7fe3e8cf518b3",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.out_group_norm.weight",
+      "numel": 128,
+      "sha256": "5f93287514bf1837e89492cee96d0c44033b9bdb4f6c2b96ea688a7ee698f987",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.rkvdag_lerp",
+      "numel": 1024,
+      "sha256": "01d4ffdcd5a9bbadc6ffa11b8666872ba26f46dd84550bb5c41aa9061872d3ff",
+      "shape": [
+        8,
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.v_lora_simple.A.weight",
+      "numel": 1024,
+      "sha256": "b321a319b5d1da22f1bebe679b6f72fa1c48f257cff6dd04c7486ee70b002eec",
+      "shape": [
+        8,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.v_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "9a1400d39f940c682ae4c69299106bfda18dc57b1289094c1cd25212e6403bf6",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.v_lora_simple.B_and_lamb.weight",
+      "numel": 1024,
+      "sha256": "6e4e604c9ae04ab618139a251b5d8c1741409c0dd7911c365bb2fae0c6990fe2",
+      "shape": [
+        128,
+        8
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.v_scale_linear.bias",
+      "numel": 4,
+      "sha256": "6d145e61945c71918ec88733e474d1f16718f29506584d36e2d642e1b7d2317b",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.2.time_mixer.v_scale_linear.weight",
+      "numel": 512,
+      "sha256": "eecd1948a9082e857493207039d644c817f262e3f6c70112dfb0d00bc99614f6",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.channel_mixer.W_k.weight",
+      "numel": 32768,
+      "sha256": "f3b61f08a8982b002c08f82732e25577885004e52e39bf35654d8d4d8cdb125c",
+      "shape": [
+        256,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.channel_mixer.W_v.weight",
+      "numel": 32768,
+      "sha256": "9d4b2b6ea2e05759344235aed70944ca24af8634f1fd6e1ac44ab733dc332340",
+      "shape": [
+        128,
+        256
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.channel_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "d4ca1f84f484c3565266ad0dba4fa45e3a0f6974a562aca695add19aa70f4d2f",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.channel_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "6bf1d518a9f9e296282fdce6dd218708e2629afe0c516e7f2ea09545bc1a2584",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.channel_mixer.lerp_k",
+      "numel": 128,
+      "sha256": "80bb51be5eea472521c13ae0581dff59e4afb27e02db2ef39cd3827ff5efb3b1",
+      "shape": [
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.W_k.weight",
+      "numel": 16384,
+      "sha256": "5f812bf18856cc73e081dd977b1a61212cc4a1d83c557075eb65b96db3283b47",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.W_o.weight",
+      "numel": 16384,
+      "sha256": "ab56a6b2599a82cdd0d6a20bc246142c69c48a263545434ee729638aa7e0cb8d",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.W_r.weight",
+      "numel": 16384,
+      "sha256": "1b6e122b068ddd54bd62ac8b21615590897e977f2810bc2e40d1e78548a6ad42",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.W_v.weight",
+      "numel": 16384,
+      "sha256": "9795e17d166bd62c31a0fa93bc268e10a2a78e90ce4528544c666b32ba33d941",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.a_lora_simple.A.weight",
+      "numel": 2048,
+      "sha256": "bd5d2fdbcabea0a4dd09ecbf5bad3c98e6193c0f6cddedd2e487662b9bdbdcad",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.a_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "53f2d1546343dffe125e76417d28c002a0bcd7ed5624269f0a75fd87084831da",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.a_lora_simple.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "ad5babe4f908a902a4fde53e0a9d83c3185f24ec301acb4a576937d98e2bba10",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.bonus",
+      "numel": 128,
+      "sha256": "ff9e7b14cbffb1a1d5f932debf6eeaa9fa76586427cf579303bda5719258cc63",
+      "shape": [
+        1,
+        1,
+        4,
+        32
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.d_lora_mlp.A.weight",
+      "numel": 2048,
+      "sha256": "6f8e504ad5dffbf9423faae4ccbe7797dc7a15329c70e6887d321c99a687fe6a",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.d_lora_mlp.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "20e2920a2c6a999663303aba489e5f86d9d85246dee65a3e2ceebd83b11895ab",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.d_lora_mlp.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "2391e4119c1c4a5c37224fd506c6b82644b3d6e3cfd468a4d927dcfb700be13a",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.k_scale_linear.bias",
+      "numel": 4,
+      "sha256": "c4fe3d710ef9222b1361405230457be03d0286e42255992692383c6a7f9174ad",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.k_scale_linear.weight",
+      "numel": 512,
+      "sha256": "d27f6bce4933196c175a306992b348d62d15dbaee16d57c7d8421ff93a398605",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "a138ba7b7d814b24ae6062090a3dab07d18f1fa9236bc966e35e1b87dc82ec40",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "5be37136815635a636a42fd44a7998ae103376a677300fc6c23fe7fb36775b46",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.lora_A_g.weight",
+      "numel": 2048,
+      "sha256": "08e032e381f32ff17c42b7bb0d860a9ac24f6ddd8d575ac3a5edaea81ea13a64",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.lora_B_g.weight",
+      "numel": 2048,
+      "sha256": "fa3df1c7fdd7ecfc6b08d5b14dff8e81ce5d7640da300876a38b5ac3c18e68d9",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.out_group_norm.bias",
+      "numel": 128,
+      "sha256": "61877f9f8fd2596b71a3c818e8343f90647e9f008729cef127172523406bc69e",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.out_group_norm.weight",
+      "numel": 128,
+      "sha256": "99bd5d9e0208bc399fcaf339fd77daf5b76e88fd95c4af27676dfab8194faad8",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.rkvdag_lerp",
+      "numel": 1024,
+      "sha256": "9e5b53a1622c85034eeaa41ad7fd60e17e8b0205eef78d54ced1965619129573",
+      "shape": [
+        8,
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.v_lora_simple.A.weight",
+      "numel": 1024,
+      "sha256": "e826e24183c41858082f16a0c77844f8b78a9bb5ba2ce646385f0d9d53d07b39",
+      "shape": [
+        8,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.v_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "ad4b1aa97bdc197b0857b82405a9b93f0649b3d61bebf4737d10914684dd2be0",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.v_lora_simple.B_and_lamb.weight",
+      "numel": 1024,
+      "sha256": "5a9f55724c94d8cc664d355556f2db239ad303881a2b32ee1de8b00fd8bdfe85",
+      "shape": [
+        128,
+        8
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.v_scale_linear.bias",
+      "numel": 4,
+      "sha256": "912fd3a22a84d85d0577e473ca551b2884c9ea68ef3d946342c5ff60e8f33bf4",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.1.blocks.3.time_mixer.v_scale_linear.weight",
+      "numel": 512,
+      "sha256": "b9cd153f7c6fde3828c19fe6a0da5b65b772cad809c923a6be4be94bf5a5bf5e",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 98304,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.channel_mixer.W_k.weight",
+      "numel": 24576,
+      "sha256": "6d12139059a50d00b27093ea586c6ac5b99481d13f8587837af4271744a7c262",
+      "shape": [
+        192,
+        128
+      ]
+    },
+    {
+      "bytes": 98304,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.channel_mixer.W_v.weight",
+      "numel": 24576,
+      "sha256": "b303474066791e50fa05e737ab764c4f169e475e3e254d3d322ab0646f8dc9d7",
+      "shape": [
+        128,
+        192
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.channel_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "a1b2a299be926ea50a8ac5a3821c2ae87278ad9e7f041d07b1f46c227c2bd0de",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.channel_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "0d9c8b9b5e26d075ab7a1860ece5694675eac98be72f84805681c6fa4dd0d25c",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.channel_mixer.lerp_k",
+      "numel": 128,
+      "sha256": "66e64b788fc796ccaeb7eee070dd9d3aa708725c942f86ab814df3f99331226c",
+      "shape": [
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.W_k.weight",
+      "numel": 16384,
+      "sha256": "8008b50b2a53f970fb54d60fc52ba901c948b1c26ab140b849353ef973bfd1a7",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.W_o.weight",
+      "numel": 16384,
+      "sha256": "0a98c3a839906ff8f49da5f0e35be0a3266761748ca9f6bcdfc55e75c98ac988",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.W_r.weight",
+      "numel": 16384,
+      "sha256": "ed2be7f0da6546b9ecca44cc998634c9f8f1b5dcdef70893d27ff42a31010c84",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.W_v.weight",
+      "numel": 16384,
+      "sha256": "93961dbf5654dc5033e117181bed22ecf9b6b0ecf0aeb4d8f747a2cd57296bed",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.a_lora_simple.A.weight",
+      "numel": 2048,
+      "sha256": "17bf1065d4b794d50c69888add66e98845af4e10cc25a221d37820e9face0d11",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.a_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "7d2710786afe2ff813eea8f533710c7104cab095bec9cf8d1a59981213c25a08",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.a_lora_simple.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "e72b7692e64c63676f808678b9df6296be6374aa2813e3261b6e3d23ab50a6af",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.bonus",
+      "numel": 128,
+      "sha256": "98b215c647a4eb6640f3d3661dfeb5d19fbd7a024d0fa8b4bae3d8473eea746e",
+      "shape": [
+        1,
+        1,
+        4,
+        32
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.d_lora_mlp.A.weight",
+      "numel": 2048,
+      "sha256": "bc570d2b3e11d4260e4bc85095f625a7536c294cda8f7cc9c53e616173f20006",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.d_lora_mlp.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "1e96132c2936e4403808b67ebb469c0c296eaceb0a8a4666a94258a1abcf5a88",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.d_lora_mlp.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "2a5dac6c1d2f537e96c8e2bc4f5842bbce0c78729994ce3e9d98c8752b1f8e13",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.k_scale_linear.bias",
+      "numel": 4,
+      "sha256": "664783b2ae7e7fbf0df46973f0bb5c6a2c2277cf9fbd31a6087706b4d0286ac8",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.k_scale_linear.weight",
+      "numel": 512,
+      "sha256": "8196529aecf0e264ec9ed78adda2d5d79855b58845f8f000f3ec58cc027aef65",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "533bbd901d8b841ad099f890286e109c362a1b9e43222458f962a6a626729b81",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "6115b50d5e6037178d9da568ba43eb000c2cd45e76bc5c14cb3076300fafe12a",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.lora_A_g.weight",
+      "numel": 2048,
+      "sha256": "27480c5a8f425f680c4098d0a56d4808c1ade935a8a17b901154f2f48b3490e7",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.lora_B_g.weight",
+      "numel": 2048,
+      "sha256": "3f58d97900c8f0b50e6bfa6c2a438ca0824cda2aa5f773a8df206a2190ab2332",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.out_group_norm.bias",
+      "numel": 128,
+      "sha256": "aefee00cab751b6a29cca9ac70c6c68ee8ec53f8a07ff82a59877f6d8fb070f3",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.out_group_norm.weight",
+      "numel": 128,
+      "sha256": "2537fbb3caeb3e400633546fce113ab583f6bd8a387bc83fcbdf4aa70f79a1b1",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.rkvdag_lerp",
+      "numel": 1024,
+      "sha256": "878994f02388885e173e324f751e1f59d44d77d110ecfeb1acbc40cc38013f16",
+      "shape": [
+        8,
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.v_lora_simple.A.weight",
+      "numel": 1024,
+      "sha256": "ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7",
+      "shape": [
+        8,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.v_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "02722f124d0f1736a9dd7c4ddcd05630dcf16ee1ce3454e9a876005ce005d4ac",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.v_lora_simple.B_and_lamb.weight",
+      "numel": 1024,
+      "sha256": "555624237f611a8a7741c5d944be31444bcdf2503419565eac5f90aa0f1532f7",
+      "shape": [
+        128,
+        8
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.v_scale_linear.bias",
+      "numel": 4,
+      "sha256": "4fb2b8d634e6cf2bf3730bb1cdfc92a95333f4507a0d9d34cb6322ae710b7c99",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.0.time_mixer.v_scale_linear.weight",
+      "numel": 512,
+      "sha256": "3a6062ff66227fe73508be75a1a6cc6d513f69c06b65ad843131275538377cb4",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 98304,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.channel_mixer.W_k.weight",
+      "numel": 24576,
+      "sha256": "907100e6bb6abfe28d1264bb6b12189154b4418e53425751f6c121e24eddda40",
+      "shape": [
+        192,
+        128
+      ]
+    },
+    {
+      "bytes": 98304,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.channel_mixer.W_v.weight",
+      "numel": 24576,
+      "sha256": "69a6842287ef150e4c259f6dfdcf39569db8c0344f0f9073a5b3a6ece9f2e17a",
+      "shape": [
+        128,
+        192
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.channel_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "fd7dd516e0d22b057e5214ec1047051687f6451cef5b742ad61d989b15ecc827",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.channel_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "c90dcaaa699d70181eb023da67ae0d401039d15f06502862f34ef7ad6b255bde",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.channel_mixer.lerp_k",
+      "numel": 128,
+      "sha256": "04655a4292ce2430096e5a42d1a3bdaab0d940f886f14d2a17b272a121d61470",
+      "shape": [
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.W_k.weight",
+      "numel": 16384,
+      "sha256": "4d9875ee8871b606fe65b2875eea67d36ba060223fa3ff3c819b6f227ec29c6e",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.W_o.weight",
+      "numel": 16384,
+      "sha256": "16f7f249602e122f89ade8df6d4f12458d860a88f98e3bcc939fbbe18ff12a70",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.W_r.weight",
+      "numel": 16384,
+      "sha256": "0a3fa76520e5b18c57a4638383ba38096e98cda41d4443b99640a314c3aefbca",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.W_v.weight",
+      "numel": 16384,
+      "sha256": "9a5275fc41f895f4539d5b8280346f077b738a0086079074aa04e4e68b5233f3",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.a_lora_simple.A.weight",
+      "numel": 2048,
+      "sha256": "10a77f2063a85eebf4d088b80c1191ed70d385fea8083564c215aed660eac43e",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.a_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "0607a84373dd1c7149adb76aa7f799f0527637d5f17f12be12890b19f5503a0c",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.a_lora_simple.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "aa6b50f686e0021b95b0ed181e2896828727829ed452ca92fdfd65dcd295b172",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.bonus",
+      "numel": 128,
+      "sha256": "89e768556c1bc90ed148eba737543cdd79962d5a0cef0123f4a030944b450081",
+      "shape": [
+        1,
+        1,
+        4,
+        32
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.d_lora_mlp.A.weight",
+      "numel": 2048,
+      "sha256": "59b3939ec03a32fe6c8c44333567a20fe2e92c6372a19ac78de72c59ba51dad7",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.d_lora_mlp.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "116ad048dc858fbf4036b312dcf10b297f4e7a285adcb2f1af44fc486374f77a",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.d_lora_mlp.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "f223a853d616b0bc39b0d580849f646e0bcc561bf512d75f37222fce5c4171ea",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.k_scale_linear.bias",
+      "numel": 4,
+      "sha256": "897d4986888756c6e0495219195a62389c5c35ee74ef46d16e3d0612bdb798b5",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.k_scale_linear.weight",
+      "numel": 512,
+      "sha256": "12f3b1a7a6c2d6f1a5df2e082a330e7009447f59f1a819f76ead629f553ff8a9",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "b8711fea38a41911e32b71a841fb7eae0fc417e77f6120c2c3dd43e19969f2bf",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "24d24dd842691467e3889a18ab971f1247d159d52a724ffbe90c179c5c8a2694",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.lora_A_g.weight",
+      "numel": 2048,
+      "sha256": "041575c339fcb4974de41a05da81ddbe02f8bccf74cebcafa6800f20905a912b",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.lora_B_g.weight",
+      "numel": 2048,
+      "sha256": "8c4b09a7d121f23d77240ea7e3c1e580db85e84e5fe55e84ba96195ac6dd85e2",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.out_group_norm.bias",
+      "numel": 128,
+      "sha256": "dbf39e08ca63042adf3baaf1d60a9dada39c497af7bfc572d01a4542ecd3035e",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.out_group_norm.weight",
+      "numel": 128,
+      "sha256": "ce774387815c71d9b30a1afbc75e841d7d7607d63428a0f987ee2ab7c398621a",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.rkvdag_lerp",
+      "numel": 1024,
+      "sha256": "b2336f5aff51f13cbd72c49031382fb427dc2eb89d408eea4168c4237ce5e722",
+      "shape": [
+        8,
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.v_lora_simple.A.weight",
+      "numel": 1024,
+      "sha256": "a462effd561e2bfcde1056b0497328264f1c54205508ad66462daab9a07af1f5",
+      "shape": [
+        8,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.v_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "bb50fb4fb761150c99dc7f3c5d033f54437b25226593428ba3165511a0d04a0f",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.v_lora_simple.B_and_lamb.weight",
+      "numel": 1024,
+      "sha256": "6f2dd8cdb4b0589889bcc882d857998968d24cf125b157d412eb555656ed99c2",
+      "shape": [
+        128,
+        8
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.v_scale_linear.bias",
+      "numel": 4,
+      "sha256": "a54b942720f7a6f8d3d69ea13d0f7df5e3a017733f1c136d6821c7c29968ed5c",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.2.blocks.1.time_mixer.v_scale_linear.weight",
+      "numel": 512,
+      "sha256": "18d713b79891e004531261c78b1f65998ee4eeaa7a2532751989c00d311810fa",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.channel_mixer.W_k.weight",
+      "numel": 32768,
+      "sha256": "ad0ad84faa708de08ab9c9da1c15ffba02689f60a585db8329974a6b2a788b6e",
+      "shape": [
+        256,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.channel_mixer.W_v.weight",
+      "numel": 32768,
+      "sha256": "2b8c5bea44e6e40962eee630b504ff1bb08c6c5f87b8d1b766470608f710fa5c",
+      "shape": [
+        128,
+        256
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.channel_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "9e139591880ba0a57d6ab7e0613831bc938c37dc6e598b404bc7fc2238a5d585",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.channel_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "c05fa21312feb63f7fe2eed12a24f201f874d5daf36bed81969173cdbef1bfe8",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.channel_mixer.lerp_k",
+      "numel": 128,
+      "sha256": "fb4c18d95f5d8687ec5c2bd365293ea8f2e698ad4d35a2eb1ecfbf0b10695509",
+      "shape": [
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.W_k.weight",
+      "numel": 16384,
+      "sha256": "e836eebef5bfdc551d3262e2b60cb101ceaefa5bb3a17dc98cbb9e0f0ae97140",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.W_o.weight",
+      "numel": 16384,
+      "sha256": "2c766b69f607313b37194925b1de9246671cd61a235944bf18a59efe4b1d6366",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.W_r.weight",
+      "numel": 16384,
+      "sha256": "78d3531c810e447627ad6423b9af8be7b261c859f63579fd6c786228b0bf2584",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.W_v.weight",
+      "numel": 16384,
+      "sha256": "1f823a52a667387fda0f6227c4a26506695017ee00c412e1052e070f819a97d0",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.a_lora_simple.A.weight",
+      "numel": 2048,
+      "sha256": "573760b82cc5014898a2d0505c20a0b6d115cd8e62caceb7d1d7c2c2963c4c1a",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.a_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "1d5d2647e89aae634a90b991046cebd9907f5910fa7d2ee950ad63617108401e",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.a_lora_simple.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "4508d9b087479791b80fa2bf54cd25792084fe39a465415c7932a75298aa417c",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.bonus",
+      "numel": 128,
+      "sha256": "0315a5b010c76dbc27a943084b3b683ea916fe7a61f04f16ee4235f957f51b13",
+      "shape": [
+        1,
+        1,
+        4,
+        32
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.d_lora_mlp.A.weight",
+      "numel": 2048,
+      "sha256": "1cb2f56e3256481a5eb90a2866dbf87c706321f216049873314223328324fbd7",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.d_lora_mlp.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "45b3343321412a51eac7d9ff20ce2345c9e4a5b0c5ce3c07c9f7dad9b6239e8e",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.d_lora_mlp.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "2624607f4e4559ed1db934d6bfc1ddf1d6a7a650046eb3077787e74afc61b398",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.k_scale_linear.bias",
+      "numel": 4,
+      "sha256": "2101e17aa3b37fdc2df4661c358639262b11fdeb05601d71fef0a32738727835",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.k_scale_linear.weight",
+      "numel": 512,
+      "sha256": "32b8f751359fc778cdf2f7bfcd3fc01c3c4edea8c284a04dc356d42bb0f4eef1",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "bbd3f7f8ffa735b4d17a90a0e1174ac216a7b71de59431bfe1a6a28af18f66a9",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "1be4d1b9eb1ec142a39fc7a824562629e6eb14dc8cbe2f1ac0d2b597d91e63b5",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.lora_A_g.weight",
+      "numel": 2048,
+      "sha256": "40cbaa61823c5b9686dd4633284768cb8e567e681b903da804799ef01d620797",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.lora_B_g.weight",
+      "numel": 2048,
+      "sha256": "99c4326cacb116f16dfb470764297caad05dc3a96f62ac81f387e4396585103e",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.out_group_norm.bias",
+      "numel": 128,
+      "sha256": "63abf6b219202c7d391ca88d2e0f43fdef1ddf1dd68d67e6610f6ee1d1f0da23",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.out_group_norm.weight",
+      "numel": 128,
+      "sha256": "31e9f3424ba2829e6f5881b2b46aca6b628a4eb6b0bab77e1c59fe8e057544eb",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.rkvdag_lerp",
+      "numel": 1024,
+      "sha256": "de6c684d1a188298a2df8176832eb2ea5e1e3ef67ddd4e56f130e88b1de4ab1d",
+      "shape": [
+        8,
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.v_lora_simple.A.weight",
+      "numel": 1024,
+      "sha256": "ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7",
+      "shape": [
+        8,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.v_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "02722f124d0f1736a9dd7c4ddcd05630dcf16ee1ce3454e9a876005ce005d4ac",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.v_lora_simple.B_and_lamb.weight",
+      "numel": 1024,
+      "sha256": "467987fa1a93998f7972c0bec3dc9be89658ed6089b03bb466159e6767db77be",
+      "shape": [
+        128,
+        8
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.v_scale_linear.bias",
+      "numel": 4,
+      "sha256": "d9aa453ca2fc8bbd6293f2aac6b3192b24a63fdaa49a85e8f7714dc05723a14c",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.0.time_mixer.v_scale_linear.weight",
+      "numel": 512,
+      "sha256": "34153d3fb9c66e429173794b327d9dcd5d244eae7a264039a695b0a8598452c8",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.channel_mixer.W_k.weight",
+      "numel": 32768,
+      "sha256": "d4e7985c7a85268a1c77cff34ce0601898472563fb5e2e60ab901a7ca6a51a3a",
+      "shape": [
+        256,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.channel_mixer.W_v.weight",
+      "numel": 32768,
+      "sha256": "be1985cac11a7259ab3d71f72c91e95b02c88d11cb8d6800a3aeae6b6ddae804",
+      "shape": [
+        128,
+        256
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.channel_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "a372cde87776272030a9f7b88be7bdf58f2db5f9cc9251b9ba3140303fd525af",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.channel_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "5ba45d7bdc1c132924e4697b2300cf9ac514440c0b05fe4bd15523ba1b9a883e",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.channel_mixer.lerp_k",
+      "numel": 128,
+      "sha256": "7e7c60423c4bb9ea75ab1dd82621a819266a1abbe1301e928e22a17c9160b820",
+      "shape": [
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.W_k.weight",
+      "numel": 16384,
+      "sha256": "5d3b2a649b6c9bcd6eb66357a0ef2b1c168c6eeb4301f25c8072724ef9a0139a",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.W_o.weight",
+      "numel": 16384,
+      "sha256": "6cf556c37d14062ba04422fc0f82b0f3e26578f32d4f273d784e2cd3d22cb904",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.W_r.weight",
+      "numel": 16384,
+      "sha256": "3c96b53186cc654b56c4303379ae4f70277f64b77f199c3ff10e22b4872ac6fd",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.W_v.weight",
+      "numel": 16384,
+      "sha256": "c9ab3956737a60b745d8b74a799587f86db1b87eaad61df852929772346a49ac",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.a_lora_simple.A.weight",
+      "numel": 2048,
+      "sha256": "d90829d58db8492673e0d67003dfb82223ce55db4aa7c6711840272b9c5f37e5",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.a_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "3f00e9201156fb26c208708dc56d29e7b3a540d1e9c165ea57dd07a6c09ea1dc",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.a_lora_simple.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "4760035cb10748ed7bf179c7f8759d50607abf07850f6ea06d7d77b68e012e4d",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.bonus",
+      "numel": 128,
+      "sha256": "14894f5e45d88e4a43d083b9a207b43c31d1904819bfdbb2a297bd76dde3d365",
+      "shape": [
+        1,
+        1,
+        4,
+        32
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.d_lora_mlp.A.weight",
+      "numel": 2048,
+      "sha256": "bde4bb1c1b0c23e06e257494c8f6ddb7b5344eb39ebd8a51a1aed1759731d956",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.d_lora_mlp.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "a3d7e54d10e3708304c06b1e572565c02294965258b10c1cd95c89160fc94d89",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.d_lora_mlp.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "ccc154fd89ddaa0d7fa06ec0ec1ebbe0b1675abe022e39b4b3557779857933d4",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.k_scale_linear.bias",
+      "numel": 4,
+      "sha256": "6c505c88496d19dd4d1f2ae31dbfba2caa367a8322e70eb011508b13e64c5335",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.k_scale_linear.weight",
+      "numel": 512,
+      "sha256": "4be22e6777845442931af2502d8424558d4e367e0d0aa841824be4b514491ea9",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "6991b5d84eb648d8e59d4b2c32d55139a2eb4a84d8e71171ba0e005b0f6b0af4",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "4c409faefa27abb757ae61d7cff2e0e8ffaa4e8bccffdec0d8f5569fa9ff6f1e",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.lora_A_g.weight",
+      "numel": 2048,
+      "sha256": "ab6a8e384513ed0e17d45eeca095d41d33a5462cc28724734038f499b0413076",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.lora_B_g.weight",
+      "numel": 2048,
+      "sha256": "1f967b2eb76703bc11cfc9c61823bd6a443f7aff61979e0a031f8dab2b7863a9",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.out_group_norm.bias",
+      "numel": 128,
+      "sha256": "3c5f6fcf81983d99d50f6911966e565c2a45d1899772a4a1001cb79cc28a4bc6",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.out_group_norm.weight",
+      "numel": 128,
+      "sha256": "aed92fecf0143e5cf4acc2abdf8fee17842d6cff54ad377ca41697f9845893d2",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.rkvdag_lerp",
+      "numel": 1024,
+      "sha256": "50b662f0b3d7be4c7a7cf840b36f33b1d57a5cdd537d845462918f1c5585fc71",
+      "shape": [
+        8,
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.v_lora_simple.A.weight",
+      "numel": 1024,
+      "sha256": "db5970b819af4207f8efdcf05295792fd281538c24da82a15c129ae939438771",
+      "shape": [
+        8,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.v_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "1cc071be4aef1f8b2b262e3d3b76a6238aac2b8e7a66c11da8b3de4cfa1bf4c4",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.v_lora_simple.B_and_lamb.weight",
+      "numel": 1024,
+      "sha256": "e46bac00a2fb02247cc18b4ee8dbdd628ebf5331138064b5f5c26881a0b7672d",
+      "shape": [
+        128,
+        8
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.v_scale_linear.bias",
+      "numel": 4,
+      "sha256": "b830beb0cef4d5208bfdd133ebe481292f0afdcdb02f0b8d4cda45ba6056ec5f",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.1.time_mixer.v_scale_linear.weight",
+      "numel": 512,
+      "sha256": "7a8441dd33ab3387de0ede6df8367367e347e052e1980cc9bdeeca6463f7957d",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.channel_mixer.W_k.weight",
+      "numel": 32768,
+      "sha256": "0461a25ea778a84ff59aa409a7caf0f48c2cb1aaa2b73460d1a32ea6aba77283",
+      "shape": [
+        256,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.channel_mixer.W_v.weight",
+      "numel": 32768,
+      "sha256": "3cbe735832f7bbb09d5033fd6e8be1fb5ad8e670378621fb223a9cd1254c6974",
+      "shape": [
+        128,
+        256
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.channel_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "6b0516866851d24e569ca4c8dba283991b153fa24f8951d95134785fa8ad1572",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.channel_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "e12bb71136e17df293929a40e803299698636e4a181466a618401c56fc118ff5",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.channel_mixer.lerp_k",
+      "numel": 128,
+      "sha256": "23b5ad2ed8b14ce9168f4248e0c9f07af254de1800584e357636cb37d35a0daf",
+      "shape": [
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.W_k.weight",
+      "numel": 16384,
+      "sha256": "c544cff66b4e11bb52717e485739731625ead23713d3fe60593d93d09feeecd9",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.W_o.weight",
+      "numel": 16384,
+      "sha256": "62d1296ace93d4f9fec6086ea4b948ddb5032dddce0144181280a2df7b794009",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.W_r.weight",
+      "numel": 16384,
+      "sha256": "f2652acc0f62e70909544b4639fa1c2fdaed1d0fc4ba3ab92ff08e59ba601eb9",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.W_v.weight",
+      "numel": 16384,
+      "sha256": "fc7d49e743baa413200cb6a10c055ab9164143a7580971a3c85bb9f697e8dbd4",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.a_lora_simple.A.weight",
+      "numel": 2048,
+      "sha256": "9bdde4904ecf9c6a8bbe1af4e61c39ee54ee09259bd5689dcafce23dd0eefb7b",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.a_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "1ab304d71ec192a73ad6a74134b6e3fc36ff70d4b02de727d84ee29b1f3f35ca",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.a_lora_simple.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "db41c63dd4bcd00b0d5414ab449c839d248751f082c463c7a6eecf92009f04cf",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.bonus",
+      "numel": 128,
+      "sha256": "a004eaf0bcc11ebcb69f01822bf15bbf59d48bf58b3e0016869c5d275f9efc9e",
+      "shape": [
+        1,
+        1,
+        4,
+        32
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.d_lora_mlp.A.weight",
+      "numel": 2048,
+      "sha256": "7350e3a4b4669ad004d9485e33e6e3cad1396935f70a48a35a3b8a5259eb3529",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.d_lora_mlp.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "dea04de0135ea4825bbb3e740348a43f05dd6e4054233074f15c1cf46a9079e7",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.d_lora_mlp.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "83a9e90cb14631fa7307ebe871bc88ebff0d20675f647ee7516f3a4b98866721",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.k_scale_linear.bias",
+      "numel": 4,
+      "sha256": "68322e515621c4c3b31e570b4e085742401e3f0963970ca5813fa760520971a0",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.k_scale_linear.weight",
+      "numel": 512,
+      "sha256": "5897fcb575e2178d1a20090eb083f803659a050765991ff533609e3fec1947f7",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "6f6e1496c6e7800607ebcc46e1967766d22c3e473f93b6c26dad92ad2c1cc722",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "4dc7478d5df7e21bde656ec75879f7b6a0e0445b381948ded66fabd133910b05",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.lora_A_g.weight",
+      "numel": 2048,
+      "sha256": "e6b583c2b70c647c885b1d1bccd15117e9256cde88f3b07cbba7a02625c16792",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.lora_B_g.weight",
+      "numel": 2048,
+      "sha256": "d4540c2c3423d9ca75e98799a0521e84030046085270a12f20447da6dd15936b",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.out_group_norm.bias",
+      "numel": 128,
+      "sha256": "7c090bb1ce80f78885f77306d391505cf64b4442caa6f987def7420907da8f3a",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.out_group_norm.weight",
+      "numel": 128,
+      "sha256": "7bad597ebe6decee4bf62d8d1bfb5db538e8288781e04f6ff3e16792508348c5",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.rkvdag_lerp",
+      "numel": 1024,
+      "sha256": "4cf8fec0383699091a7d8b36490bf2f9608a91b02b74a0ae4cb414295b3c27f3",
+      "shape": [
+        8,
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.v_lora_simple.A.weight",
+      "numel": 1024,
+      "sha256": "3794800eb7905374f92910e141bb65c8cdee2a2d6cdeb7f0965ac40cdf0b5f5e",
+      "shape": [
+        8,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.v_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "58c6118bab477f4d8ef7bedb866da32f6e7758bf4253a28b01959f03e4e47f8b",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.v_lora_simple.B_and_lamb.weight",
+      "numel": 1024,
+      "sha256": "fbb4b8316344f115a34e8c376c5a631908bb9c31e530b67c941929dec63f1e58",
+      "shape": [
+        128,
+        8
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.v_scale_linear.bias",
+      "numel": 4,
+      "sha256": "6a0dc5153fc5c20d139b2fa3ac483c8cc971f71c1fc271d67304f28f5188f9ee",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.3.blocks.2.time_mixer.v_scale_linear.weight",
+      "numel": 512,
+      "sha256": "9040bbd3b85925c43a5c58f3e0a64debfa1e649eec2849f88c3480fbd8147a73",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.channel_mixer.W_k.weight",
+      "numel": 32768,
+      "sha256": "273d22982de15b16d82cd0741fd5243f4fdf5590d36f9dfddb98f07d2e6d1de3",
+      "shape": [
+        256,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.channel_mixer.W_v.weight",
+      "numel": 32768,
+      "sha256": "618f838b0df95061a76552dd2bf73072af84dfbb9e31f2e4e9c17c268031ed5f",
+      "shape": [
+        128,
+        256
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.channel_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "0ee21241c3e1f478f55150b9ff84b78bde7a29f88216ce67a8e11ef9238c8b15",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.channel_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "82d1c741989c2f2a1da7044a803424817ca59d73a34701321ecc8cd257d95e3f",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.channel_mixer.lerp_k",
+      "numel": 128,
+      "sha256": "7063bfd1facc6e660e2fdea7f48723970e7b0869100851f82cbc7b262f0b9e30",
+      "shape": [
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.W_k.weight",
+      "numel": 16384,
+      "sha256": "c05d5eb38aadb207bbe5dad6ca11d7dcb4d77405946bc888b8cf7e76a0cd876e",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.W_o.weight",
+      "numel": 16384,
+      "sha256": "ec4a97a393d74aae5ab13fe6dc6c2518a8ce2c49276325e3ad43e2c587b72eb0",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.W_r.weight",
+      "numel": 16384,
+      "sha256": "8be9771d59653d4fcf930703a1ea79ade69d57970a6dc033a9ea85b36d0cbcb4",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.W_v.weight",
+      "numel": 16384,
+      "sha256": "1448a9cf87d6f040b7547c5279935f240f68b213127b0d7bfd390462f6a91b89",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.a_lora_simple.A.weight",
+      "numel": 2048,
+      "sha256": "6fde99709f012efd23cf733f845d1413e3f3256da04faf792caf8af6c6417bd5",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.a_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "19de2bdc9f68d11ab097e8ee2b9205df7f0e4282f60ff7fe6d023f2671d0743c",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.a_lora_simple.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "48253f071e1288a543c669f9ee30d79ad98f0bc6ae101e3c8368b75514f5e708",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.bonus",
+      "numel": 128,
+      "sha256": "58fba1f75f911a8fc6201bb1840a9ea9ed66c9947b7ec6a709e93b0cc7286012",
+      "shape": [
+        1,
+        1,
+        4,
+        32
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.d_lora_mlp.A.weight",
+      "numel": 2048,
+      "sha256": "e906ed7ae2f2c070eacdd9a29079e0e18bb93d764c277b52640442d7145aa807",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.d_lora_mlp.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "267e4b30cca17e197ad708cfecba8bef7155416b39dd1c0af199831ca653fa7d",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.d_lora_mlp.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "d57649963786df15b7bcd5457c846a5100f96703253ed95061bdc6b343e9bb63",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.k_scale_linear.bias",
+      "numel": 4,
+      "sha256": "422ab4333f4d53b8e96e71f14d70136ddf4d5ffc05fe3dbbffbc615e26a3f649",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.k_scale_linear.weight",
+      "numel": 512,
+      "sha256": "4296d16cf3f255f4548eebfe77e5dc612b2ceeb2e5cc74029a3675fa173e1fe1",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "332d5f1d68cc9b663673cd279f75751f10c1e635c7e1bce2b05295a0669c30b0",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "fbf7977da250073758733467f032c23cd503cf3779f4c4b92840e87ef29cea99",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.lora_A_g.weight",
+      "numel": 2048,
+      "sha256": "550487d274d4745724bfde862719143cc883d9a727d0d54259454a7c13cbd35b",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.lora_B_g.weight",
+      "numel": 2048,
+      "sha256": "5014ec0a4adfb831ef9dc8e1206277e99d2605b5754577793d773aca01b7156b",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.out_group_norm.bias",
+      "numel": 128,
+      "sha256": "3598ed910448aff503ee26e6c3f6d88f6d04432d8025334799f3cf030e9b5019",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.out_group_norm.weight",
+      "numel": 128,
+      "sha256": "647ca59704f740cc985c4b2c0dfd9ef8e4d9323a25a53c074212a916f7623dc1",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.rkvdag_lerp",
+      "numel": 1024,
+      "sha256": "739fad55e3ed4b151eed2ab0f3b480eabe12a4e707bbe9dba0aed3d0dd23515d",
+      "shape": [
+        8,
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.v_lora_simple.A.weight",
+      "numel": 1024,
+      "sha256": "ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7",
+      "shape": [
+        8,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.v_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "02722f124d0f1736a9dd7c4ddcd05630dcf16ee1ce3454e9a876005ce005d4ac",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.v_lora_simple.B_and_lamb.weight",
+      "numel": 1024,
+      "sha256": "4a996d28151309ec91d4ae663bab604a98f1a983d9cbf22c7d3b0922f70035f5",
+      "shape": [
+        128,
+        8
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.v_scale_linear.bias",
+      "numel": 4,
+      "sha256": "da29ba428fb32f712db0642aad31b37516124e60afbbbebe2957d37dd1d9a5ee",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.0.time_mixer.v_scale_linear.weight",
+      "numel": 512,
+      "sha256": "021da17ab75fdb487793e05e585a8a0759a07fdd706047b5ca5892d920bc90dd",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.channel_mixer.W_k.weight",
+      "numel": 32768,
+      "sha256": "56bfc82eb5e4f02df6f04d5408f8dbba8c46143b5aece6b30c5fff049f7b1b35",
+      "shape": [
+        256,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.channel_mixer.W_v.weight",
+      "numel": 32768,
+      "sha256": "999b8fea83490e8dc2ee452b123ac324215166edf8b570e699b0985a3b70636a",
+      "shape": [
+        128,
+        256
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.channel_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "f2767e76433f35164f2ca068938e6d65c9b5e898e8d180c41c5d68a62c0ae6c5",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.channel_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "e8e6755c31a0b83083c2c4123df8a10a8d6eb1268dadb48e9f98873f8af859cd",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.channel_mixer.lerp_k",
+      "numel": 128,
+      "sha256": "e6371ace3dd9a9538cd17fc5c8d54ebb4a7b2af57528fa9d45987db279b01d78",
+      "shape": [
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.W_k.weight",
+      "numel": 16384,
+      "sha256": "7be6d43b148659b1db5ff34bd4b433d25b6bd8b11868ee1bc86102cc1be2e95d",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.W_o.weight",
+      "numel": 16384,
+      "sha256": "1d770c9b87170e08368c771eb06d4011bc6b2316c2f005cd1ab104c7c73c6744",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.W_r.weight",
+      "numel": 16384,
+      "sha256": "af58103508d49cb43d578c89c6368eabb310cf5b9224c815ca9ae45806160ee5",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.W_v.weight",
+      "numel": 16384,
+      "sha256": "83aae5e399eb261abd8025727e989b30283b41d79408382e4abf1e0716919e8a",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.a_lora_simple.A.weight",
+      "numel": 2048,
+      "sha256": "2e6a74b56d44eaef1496c9f482a68cf558ed0b6cb65a953848ff81ed34805407",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.a_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "7a7fe96dae02faf465bf35f7d0808317573edb1b48f091a02e5b2aeba6f60d30",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.a_lora_simple.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "6f49e7c724b9c2f6ff862e6ebeaa083ee22c23aa0de24dca9f135e08067dd020",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.bonus",
+      "numel": 128,
+      "sha256": "175408e883af2c3d605b555dfb7b20fd413d524241aface4fa42d6c1326c4915",
+      "shape": [
+        1,
+        1,
+        4,
+        32
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.d_lora_mlp.A.weight",
+      "numel": 2048,
+      "sha256": "3e50ef27d9b83b2ccf89d25018fbdce1ae338d7a43fa7c621f99c6987231781b",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.d_lora_mlp.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "6c557d2e23f0d4593d9f483a41cfce6d292018d680056a99abec3351701bcc33",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.d_lora_mlp.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "b7b3ef9274c12aa06e74bb305be081069f592051097087e1ef5329dd3353dd83",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.k_scale_linear.bias",
+      "numel": 4,
+      "sha256": "6ea2dfe274a8618b2147a3dc182dd622a1bf8c916ceca03705e8562a50d43102",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.k_scale_linear.weight",
+      "numel": 512,
+      "sha256": "030b7a50e728a3e98ea4ecdc18e7896b41d3eb8864c28ca55f15e1c1809124f3",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "cfe7c59b76cf6cb75ef10a041d15ef0a9f65db5b14de2a4b8c591b6eff328a0f",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "e0054199289fc9aebcdf281f2fd60f439daea0dc44c233390f3dc6db6724c75d",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.lora_A_g.weight",
+      "numel": 2048,
+      "sha256": "55fe53288f9d58d3f81f3d60573b210336143f4e31852cd135df580ffe9b22a3",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.lora_B_g.weight",
+      "numel": 2048,
+      "sha256": "b621c3bfdd6f1e1f99a1ddfe46c8d562900f67dc25e03fb0eaf73599bc3bb9d3",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.out_group_norm.bias",
+      "numel": 128,
+      "sha256": "8b3e7a9cdc4b4d164e77559b33a19b96c7e5ebfd1560ce4aef5fb29d3a5f1e08",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.out_group_norm.weight",
+      "numel": 128,
+      "sha256": "e1d656207c4903033dc30fb971a742c4561c3cb8193979b18c6bf9bf0c62f4d6",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.rkvdag_lerp",
+      "numel": 1024,
+      "sha256": "0220372932935d1b295e696e4a24655a73c0a0f1da9b934ada3a777889e99f40",
+      "shape": [
+        8,
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.v_lora_simple.A.weight",
+      "numel": 1024,
+      "sha256": "56b1a98400fb6a79996a1a1e9799ed7f83ab4f5dd622b028afbdb2eff143dffe",
+      "shape": [
+        8,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.v_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "68a7b7be9f610d4f38a3f1129a4c40b96927e151bd02327f538f84bde5b4032a",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.v_lora_simple.B_and_lamb.weight",
+      "numel": 1024,
+      "sha256": "93ffdfe400457410d3903d44ecef01c588df186ff10e90958401100409124393",
+      "shape": [
+        128,
+        8
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.v_scale_linear.bias",
+      "numel": 4,
+      "sha256": "93e52d52085b3241a577df6a51b18a2410a90a53267d5c8c396b5ff3e57a9aec",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.1.time_mixer.v_scale_linear.weight",
+      "numel": 512,
+      "sha256": "1fa9e1f40b47864eebeaebd3fda6ed22ebfd0df32881907f8c274ef28c6b13df",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.channel_mixer.W_k.weight",
+      "numel": 32768,
+      "sha256": "c0ef189cb5d576f4b3a8adc8f1b234e1a18b1fc26dfdbd774f58c3daf96736bd",
+      "shape": [
+        256,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.channel_mixer.W_v.weight",
+      "numel": 32768,
+      "sha256": "89e1bac29038a13a03e5a6b1ecee251434ae73c2a5a5640d9305e3b00875ddaf",
+      "shape": [
+        128,
+        256
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.channel_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "e25dd0a474ab25602e6d7379fa4d0e870cf6c4a8d3be49f6899fd6c73496d41e",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.channel_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "b740d3863a9c40f133a40ab0a9ae25d9e414d0d309e49371c74c2b2c9fbed225",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.channel_mixer.lerp_k",
+      "numel": 128,
+      "sha256": "6a417908510cf023fe76ae4bd3c7d47e7a611db4d6edc8823063058283f42412",
+      "shape": [
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.W_k.weight",
+      "numel": 16384,
+      "sha256": "bf2c3da363b681d3ac9adb6af47f7b2aea35e2bbb12d042c60870909e5ab59ab",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.W_o.weight",
+      "numel": 16384,
+      "sha256": "8c8618c9f2e808383965c4f4c02e52dbfe6d62ed2f7106b1a32a5fd0ddbd93b1",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.W_r.weight",
+      "numel": 16384,
+      "sha256": "30c898ae85e4000d38e40ac91cdada0a26a70529e6129c228693ebf184d3d69e",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.W_v.weight",
+      "numel": 16384,
+      "sha256": "306081675d89865c2bde4f9a38ce31ae49d5c64553b9d66b2b87f2ff9757b252",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.a_lora_simple.A.weight",
+      "numel": 2048,
+      "sha256": "6fdbdad52b1f41c5f0bea3866a968379ce6a5560c057886f27ac76006b5043f8",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.a_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "1dd020c8f645f506f67d7f9e47a88b04db2d2e5faa54acf3a4d0debe68661f4a",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.a_lora_simple.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "81ac92ecd82026d17c63750404f1442279b9e3b534f45ff48d81b7dfb944b3bc",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.bonus",
+      "numel": 128,
+      "sha256": "ccc57d890540df3029e9c0faef89fbc5f968ac7f499e0f50a94879c20c007d69",
+      "shape": [
+        1,
+        1,
+        4,
+        32
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.d_lora_mlp.A.weight",
+      "numel": 2048,
+      "sha256": "6f88ba9dc65dc5e0363f494ed036b80c7010a754b8122e98f506b674895309f6",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.d_lora_mlp.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "387c3f6219d609019cdf4f2597149f3f23c0baeeba98bc8a5c09d9aaf4e8ade0",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.d_lora_mlp.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "0ee689589a576fdd29d3d6e86f7aa7e1e7cf4078c073a4d351cd6d0418546c96",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.k_scale_linear.bias",
+      "numel": 4,
+      "sha256": "24b0919ce180e9bcbf994b137510fbf9540cf4aeb4ba464e153d946578343eef",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.k_scale_linear.weight",
+      "numel": 512,
+      "sha256": "8a82232ac664a3a4bf361f63e955d751842502264f623bf876eb8ba6856640b6",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "0edc9fd11d7d22f2580436f073015920e467ec91528d201f0928749d7fd6774e",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "c60185b4e1cfdb881e3f4be5662fcd746a979a98cba2a4df3b61a2535be93daf",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.lora_A_g.weight",
+      "numel": 2048,
+      "sha256": "952b94ba1453d500ba7505acd432bfed46c635303a2a39f077e08d585502a743",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.lora_B_g.weight",
+      "numel": 2048,
+      "sha256": "7c207103bb5ad87a75c400eef15322d407e2195635e356cd78e2e0931e002c4a",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.out_group_norm.bias",
+      "numel": 128,
+      "sha256": "d16916fc7ce2bf8c210b4caf33126d4e0781730077a438d2b0a020a11b7e1e84",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.out_group_norm.weight",
+      "numel": 128,
+      "sha256": "456978bd7789a51d957ec3a8605fb3752caaadf90dd325cbed073bf8408b27c5",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.rkvdag_lerp",
+      "numel": 1024,
+      "sha256": "2b62da1149d79abcf9129f6c883e1455ed22bc759a00e1153e6db26256c99de7",
+      "shape": [
+        8,
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.v_lora_simple.A.weight",
+      "numel": 1024,
+      "sha256": "779316b8df22e2c8ca79910ff1e977157da3442563c00baabf14e8e09eafd986",
+      "shape": [
+        8,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.v_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "959aee7998e42a975161b4e86f2a0a36938c483de706bff01977356324da836c",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.v_lora_simple.B_and_lamb.weight",
+      "numel": 1024,
+      "sha256": "3c9995b2f13f3643f316f154269fce386b1558c699a7db6a7dcd0f0b16232422",
+      "shape": [
+        128,
+        8
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.v_scale_linear.bias",
+      "numel": 4,
+      "sha256": "44830ec43e50951c666e3209bb884570f865615b7b64854c98317ac9b816ce16",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.2.time_mixer.v_scale_linear.weight",
+      "numel": 512,
+      "sha256": "c26a79991d9d36dce189d6591ac95689961df2df0f4da88cead4bf5ad7abcb01",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.channel_mixer.W_k.weight",
+      "numel": 32768,
+      "sha256": "6cd97fc9ffd5cf6071ca5bbdff8e1501c746d3ae447d5cb83026982c7a6515b0",
+      "shape": [
+        256,
+        128
+      ]
+    },
+    {
+      "bytes": 131072,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.channel_mixer.W_v.weight",
+      "numel": 32768,
+      "sha256": "507d2d3adaa16d24fc566cb753527ed5abb80f9e28e93aac0e7342eb78bd21e5",
+      "shape": [
+        128,
+        256
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.channel_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "bed83bd0825c7a324ab34ba7aeda774eb6c6bf6fffcb523d9bcc1efa7a982d8c",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.channel_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "43230c58f36ad9dff2454992948e96a3f66b3579a73274a7d750ceb0e481618a",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.channel_mixer.lerp_k",
+      "numel": 128,
+      "sha256": "7ce564bc0f58e35a4f705f22044cf5218e5c8f3a1b015a9cfde97fefe97588ac",
+      "shape": [
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.W_k.weight",
+      "numel": 16384,
+      "sha256": "209f5280ad3ec935e5bb4d3ffcdfb47a096d1dc074e15fda2f8957c2ecb7c0d1",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.W_o.weight",
+      "numel": 16384,
+      "sha256": "6f3c310002bb725defc7b721763e1a25e64d9ea6fb6c4a55fd24b769c332749b",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.W_r.weight",
+      "numel": 16384,
+      "sha256": "38c32f2f3a2b5921c497b3e64ab17815610e662c0746fcf661ebfcf878f207e4",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 65536,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.W_v.weight",
+      "numel": 16384,
+      "sha256": "53c92b4a4b3587922a7c90745f08ae6a042621bdda11d98e895f24e8723c97e2",
+      "shape": [
+        128,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.a_lora_simple.A.weight",
+      "numel": 2048,
+      "sha256": "a7c0cfa3115ff75f5751c8d5b2020b7be210fa284224a00172a801174c229438",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.a_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "f81319a53d78a440d2d02c3dbe4ec885ec9b11a64f45969b4facb5d154599345",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.a_lora_simple.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "7c2adf3b456b7770379ea573f9f36aa0c4f6f6f33dd3ed3335a947928e110a3e",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.bonus",
+      "numel": 128,
+      "sha256": "e845ad60c770e742c4bf9b6bb0ca02dba9ae27d6028c8f343bd3359b553457f6",
+      "shape": [
+        1,
+        1,
+        4,
+        32
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.d_lora_mlp.A.weight",
+      "numel": 2048,
+      "sha256": "68144ce65bdf72a23c6824127dd11c1be4895b85b13eac5fb8e8e1c6687581ed",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.d_lora_mlp.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "16f6913f62e63700e3a24803c53b6e6eecb5f7cf0cf1a806d9de475c082cf53f",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.d_lora_mlp.B_and_lamb.weight",
+      "numel": 2048,
+      "sha256": "ee95cbdaced1b0b6c371a5d31a70ebeed21334e1114745f40c9dc2bf515739cb",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.k_scale_linear.bias",
+      "numel": 4,
+      "sha256": "aea01aa23587b2e22a1c1cb2e54d397c025014e262b38ec29994af8f02340e9e",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.k_scale_linear.weight",
+      "numel": 512,
+      "sha256": "1ab901391be9063cfa384c2d1ed165e901cbb39335512ca96ef957d99a077708",
+      "shape": [
+        4,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.layer_norm.bias",
+      "numel": 128,
+      "sha256": "48d6c07a652762c8883abc7ecbc6490018762a291f536013ace81cfa8c2bada3",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.layer_norm.weight",
+      "numel": 128,
+      "sha256": "a1d3b1cb6318a40b7460b7e1d12f004cc309f42ad909174cfcaab5cefdb65342",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.lora_A_g.weight",
+      "numel": 2048,
+      "sha256": "6b7beba1fa410d23630cb5171954491835797a694adba65a5bd786afce9a9ac0",
+      "shape": [
+        16,
+        128
+      ]
+    },
+    {
+      "bytes": 8192,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.lora_B_g.weight",
+      "numel": 2048,
+      "sha256": "537956b27b2af340fadfbea5f1e737fe8f76085bcad72be0f9e7808f0b55ed41",
+      "shape": [
+        128,
+        16
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.out_group_norm.bias",
+      "numel": 128,
+      "sha256": "42c9fdb268c20d9436fa447618d7eb7de8d91c364006bb3873e2903e755435f4",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.out_group_norm.weight",
+      "numel": 128,
+      "sha256": "ce6373b3180c000e2fb65599e663d58f638f9afe9e1b870603d244ee83083084",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.rkvdag_lerp",
+      "numel": 1024,
+      "sha256": "2474b0c5cfc6cf842749484adf22e92c2b822aba64c157959cf56b21255ed8cc",
+      "shape": [
+        8,
+        1,
+        1,
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.v_lora_simple.A.weight",
+      "numel": 1024,
+      "sha256": "3903fd47712465227e2182235e13d03db6e22dd35a83250b2959dae3305665c6",
+      "shape": [
+        8,
+        128
+      ]
+    },
+    {
+      "bytes": 512,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.v_lora_simple.B_and_lamb.bias",
+      "numel": 128,
+      "sha256": "ac51d8acf56cb833242dc4d85d70307cd686c17fe7c7ff3067dde220080b031c",
+      "shape": [
+        128
+      ]
+    },
+    {
+      "bytes": 4096,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.v_lora_simple.B_and_lamb.weight",
+      "numel": 1024,
+      "sha256": "8f7fcbfc8129fdb654943c7300a7a1c1fad032b2b24dea53c52786c677d61014",
+      "shape": [
+        128,
+        8
+      ]
+    },
+    {
+      "bytes": 16,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.v_scale_linear.bias",
+      "numel": 4,
+      "sha256": "c79b85a92065c0b586fbf6ce5f3a8254577c791154bfb03bf9d3f29e4b71ea22",
+      "shape": [
+        4
+      ]
+    },
+    {
+      "bytes": 2048,
+      "dtype": "F32",
+      "name": "rwkv_modules.4.blocks.3.time_mixer.v_scale_linear.weight",
+      "numel": 512,
+      "sha256": "692d27890cfa405c1d0aa19e210ad01950d200f0ea516f26072ab27857fb1527",
+      "shape": [
+        4,
+        128
+      ]
+    }
+  ]
+}

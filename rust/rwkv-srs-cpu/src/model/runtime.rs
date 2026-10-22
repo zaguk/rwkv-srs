@@ -9,21 +9,23 @@ use pyo3::types::{PyAny, PyDict, PyMapping};
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
+use super::gpu::{GpuPredictionFeatures, FEATURE_DIM};
 use super::process_payload::parse_process_review_payload;
 use super::state::{
     prepared_i64, review_ids_from_prepared, state_input_tensor_count, state_output_tensor_count,
     ReviewIds,
 };
-use super::undo::{BatchUndoFrame, RuntimeUndoFrame, UndoFrame};
+use super::undo::{BatchUndoFrame, UndoFrame};
 use super::{
     py_value_error, srs_review_forward_profiled_options,
-    srs_review_predict_forward_lightning_modulewise, srs_review_predict_forward_lightning_profiled,
-    srs_review_predict_forward_profiled, NativeProcessManyPyOutput, NativeRnn,
-    PredictManyForwardMode,
+    srs_review_predict_forward_borrowed_profiled, srs_review_predict_forward_lightning_modulewise,
+    srs_review_predict_forward_lightning_profiled, srs_review_predict_forward_profiled,
+    NativeProcessManyPyOutput, NativeRnn, PredictManyForwardMode,
 };
 use crate::cpu_config::*;
 use crate::gpu::{is_gpu_out_of_memory, py_gpu_error};
 use crate::id_encoding::ID_SUBMODULES;
+use crate::model_weights::SrsRwkvRnnWeights;
 use crate::ops::with_fast_layer_norm;
 use crate::profile::{ProfileTimer, RuntimeProfile};
 use crate::py_state::{predict_review_from_dict, predict_review_from_mapping, review_from_mapping};
@@ -31,6 +33,16 @@ use crate::state::{FeatureState, PreparedRow, ReviewInput};
 use crate::tensor_io::{tensor_from_2d, Tensor2List};
 
 const PREDICT_MANY_LIGHTNING_PARALLEL_MIN_ROWS: usize = 192;
+
+/// Shared Fast replay/state-only switch. Deliberately per-call so diagnostics
+/// can compare the prepared-row control against typed features in one build.
+pub(super) fn fast_process_direct_features_enabled() -> bool {
+    std::env::var("RWKV_SRS_V1_FAST_PROCESS_FEATURES").map_or(true, |value| value != "0")
+}
+
+fn ordered_process_direct_features_enabled() -> bool {
+    std::env::var("RWKV_SRS_V1_ORDERED_PROCESS_FEATURES").map_or(true, |value| value != "0")
+}
 
 #[derive(Debug, Default)]
 struct FastPredictBatchStageProfile {
@@ -51,6 +63,7 @@ pub(super) struct FastPredictCallerProfile {
     prepare_predict_ns: u128,
     prediction_wall_ns: u128,
     execution_path: &'static str,
+    direct_feature_rows: usize,
     batch_count: usize,
     rows_per_batch: Vec<usize>,
     feature_preparation_worker_ns: u128,
@@ -103,6 +116,7 @@ impl FastPredictCallerProfile {
         dict.set_item("prepare_predict_ns", self.prepare_predict_ns)?;
         dict.set_item("prediction_wall_ns", self.prediction_wall_ns)?;
         dict.set_item("execution_path", self.execution_path)?;
+        dict.set_item("direct_feature_rows", self.direct_feature_rows)?;
         dict.set_item("batch_count", self.batch_count)?;
         dict.set_item("rows_per_batch", &self.rows_per_batch)?;
         dict.set_item(
@@ -152,8 +166,27 @@ pub(super) fn process_reviews_with_state(
     reviews: &Bound<'_, PyAny>,
     return_curves: bool,
     num_threads: Option<usize>,
-    mut profile: Option<&mut RuntimeProfile>,
+    profile: Option<&mut RuntimeProfile>,
 ) -> PyResult<NativeProcessManyPyOutput> {
+    process_reviews_with_state_deferred(
+        rnn,
+        deterministic,
+        reviews,
+        return_curves,
+        num_threads,
+        profile,
+    )
+    .map(|(output, _undo)| output)
+}
+
+pub(super) fn process_reviews_with_state_deferred(
+    rnn: &mut NativeRnn,
+    deterministic: &mut FeatureState,
+    reviews: &Bound<'_, PyAny>,
+    return_curves: bool,
+    num_threads: Option<usize>,
+    mut profile: Option<&mut RuntimeProfile>,
+) -> PyResult<(NativeProcessManyPyOutput, BatchUndoFrame)> {
     validate_num_threads(num_threads)?;
     let mut inputs = Vec::new();
 
@@ -168,7 +201,7 @@ pub(super) fn process_reviews_with_state(
         inputs.push(input);
     }
 
-    process_review_inputs_with_state(
+    process_review_inputs_with_state_deferred(
         rnn,
         deterministic,
         &inputs,
@@ -186,6 +219,7 @@ pub(super) fn process_packed_reviews_with_state(
     num_threads: Option<usize>,
     mut profile: Option<&mut RuntimeProfile>,
 ) -> PyResult<NativeProcessManyPyOutput> {
+    rnn.require_v1_model("V1 packed process_many transport")?;
     validate_num_threads(num_threads)?;
     let start = ProfileTimer::start(profile.is_some());
     let inputs = parse_process_review_payload(payload).map_err(py_value_error)?;
@@ -210,6 +244,7 @@ pub(super) fn build_state_only_packed_with_state(
     num_threads: Option<usize>,
     mut profile: Option<&mut RuntimeProfile>,
 ) -> PyResult<usize> {
+    rnn.require_v1_model("V1 packed build_state_only transport")?;
     validate_num_threads(num_threads)?;
     let start = ProfileTimer::start(profile.is_some());
     let inputs = parse_process_review_payload(payload).map_err(py_value_error)?;
@@ -227,6 +262,18 @@ pub(super) fn build_state_only_inputs_with_state(
     num_threads: Option<usize>,
     profile: &mut Option<&mut RuntimeProfile>,
 ) -> PyResult<usize> {
+    build_state_only_inputs_with_state_deferred(rnn, deterministic, inputs, num_threads, profile)
+        .map(|(count, _undo)| count)
+}
+
+pub(super) fn build_state_only_inputs_with_state_deferred(
+    rnn: &mut NativeRnn,
+    deterministic: &mut FeatureState,
+    inputs: &[ReviewInput],
+    num_threads: Option<usize>,
+    profile: &mut Option<&mut RuntimeProfile>,
+) -> PyResult<(usize, BatchUndoFrame)> {
+    rnn.require_v1_model("build_state_only")?;
     validate_num_threads(num_threads)?;
     rnn.materialize_flat_cpu_state().map_err(py_value_error)?;
     let ids = inputs
@@ -235,12 +282,31 @@ pub(super) fn build_state_only_inputs_with_state(
         .collect::<Vec<_>>();
     let transaction_start = ProfileTimer::start(profile.is_some());
     let undo = BatchUndoFrame::capture(rnn, deterministic, &ids);
+    let model_weights = rnn.v1_weights_handle().map_err(py_value_error)?;
     if let Some(profile) = profile.as_deref_mut() {
         profile.transaction_capture_ns += transaction_start.elapsed_ns();
     }
 
     let result = (|| {
         for input in inputs {
+            if profile.is_none() && ordered_process_direct_features_enabled() {
+                let mut features = Vec::with_capacity(FEATURE_DIM);
+                let ids = deterministic
+                    .append_process_feature_only(input, &mut features)
+                    .map_err(py_value_error)?;
+                process_features_with_state(
+                    rnn,
+                    &model_weights,
+                    deterministic,
+                    features,
+                    None,
+                    ids,
+                    false,
+                    num_threads,
+                    profile,
+                )?;
+                continue;
+            }
             if let Some(profile) = profile.as_deref_mut() {
                 profile.review_count += 1;
             }
@@ -256,6 +322,7 @@ pub(super) fn build_state_only_inputs_with_state(
 
             let (ahead, weights) = process_prepared_row_with_state(
                 rnn,
+                &model_weights,
                 deterministic,
                 &process_row,
                 ids,
@@ -270,7 +337,7 @@ pub(super) fn build_state_only_inputs_with_state(
     })();
 
     match result {
-        Ok(processed_count) => Ok(processed_count),
+        Ok(processed_count) => Ok((processed_count, undo)),
         Err(error) => {
             undo.restore(rnn, deterministic);
             Err(error)
@@ -286,6 +353,26 @@ pub(super) fn process_review_inputs_with_state(
     num_threads: Option<usize>,
     profile: &mut Option<&mut RuntimeProfile>,
 ) -> PyResult<NativeProcessManyPyOutput> {
+    process_review_inputs_with_state_deferred(
+        rnn,
+        deterministic,
+        inputs,
+        return_curves,
+        num_threads,
+        profile,
+    )
+    .map(|(output, _undo)| output)
+}
+
+pub(super) fn process_review_inputs_with_state_deferred(
+    rnn: &mut NativeRnn,
+    deterministic: &mut FeatureState,
+    inputs: &[ReviewInput],
+    return_curves: bool,
+    num_threads: Option<usize>,
+    profile: &mut Option<&mut RuntimeProfile>,
+) -> PyResult<(NativeProcessManyPyOutput, BatchUndoFrame)> {
+    rnn.require_v1_model("V1 process_many transport")?;
     validate_num_threads(num_threads)?;
     rnn.materialize_flat_cpu_state().map_err(py_value_error)?;
     let ids = inputs
@@ -294,6 +381,7 @@ pub(super) fn process_review_inputs_with_state(
         .collect::<Vec<_>>();
     let transaction_start = ProfileTimer::start(profile.is_some());
     let undo = BatchUndoFrame::capture(rnn, deterministic, &ids);
+    let model_weights = rnn.v1_weights_handle().map_err(py_value_error)?;
     if let Some(profile) = profile.as_deref_mut() {
         profile.transaction_capture_ns += transaction_start.elapsed_ns();
     }
@@ -305,6 +393,7 @@ pub(super) fn process_review_inputs_with_state(
         for input in inputs {
             process_review_input_with_state(
                 rnn,
+                &model_weights,
                 deterministic,
                 input,
                 return_curves,
@@ -320,7 +409,7 @@ pub(super) fn process_review_inputs_with_state(
     })();
 
     match result {
-        Ok(output) => Ok(output),
+        Ok(output) => Ok((output, undo)),
         Err(error) => {
             undo.restore(rnn, deterministic);
             Err(error)
@@ -330,6 +419,7 @@ pub(super) fn process_review_inputs_with_state(
 
 pub(super) fn process_review_input_with_state(
     rnn: &mut NativeRnn,
+    model_weights: &SrsRwkvRnnWeights,
     deterministic: &mut FeatureState,
     input: &ReviewInput,
     return_curves: bool,
@@ -339,6 +429,28 @@ pub(super) fn process_review_input_with_state(
     curve_ahead_logits: &mut Option<Vec<Tensor2List>>,
     curve_w: &mut Option<Vec<Tensor2List>>,
 ) -> PyResult<()> {
+    if profile.is_none() && ordered_process_direct_features_enabled() {
+        let (probability, ahead, weights) = process_typed_review_with_state(
+            rnn,
+            model_weights,
+            deterministic,
+            input,
+            return_curves,
+            num_threads,
+        )?;
+        prediction_probabilities.push(probability);
+        if return_curves {
+            curve_ahead_logits
+                .as_mut()
+                .expect("curve outputs requested")
+                .push(ahead.expect("curve logits are present when requested"));
+            curve_w
+                .as_mut()
+                .expect("curve outputs requested")
+                .push(weights.expect("curve weights are present when requested"));
+        }
+        return Ok(());
+    }
     if let Some(profile) = profile.as_deref_mut() {
         profile.review_count += 1;
     }
@@ -352,6 +464,7 @@ pub(super) fn process_review_input_with_state(
 
     let probability = predict_prepared_row_probability(
         rnn,
+        model_weights,
         deterministic,
         &predict_row,
         ids,
@@ -371,6 +484,7 @@ pub(super) fn process_review_input_with_state(
 
     let (ahead_logits, w_logits) = process_prepared_row_with_state(
         rnn,
+        model_weights,
         deterministic,
         &process_row,
         ids,
@@ -392,32 +506,6 @@ pub(super) fn process_review_input_with_state(
     Ok(())
 }
 
-pub(super) fn undoable_process_review_with_state(
-    rnn: &mut NativeRnn,
-    deterministic: &mut FeatureState,
-    undo_stack: &mut VecDeque<RuntimeUndoFrame>,
-    undo_limit: usize,
-    review: &Bound<'_, PyMapping>,
-    return_curves: bool,
-    num_threads: Option<usize>,
-) -> PyResult<(f64, Option<Tensor2List>, Option<Tensor2List>)> {
-    validate_num_threads(num_threads)?;
-    if undo_limit == 0 {
-        return Err(py_value_error(
-            "undoable_process is disabled by undo_limit=0",
-        ));
-    }
-
-    let input = review_from_mapping(review, true)?;
-    let (output, undo_frame) =
-        undoable_process_input_with_state(rnn, deterministic, &input, return_curves, num_threads)?;
-    undo_stack.push_back(RuntimeUndoFrame::model_only(undo_frame));
-    if undo_stack.len() > undo_limit {
-        undo_stack.pop_front();
-    }
-    Ok(output)
-}
-
 pub(super) fn undoable_process_input_with_state(
     rnn: &mut NativeRnn,
     deterministic: &mut FeatureState,
@@ -427,11 +515,31 @@ pub(super) fn undoable_process_input_with_state(
 ) -> PyResult<((f64, Option<Tensor2List>, Option<Tensor2List>), UndoFrame)> {
     validate_num_threads(num_threads)?;
     rnn.materialize_flat_cpu_state().map_err(py_value_error)?;
+    let model_weights = rnn.v1_weights_handle().map_err(py_value_error)?;
+    if ordered_process_direct_features_enabled() {
+        let ids = FeatureState::normalized_review_ids(input);
+        let undo = UndoFrame::capture_ids(rnn, deterministic, ids);
+        return match process_typed_review_with_state(
+            rnn,
+            &model_weights,
+            deterministic,
+            input,
+            return_curves,
+            num_threads,
+        ) {
+            Ok(output) => Ok((output, undo)),
+            Err(error) => {
+                undo.restore(rnn, deterministic);
+                Err(error)
+            }
+        };
+    }
     let predict_row = deterministic.prepare_predict_row(&input);
     let ids = review_ids_from_prepared(&predict_row).map_err(py_value_error)?;
     let mut profile = None;
     let probability = predict_prepared_row_probability(
         rnn,
+        &model_weights,
         deterministic,
         &predict_row,
         ids,
@@ -449,6 +557,7 @@ pub(super) fn undoable_process_input_with_state(
     let mut profile = None;
     let result = process_prepared_row_with_state(
         rnn,
+        &model_weights,
         deterministic,
         &process_row,
         ids,
@@ -466,8 +575,49 @@ pub(super) fn undoable_process_input_with_state(
     }
 }
 
+/// Called only with an owning scalar or batch undo captured before entry.
+/// Typed preparation advances deterministic metadata/ID RNG, but the query
+/// features and the neural input states still represent the pre-answer state.
+fn process_typed_review_with_state(
+    rnn: &mut NativeRnn,
+    model_weights: &SrsRwkvRnnWeights,
+    deterministic: &mut FeatureState,
+    input: &ReviewInput,
+    return_curves: bool,
+    num_threads: Option<usize>,
+) -> PyResult<(f64, Option<Tensor2List>, Option<Tensor2List>)> {
+    let mut query_features = Vec::with_capacity(2 * FEATURE_DIM);
+    let ids = deterministic
+        .append_process_feature_pair(input, &mut query_features)
+        .map_err(py_value_error)?;
+    let answer_features = query_features.split_off(FEATURE_DIM);
+    let mut profile = None;
+    let probability = predict_feature_row_probability(
+        rnn,
+        model_weights,
+        query_features,
+        ids,
+        PredictManyForwardMode::Oracle,
+        num_threads,
+        &mut profile,
+    )?;
+    let (ahead, weights) = process_features_with_state(
+        rnn,
+        model_weights,
+        deterministic,
+        answer_features,
+        None,
+        ids,
+        return_curves,
+        num_threads,
+        &mut profile,
+    )?;
+    Ok((probability, ahead, weights))
+}
+
 fn process_prepared_row_with_state(
     rnn: &mut NativeRnn,
+    model_weights: &SrsRwkvRnnWeights,
     deterministic: &mut FeatureState,
     process_row: &PreparedRow,
     ids: ReviewIds,
@@ -485,6 +635,32 @@ fn process_prepared_row_with_state(
         profile.materialization.process_feature_vec_values += process_features.len();
     }
 
+    process_features_with_state(
+        rnn,
+        model_weights,
+        deterministic,
+        process_features,
+        Some(process_row),
+        ids,
+        return_curves,
+        num_threads,
+        profile,
+    )
+}
+
+/// Shared tensor consumer. Typed preparation already recorded deterministic
+/// metadata; the prepared control records it at the original post-store point.
+fn process_features_with_state(
+    rnn: &mut NativeRnn,
+    model_weights: &SrsRwkvRnnWeights,
+    deterministic: &mut FeatureState,
+    process_features: Vec<f32>,
+    process_row: Option<&PreparedRow>,
+    ids: ReviewIds,
+    return_curves: bool,
+    num_threads: Option<usize>,
+    profile: &mut Option<&mut RuntimeProfile>,
+) -> PyResult<(Option<Tensor2List>, Option<Tensor2List>)> {
     let start = ProfileTimer::start(profile.is_some());
     let process_feature_values = process_features.len();
     let process_features =
@@ -517,7 +693,7 @@ fn process_prepared_row_with_state(
         next_channel_state_b1c_by_module,
     ) = with_rayon_threads(num_threads, || {
         srs_review_forward_profiled_options(
-            &rnn.weights,
+            model_weights,
             &process_features,
             Some(&time_x_shift_b1c_by_module),
             Some(&time_state_b1hkk_by_module),
@@ -561,12 +737,14 @@ fn process_prepared_row_with_state(
     }
 
     let start = ProfileTimer::start(profile.is_some());
-    deterministic
-        .record_recurrent_state_update(process_row)
-        .map_err(py_value_error)?;
-    deterministic
-        .record_processed_row(process_row)
-        .map_err(py_value_error)?;
+    if let Some(process_row) = process_row {
+        deterministic
+            .record_recurrent_state_update(process_row)
+            .map_err(py_value_error)?;
+        deterministic
+            .record_processed_row(process_row)
+            .map_err(py_value_error)?;
+    }
     if let Some(profile) = profile.as_deref_mut() {
         profile.state_update_ns += state_store_ns + start.elapsed_ns();
     }
@@ -635,18 +813,55 @@ pub(super) fn predict_review_inputs_cpu(
     lightning: bool,
     mut profile: Option<&mut RuntimeProfile>,
 ) -> PyResult<Vec<f64>> {
+    rnn.require_v1_model("V1 CPU predict_many transport")?;
     if batch_size < 1 {
         return Err(py_value_error("batch_size must be at least 1"));
     }
     validate_num_threads(num_threads)?;
     rnn.materialize_flat_cpu_state().map_err(py_value_error)?;
-    if lightning && profile.is_none() && predict_many_lightning_parallel_batches_enabled() {
-        return predict_reviews_with_state_parallel_batches(
+    let model_weights = rnn.v1_weights().map_err(py_value_error)?;
+    if lightning
+        && profile.is_none()
+        && fast_direct_sequential_features_eligible(deterministic, inputs, batch_size, num_threads)
+    {
+        return predict_direct_reviews_sequential(
             rnn,
+            model_weights,
             deterministic,
             inputs,
             batch_size,
             num_threads,
+            PredictManyForwardMode::Lightning,
+            None,
+        );
+    }
+    if lightning && profile.is_none() && predict_many_lightning_parallel_batches_enabled() {
+        return predict_reviews_with_state_parallel_batches(
+            rnn,
+            model_weights,
+            deterministic,
+            inputs,
+            batch_size,
+            num_threads,
+        );
+    }
+    if !lightning
+        && profile.is_none()
+        && !inputs.is_empty()
+        && std::env::var("RWKV_SRS_V1_ORACLE_DIRECT_FEATURES").map_or(true, |value| value != "0")
+        && inputs.iter().all(|input| {
+            deterministic.can_batch_predict_ids(FeatureState::normalized_review_ids(input))
+        })
+    {
+        return predict_direct_reviews_sequential(
+            rnn,
+            model_weights,
+            deterministic,
+            inputs,
+            batch_size,
+            num_threads,
+            PredictManyForwardMode::Oracle,
+            None,
         );
     }
     if let Some(profile) = profile.as_deref_mut() {
@@ -683,6 +898,7 @@ pub(super) fn predict_review_inputs_cpu(
             if batch_rows.len() >= batch_size {
                 flush_predict_batch(
                     rnn,
+                    model_weights,
                     deterministic,
                     &mut batch_rows,
                     &mut batch_ids,
@@ -709,6 +925,7 @@ pub(super) fn predict_review_inputs_cpu(
             }
             flush_predict_batch(
                 rnn,
+                model_weights,
                 deterministic,
                 &mut batch_rows,
                 &mut batch_ids,
@@ -720,6 +937,7 @@ pub(super) fn predict_review_inputs_cpu(
             )?;
             let probability = predict_prepared_row_probability(
                 rnn,
+                model_weights,
                 deterministic,
                 &predict_row,
                 ids,
@@ -733,6 +951,7 @@ pub(super) fn predict_review_inputs_cpu(
 
     flush_predict_batch(
         rnn,
+        model_weights,
         deterministic,
         &mut batch_rows,
         &mut batch_ids,
@@ -758,6 +977,7 @@ pub(super) fn predict_review_inputs_cpu_fast_caller_profiled(
     input_parse_ns: u128,
     scope_validation_ns: u128,
 ) -> PyResult<(Vec<f64>, FastPredictCallerProfile)> {
+    rnn.require_v1_model("CPU Fast predict_many profiling")?;
     if batch_size < 1 {
         return Err(py_value_error("batch_size must be at least 1"));
     }
@@ -773,8 +993,42 @@ pub(super) fn predict_review_inputs_cpu_fast_caller_profiled(
 
     let materialization_start = Instant::now();
     rnn.materialize_flat_cpu_state().map_err(py_value_error)?;
+    let model_weights = rnn.v1_weights().map_err(py_value_error)?;
     profile.flat_state_materialization_ns = materialization_start.elapsed().as_nanos();
 
+    if fast_direct_sequential_features_eligible(deterministic, inputs, batch_size, num_threads) {
+        profile.execution_path = "sequential_fallback";
+        profile.direct_feature_rows = inputs.len();
+        let probabilities = predict_direct_reviews_sequential(
+            rnn,
+            model_weights,
+            deterministic,
+            inputs,
+            batch_size,
+            num_threads,
+            PredictManyForwardMode::Lightning,
+            Some(&mut profile),
+        )?;
+        profile.total_ns = total_start.elapsed().as_nanos() + input_parse_ns + scope_validation_ns;
+        return Ok((probabilities, profile));
+    }
+    let direct_start = Instant::now();
+    if fast_direct_features_eligible(deterministic, inputs, batch_size, num_threads) {
+        profile.prepare_predict_ns = direct_start.elapsed().as_nanos();
+        profile.execution_path = "parallel_batches";
+        profile.direct_feature_rows = inputs.len();
+        let probabilities = predict_direct_batches_lightning(
+            rnn,
+            model_weights,
+            deterministic,
+            inputs,
+            batch_size,
+            num_threads,
+            Some(&mut profile),
+        )?;
+        profile.total_ns = total_start.elapsed().as_nanos() + input_parse_ns + scope_validation_ns;
+        return Ok((probabilities, profile));
+    }
     let prepare_start = Instant::now();
     let mut prepared_rows = Vec::with_capacity(inputs.len());
     let mut prepared_ids = Vec::with_capacity(inputs.len());
@@ -806,6 +1060,7 @@ pub(super) fn predict_review_inputs_cpu_fast_caller_profiled(
         let prediction_start = Instant::now();
         let probabilities = predict_prepared_reviews_with_state_sequential(
             rnn,
+            model_weights,
             deterministic,
             prepared_rows,
             prepared_ids,
@@ -832,6 +1087,7 @@ pub(super) fn predict_review_inputs_cpu_fast_caller_profiled(
                 let mut batch_profile = FastPredictBatchStageProfile::default();
                 let probabilities = predict_prepared_batch_lightning_staged(
                     rnn_ref,
+                    model_weights,
                     deterministic_ref,
                     &prepared_rows[start..end],
                     &prepared_ids[start..end],
@@ -860,6 +1116,7 @@ pub(super) fn predict_reviews_gpu_with_state(
     batch_size: usize,
     num_threads: Option<usize>,
 ) -> PyResult<Vec<f64>> {
+    rnn.require_v1_model("GPU predict_many")?;
     let mut inputs = Vec::new();
     let mut input_parse_ns = 0u128;
     for review in reviews.iter()? {
@@ -873,15 +1130,19 @@ pub(super) fn predict_reviews_gpu_with_state(
         input_parse_ns += start.elapsed().as_nanos();
         inputs.push(input);
     }
-    predict_review_inputs_gpu(
-        rnn,
-        deterministic,
-        loaded_scope,
-        &inputs,
-        batch_size,
-        num_threads,
-        input_parse_ns,
-    )
+    // Python objects have been parsed into owned native inputs. Match the
+    // immutable PredictionBatch route's GIL-free preparation/GPU wait.
+    reviews.py().allow_threads(|| {
+        predict_review_inputs_gpu(
+            rnn,
+            deterministic,
+            loaded_scope,
+            &inputs,
+            batch_size,
+            num_threads,
+            input_parse_ns,
+        )
+    })
 }
 
 /// Predict native review inputs through the same GPU implementation used by
@@ -896,6 +1157,8 @@ pub(super) fn predict_review_inputs_gpu(
     num_threads: Option<usize>,
     input_parse_ns: u128,
 ) -> PyResult<Vec<f64>> {
+    rnn.require_v1_model("GPU predict_many")?;
+    let model_weights = rnn.v1_weights_handle().map_err(py_value_error)?;
     if batch_size < 1 {
         return Err(py_value_error("batch_size must be at least 1"));
     }
@@ -904,6 +1167,7 @@ pub(super) fn predict_review_inputs_gpu(
     if std::env::var("RWKV_SRS_GPU_PARALLEL_FEATURES").as_deref() != Ok("0") {
         return predict_review_inputs_gpu_parallel_features(
             rnn,
+            &model_weights,
             deterministic,
             loaded_scope,
             inputs,
@@ -946,6 +1210,7 @@ pub(super) fn predict_review_inputs_gpu(
             let mut profile = None;
             probabilities.push(predict_prepared_row_probability(
                 rnn,
+                &model_weights,
                 deterministic,
                 &row,
                 ids,
@@ -967,6 +1232,7 @@ pub(super) fn predict_review_inputs_gpu(
 
 fn predict_review_inputs_gpu_parallel_features(
     rnn: &mut NativeRnn,
+    model_weights: &SrsRwkvRnnWeights,
     deterministic: &mut FeatureState,
     loaded_scope: Option<&super::checkpoint_bin::CheckpointScope>,
     review_inputs: &[ReviewInput],
@@ -979,6 +1245,7 @@ fn predict_review_inputs_gpu_parallel_features(
     {
         return predict_review_inputs_gpu_parallel_features_pipelined(
             rnn,
+            model_weights,
             deterministic,
             loaded_scope,
             review_inputs,
@@ -1007,6 +1274,7 @@ fn predict_review_inputs_gpu_parallel_features(
         if inputs.len() == batch_size {
             consume_gpu_input_chunk(
                 rnn,
+                model_weights,
                 deterministic,
                 &mut inputs,
                 &mut batch_features,
@@ -1021,6 +1289,7 @@ fn predict_review_inputs_gpu_parallel_features(
     }
     consume_gpu_input_chunk(
         rnn,
+        model_weights,
         deterministic,
         &mut inputs,
         &mut batch_features,
@@ -1044,6 +1313,7 @@ fn predict_review_inputs_gpu_parallel_features(
 #[allow(clippy::too_many_arguments)]
 fn predict_review_inputs_gpu_parallel_features_pipelined(
     rnn: &mut NativeRnn,
+    model_weights: &SrsRwkvRnnWeights,
     deterministic: &mut FeatureState,
     loaded_scope: Option<&super::checkpoint_bin::CheckpointScope>,
     review_inputs: &[ReviewInput],
@@ -1059,7 +1329,8 @@ fn predict_review_inputs_gpu_parallel_features_pipelined(
     }
     let scope_validation_ns = scope_validation_start.elapsed().as_nanos();
 
-    rnn.begin_gpu_prediction_pipeline().map_err(py_gpu_error)?;
+    rnn.begin_gpu_prediction_pipeline(review_inputs)
+        .map_err(py_gpu_error)?;
     let pipeline_start = Instant::now();
     let mut feature_build_ns = 0u128;
     let mut fallback_rows = 0u64;
@@ -1076,6 +1347,7 @@ fn predict_review_inputs_gpu_parallel_features_pipelined(
             if inputs.len() == batch_size {
                 consume_gpu_input_chunk_pipelined(
                     rnn,
+                    model_weights,
                     deterministic,
                     &mut inputs,
                     &mut batch_features,
@@ -1092,6 +1364,7 @@ fn predict_review_inputs_gpu_parallel_features_pipelined(
         }
         consume_gpu_input_chunk_pipelined(
             rnn,
+            model_weights,
             deterministic,
             &mut inputs,
             &mut batch_features,
@@ -1127,9 +1400,145 @@ fn predict_review_inputs_gpu_parallel_features_pipelined(
     result
 }
 
+enum PreparedGpuInputChunk {
+    Rows(Vec<Option<(Vec<f32>, ReviewIds)>>),
+    Flat {
+        features: Vec<f32>,
+        ids: Vec<Option<ReviewIds>>,
+    },
+}
+
+impl PreparedGpuInputChunk {
+    fn flat_batch(&self) -> Option<(&[f32], Vec<ReviewIds>)> {
+        match self {
+            Self::Flat { features, ids } if ids.iter().all(Option::is_some) => {
+                Some((features, ids.iter().copied().flatten().collect()))
+            }
+            _ => None,
+        }
+    }
+
+    fn into_rows(self) -> Vec<Option<(Vec<f32>, ReviewIds)>> {
+        match self {
+            Self::Rows(rows) => rows,
+            Self::Flat { features, ids } => features
+                .chunks_exact(FEATURE_DIM)
+                .zip(ids)
+                .map(|(features, ids)| ids.map(|ids| (features.to_vec(), ids)))
+                .collect(),
+        }
+    }
+}
+
+fn prepare_gpu_input_chunk(
+    deterministic: &FeatureState,
+    inputs: &[ReviewInput],
+    flat_allowed: bool,
+    num_threads: Option<usize>,
+    prediction_math: Option<super::gpu::PredictionMath>,
+) -> PyResult<PreparedGpuInputChunk> {
+    let parallel = inputs.len() >= 256 && num_threads != Some(1);
+    if flat_allowed
+        && std::env::var("RWKV_SRS_V1_GPU_FLAT_FEATURES").map_or(true, |value| value != "0")
+    {
+        let count = inputs
+            .len()
+            .checked_mul(FEATURE_DIM)
+            .ok_or_else(|| py_value_error("GPU feature count overflow"))?;
+        let mut features = vec![0.0; count];
+        let append_day = match prediction_math {
+            Some(math) => math == super::gpu::PredictionMath::Fp16,
+            None => match std::env::var("RWKV_SRS_GPU_APPEND_DAY_ENCODING") {
+                Err(std::env::VarError::NotPresent) => false,
+                Ok(value) if value.is_empty() || value == "default" || value == "0" => false,
+                Ok(value) if value == "1" => true,
+                Ok(value) => {
+                    return Err(py_value_error(format!(
+                        "RWKV_SRS_GPU_APPEND_DAY_ENCODING must be default, 0, or 1; got {value:?}"
+                    )))
+                }
+                Err(error) => {
+                    return Err(py_value_error(format!(
+                        "could not read RWKV_SRS_GPU_APPEND_DAY_ENCODING: {error}"
+                    )))
+                }
+            },
+        };
+        let common_day = match prediction_math {
+            Some(super::gpu::PredictionMath::Fp16) => deterministic.common_prediction_day(inputs),
+            Some(super::gpu::PredictionMath::Fp32) => None,
+            None => match std::env::var("RWKV_SRS_GPU_COMMON_DAY_ENCODING") {
+                Err(std::env::VarError::NotPresent) => None,
+                Ok(value) if value.is_empty() || value == "default" || value == "0" => None,
+                Ok(value) if value == "1" => deterministic.common_prediction_day(inputs),
+                Ok(value) => {
+                    return Err(py_value_error(format!(
+                        "RWKV_SRS_GPU_COMMON_DAY_ENCODING must be default, 0, or 1; got {value:?}"
+                    )))
+                }
+                Err(error) => {
+                    return Err(py_value_error(format!(
+                        "could not read RWKV_SRS_GPU_COMMON_DAY_ENCODING: {error}"
+                    )))
+                }
+            },
+        };
+        let prepare = |scratch: &mut Vec<f32>, (input, output): (&ReviewInput, &mut [f32])| {
+            let ids = if let Some(common) = &common_day {
+                deterministic.direct_predict_features_common_day_into(input, scratch, common)?
+            } else if append_day {
+                deterministic.direct_predict_features_append_day_into(input, scratch)?
+            } else {
+                deterministic.direct_predict_features_into(input, scratch)?
+            };
+            if ids.is_some() {
+                output.copy_from_slice(scratch);
+            }
+            Ok(ids)
+        };
+        let ids = if parallel {
+            with_rayon_threads(num_threads, || {
+                inputs
+                    .par_iter()
+                    .zip(features.par_chunks_mut(FEATURE_DIM))
+                    .with_min_len(32)
+                    .map_init(|| Vec::with_capacity(FEATURE_DIM), prepare)
+                    .collect::<std::result::Result<Vec<_>, String>>()
+                    .map_err(py_value_error)
+            })?
+        } else {
+            let mut scratch = Vec::with_capacity(FEATURE_DIM);
+            inputs
+                .iter()
+                .zip(features.chunks_mut(FEATURE_DIM))
+                .map(|row| prepare(&mut scratch, row))
+                .collect::<std::result::Result<Vec<_>, String>>()
+                .map_err(py_value_error)?
+        };
+        return Ok(PreparedGpuInputChunk::Flat { features, ids });
+    }
+    let rows = if parallel {
+        with_rayon_threads(num_threads, || {
+            inputs
+                .par_iter()
+                .map(|input| deterministic.direct_predict_features(input))
+                .collect::<std::result::Result<Vec<_>, String>>()
+                .map_err(py_value_error)
+        })?
+    } else {
+        inputs
+            .iter()
+            .map(|input| deterministic.direct_predict_features(input))
+            .collect::<std::result::Result<Vec<_>, String>>()
+            .map_err(py_value_error)?
+    };
+    Ok(PreparedGpuInputChunk::Rows(rows))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn consume_gpu_input_chunk_pipelined(
     rnn: &mut NativeRnn,
+    model_weights: &SrsRwkvRnnWeights,
     deterministic: &mut FeatureState,
     inputs: &mut Vec<ReviewInput>,
     batch_features: &mut Vec<Vec<f32>>,
@@ -1147,21 +1556,13 @@ fn consume_gpu_input_chunk_pipelined(
     }
     let feature_build_overlaps_gpu = !pending.is_empty();
     let start = Instant::now();
-    let direct_results = if inputs.len() >= 256 && num_threads != Some(1) {
-        with_rayon_threads(num_threads, || {
-            inputs
-                .par_iter()
-                .map(|input| deterministic.direct_predict_features(input))
-                .collect::<std::result::Result<Vec<_>, String>>()
-                .map_err(py_value_error)
-        })
-    } else {
-        inputs
-            .iter()
-            .map(|input| deterministic.direct_predict_features(input))
-            .collect::<std::result::Result<Vec<_>, String>>()
-            .map_err(py_value_error)
-    };
+    let direct_results = prepare_gpu_input_chunk(
+        deterministic,
+        inputs,
+        batch_features.is_empty(),
+        num_threads,
+        rnn.gpu_prediction_math,
+    );
     let direct_results = match direct_results {
         Ok(results) => results,
         Err(error) => {
@@ -1180,7 +1581,21 @@ fn consume_gpu_input_chunk_pipelined(
     if feature_build_overlaps_gpu {
         rnn.record_gpu_prediction_pipeline_overlap(elapsed_ns);
     }
-    for (input, direct) in inputs.drain(..).zip(direct_results) {
+    if batch_features.is_empty() {
+        if let Some((features, ids)) = direct_results.flat_batch() {
+            submit_gpu_prediction_pipeline_features(
+                rnn,
+                GpuPredictionFeatures::Flat(features),
+                &ids,
+                pending,
+                pending_bytes,
+                probabilities,
+            )?;
+            inputs.clear();
+            return Ok(());
+        }
+    }
+    for (input, direct) in inputs.drain(..).zip(direct_results.into_rows()) {
         if let Some((features, ids)) = direct {
             batch_features.push(features);
             batch_ids.push(ids);
@@ -1211,6 +1626,7 @@ fn consume_gpu_input_chunk_pipelined(
             let mut profile = None;
             probabilities.push(predict_prepared_row_probability(
                 rnn,
+                model_weights,
                 deterministic,
                 &row,
                 ids,
@@ -1231,12 +1647,33 @@ fn submit_gpu_prediction_pipeline_batch(
     pending_bytes: &mut u64,
     probabilities: &mut Vec<f64>,
 ) -> PyResult<()> {
-    if batch_features.is_empty() {
+    submit_gpu_prediction_pipeline_features(
+        rnn,
+        GpuPredictionFeatures::Rows(batch_features),
+        batch_ids,
+        pending,
+        pending_bytes,
+        probabilities,
+    )?;
+    batch_features.clear();
+    batch_ids.clear();
+    Ok(())
+}
+
+fn submit_gpu_prediction_pipeline_features(
+    rnn: &mut NativeRnn,
+    features: GpuPredictionFeatures<'_>,
+    ids: &[ReviewIds],
+    pending: &mut VecDeque<super::gpu::PendingGpuPrediction>,
+    pending_bytes: &mut u64,
+    probabilities: &mut Vec<f64>,
+) -> PyResult<()> {
+    if ids.is_empty() {
         return Ok(());
     }
     let submission_overlaps_gpu = !pending.is_empty();
     let submission_start = Instant::now();
-    let submission = rnn.submit_gpu_prediction(batch_features, batch_ids);
+    let submission = rnn.submit_gpu_prediction(features, ids);
     let submission_ns = submission_start.elapsed().as_nanos();
     if submission_overlaps_gpu {
         rnn.record_gpu_prediction_pipeline_overlap(submission_ns);
@@ -1246,14 +1683,12 @@ fn submit_gpu_prediction_pipeline_batch(
             *pending_bytes += submitted.transient_bytes();
             rnn.record_gpu_prediction_pipeline_high_water(*pending_bytes);
             pending.push_back(submitted);
-            batch_features.clear();
-            batch_ids.clear();
             if pending.len() == 2 {
                 collect_oldest_gpu_prediction(rnn, pending, pending_bytes, probabilities)?;
             }
             Ok(())
         }
-        Err(error) if is_gpu_out_of_memory(&error) && batch_features.len() > 1 => {
+        Err(error) if is_gpu_out_of_memory(&error) && features.len() > 1 => {
             // The failed chunk was not submitted: resource-allocation errors
             // are captured before queue submission. Drain older work before
             // invoking the existing recursive splitter so only one adaptive
@@ -1261,9 +1696,7 @@ fn submit_gpu_prediction_pipeline_batch(
             drain_gpu_prediction_pipeline(rnn, pending, pending_bytes, probabilities)?;
             rnn.record_gpu_prediction_pipeline_fallback();
             rnn.recover_gpu_prediction_oom().map_err(py_gpu_error)?;
-            predict_gpu_adaptive(rnn, batch_features, batch_ids, probabilities)?;
-            batch_features.clear();
-            batch_ids.clear();
+            predict_gpu_adaptive(rnn, features, ids, probabilities)?;
             Ok(())
         }
         Err(error) => {
@@ -1339,6 +1772,7 @@ fn discard_gpu_prediction_pipeline(
 #[allow(clippy::too_many_arguments)]
 fn consume_gpu_input_chunk(
     rnn: &mut NativeRnn,
+    model_weights: &SrsRwkvRnnWeights,
     deterministic: &mut FeatureState,
     inputs: &mut Vec<ReviewInput>,
     batch_features: &mut Vec<Vec<f32>>,
@@ -1353,23 +1787,27 @@ fn consume_gpu_input_chunk(
         return Ok(());
     }
     let start = Instant::now();
-    let direct_results = if inputs.len() >= 256 && num_threads != Some(1) {
-        with_rayon_threads(num_threads, || {
-            inputs
-                .par_iter()
-                .map(|input| deterministic.direct_predict_features(input))
-                .collect::<std::result::Result<Vec<_>, String>>()
-                .map_err(py_value_error)
-        })?
-    } else {
-        inputs
-            .iter()
-            .map(|input| deterministic.direct_predict_features(input))
-            .collect::<std::result::Result<Vec<_>, String>>()
-            .map_err(py_value_error)?
-    };
+    let direct_results = prepare_gpu_input_chunk(
+        deterministic,
+        inputs,
+        batch_features.is_empty(),
+        num_threads,
+        rnn.gpu_prediction_math,
+    )?;
     *feature_build_ns += start.elapsed().as_nanos();
-    for (input, direct) in inputs.drain(..).zip(direct_results) {
+    if batch_features.is_empty() {
+        if let Some((features, ids)) = direct_results.flat_batch() {
+            predict_gpu_adaptive(
+                rnn,
+                GpuPredictionFeatures::Flat(features),
+                &ids,
+                probabilities,
+            )?;
+            inputs.clear();
+            return Ok(());
+        }
+    }
+    for (input, direct) in inputs.drain(..).zip(direct_results.into_rows()) {
         if let Some((features, ids)) = direct {
             batch_features.push(features);
             batch_ids.push(ids);
@@ -1384,6 +1822,7 @@ fn consume_gpu_input_chunk(
             let mut profile = None;
             probabilities.push(predict_prepared_row_probability(
                 rnn,
+                model_weights,
                 deterministic,
                 &row,
                 ids,
@@ -1400,6 +1839,30 @@ pub(super) fn require_loaded_scope(
     scope: &super::checkpoint_bin::CheckpointScope,
     input: &ReviewInput,
 ) -> PyResult<()> {
+    if input.exact.is_some() {
+        let mut unavailable = Vec::new();
+        if !scope.card_ids.contains(&input.card_id) {
+            unavailable.push(format!("card_id={}", input.card_id));
+        }
+        for (field, identity, available) in [
+            ("note_id", input.note_id, &scope.note_ids),
+            ("deck_id", input.deck_id, &scope.deck_ids),
+            ("preset_id", input.preset_id, &scope.preset_ids),
+        ] {
+            if let crate::state::MaybeId::Present(identity) = identity {
+                if !available.contains(&identity) {
+                    unavailable.push(format!("{field}={identity}"));
+                }
+            }
+        }
+        if unavailable.is_empty() {
+            return Ok(());
+        }
+        return Err(py_value_error(format!(
+            "Review identity is outside the selectively loaded checkpoint scope: {}. Reload the checkpoint with this card included or omit cards= to load the full state.",
+            unavailable.join(", ")
+        )));
+    }
     let (card_id, note_id, deck_id, preset_id) = FeatureState::normalized_review_ids(input);
     let mut unavailable = Vec::new();
     for (field, identity, available) in [
@@ -1430,7 +1893,12 @@ fn flush_gpu_batch(
     if batch_features.is_empty() {
         return Ok(());
     }
-    predict_gpu_adaptive(rnn, batch_features, batch_ids, probabilities)?;
+    predict_gpu_adaptive(
+        rnn,
+        GpuPredictionFeatures::Rows(batch_features),
+        batch_ids,
+        probabilities,
+    )?;
     batch_features.clear();
     batch_ids.clear();
     Ok(())
@@ -1438,7 +1906,7 @@ fn flush_gpu_batch(
 
 fn predict_gpu_adaptive(
     rnn: &mut NativeRnn,
-    features: &[Vec<f32>],
+    features: GpuPredictionFeatures<'_>,
     ids: &[ReviewIds],
     probabilities: &mut Vec<f64>,
 ) -> PyResult<()> {
@@ -1457,20 +1925,33 @@ fn predict_gpu_adaptive(
         Err(error) if is_gpu_out_of_memory(&error) && features.len() > 1 => {
             rnn.recover_gpu_prediction_oom().map_err(py_gpu_error)?;
             let midpoint = features.len() / 2;
-            predict_gpu_adaptive(rnn, &features[..midpoint], &ids[..midpoint], probabilities)?;
-            predict_gpu_adaptive(rnn, &features[midpoint..], &ids[midpoint..], probabilities)
+            let (left, right) = features.split_at(midpoint);
+            predict_gpu_adaptive(rnn, left, &ids[..midpoint], probabilities)?;
+            predict_gpu_adaptive(rnn, right, &ids[midpoint..], probabilities)
         }
         Err(error) => Err(py_gpu_error(error)),
     }
 }
 
 fn predict_reviews_with_state_parallel_batches(
-    rnn: &mut NativeRnn,
+    rnn: &NativeRnn,
+    model_weights: &SrsRwkvRnnWeights,
     deterministic: &mut FeatureState,
     inputs: &[ReviewInput],
     batch_size: usize,
     num_threads: Option<usize>,
 ) -> PyResult<Vec<f64>> {
+    if fast_direct_features_eligible(deterministic, inputs, batch_size, num_threads) {
+        return predict_direct_batches_lightning(
+            rnn,
+            model_weights,
+            deterministic,
+            inputs,
+            batch_size,
+            num_threads,
+            None,
+        );
+    }
     let mut prepared_rows = Vec::new();
     let mut prepared_ids = Vec::new();
     let mut all_batchable = true;
@@ -1494,6 +1975,7 @@ fn predict_reviews_with_state_parallel_batches(
     {
         return predict_prepared_reviews_with_state_sequential(
             rnn,
+            model_weights,
             deterministic,
             prepared_rows,
             prepared_ids,
@@ -1514,6 +1996,7 @@ fn predict_reviews_with_state_parallel_batches(
             .map(|&(start, end)| {
                 predict_prepared_batch_lightning(
                     rnn_ref,
+                    model_weights,
                     deterministic_ref,
                     &prepared_rows[start..end],
                     &prepared_ids[start..end],
@@ -1527,132 +2010,256 @@ fn predict_reviews_with_state_parallel_batches(
 
 fn predict_prepared_batch_lightning(
     rnn: &NativeRnn,
+    model_weights: &SrsRwkvRnnWeights,
     deterministic: &FeatureState,
     batch_rows: &[PreparedRow],
     batch_ids: &[ReviewIds],
 ) -> PyResult<Vec<f64>> {
-    let predict_features = deterministic
+    let features = deterministic
         .feature_vectors(batch_rows)
         .map_err(py_value_error)?;
-    let predict_features =
-        tensor_from_2d(predict_features, "predict_features").map_err(py_value_error)?;
-    let predict_p_logits = if predict_many_lightning_modulewise_state_pack_enabled() {
-        with_fast_layer_norm(batch_rows.len() > 1, || {
-            srs_review_predict_forward_lightning_modulewise(
-                &rnn.weights,
-                &predict_features,
-                |module_index| rnn.batch_module_state_inputs(batch_ids, module_index, true),
-            )
-        })
-        .map_err(py_value_error)?
-    } else {
-        let state_inputs = rnn
-            .batch_state_inputs(batch_ids, true, None)
-            .map_err(py_value_error)?;
-        with_fast_layer_norm(batch_rows.len() > 1, || {
-            srs_review_predict_forward_lightning_profiled(
-                &rnn.weights,
-                &predict_features,
-                Some(state_inputs.0.as_slice()),
-                Some(state_inputs.1.as_slice()),
-                Some(state_inputs.2.as_slice()),
-                None,
-            )
-        })
-        .map_err(py_value_error)?
-    };
-    let probabilities = probabilities_from_logits(&predict_p_logits).map_err(py_value_error)?;
-    if probabilities.len() != batch_rows.len() {
-        return Err(py_value_error(format!(
-            "batched predict returned {} probabilities for {} rows",
-            probabilities.len(),
-            batch_rows.len()
-        )));
-    }
-    Ok(probabilities)
+    let features = tensor_from_2d(features, "predict_features").map_err(py_value_error)?;
+    predict_feature_batch_lightning(rnn, model_weights, &features, batch_ids, None)
 }
 
 fn predict_prepared_batch_lightning_staged(
     rnn: &NativeRnn,
+    model_weights: &SrsRwkvRnnWeights,
     deterministic: &FeatureState,
     batch_rows: &[PreparedRow],
     batch_ids: &[ReviewIds],
     profile: &mut FastPredictBatchStageProfile,
 ) -> PyResult<Vec<f64>> {
-    // This diagnostic mirrors `predict_prepared_batch_lightning` while adding
-    // timers. Keeping it separate leaves the production hot loop free of
-    // profiling branches; the Python parity test requires bit-exact output
-    // from both implementations so future Fast-path changes cannot silently
-    // leave this benchmark on different arithmetic.
-    let feature_start = Instant::now();
-    let predict_features = deterministic
+    let start = Instant::now();
+    let features = deterministic
         .feature_vectors(batch_rows)
         .map_err(py_value_error)?;
-    let predict_features =
-        tensor_from_2d(predict_features, "predict_features").map_err(py_value_error)?;
-    profile.feature_preparation_ns = feature_start.elapsed().as_nanos();
+    let features = tensor_from_2d(features, "predict_features").map_err(py_value_error)?;
+    profile.feature_preparation_ns = start.elapsed().as_nanos();
+    predict_feature_batch_lightning(rnn, model_weights, &features, batch_ids, Some(profile))
+}
 
-    let predict_p_logits = if predict_many_lightning_modulewise_state_pack_enabled() {
-        let forward_start = Instant::now();
-        let mut state_lookup_packing_ns = 0u128;
-        let logits = with_fast_layer_norm(batch_rows.len() > 1, || {
-            srs_review_predict_forward_lightning_modulewise(
-                &rnn.weights,
-                &predict_features,
-                |module_index| {
-                    let state_start = Instant::now();
-                    let state = rnn.batch_module_state_inputs(batch_ids, module_index, true);
-                    state_lookup_packing_ns += state_start.elapsed().as_nanos();
-                    state
-                },
-            )
+/// Shared neural consumer for prepared and typed features, with optional
+/// batch-level timing. No per-row/kernel instrumentation is added.
+fn predict_feature_batch_lightning(
+    rnn: &NativeRnn,
+    model_weights: &SrsRwkvRnnWeights,
+    features: &Tensor,
+    ids: &[ReviewIds],
+    mut profile: Option<&mut FastPredictBatchStageProfile>,
+) -> PyResult<Vec<f64>> {
+    let profiled = profile.is_some();
+    let logits = if predict_many_lightning_modulewise_state_pack_enabled() {
+        let start = ProfileTimer::start(profiled);
+        let mut packing_ns = 0;
+        let logits = with_fast_layer_norm(ids.len() > 1, || {
+            srs_review_predict_forward_lightning_modulewise(model_weights, features, |module| {
+                let state_start = ProfileTimer::start(profiled);
+                let state = rnn.batch_module_state_inputs(ids, module, true);
+                packing_ns += state_start.elapsed_ns();
+                state
+            })
         })
         .map_err(py_value_error)?;
-        profile.model_forward_inclusive_ns = forward_start.elapsed().as_nanos();
-        profile.state_lookup_packing_ns = state_lookup_packing_ns;
-        profile.model_forward_ns = profile
-            .model_forward_inclusive_ns
-            .saturating_sub(state_lookup_packing_ns);
+        if let Some(profile) = profile.as_deref_mut() {
+            profile.model_forward_inclusive_ns = start.elapsed_ns();
+            profile.state_lookup_packing_ns = packing_ns;
+            profile.model_forward_ns = profile
+                .model_forward_inclusive_ns
+                .saturating_sub(packing_ns);
+        }
         logits
     } else {
-        let state_start = Instant::now();
-        let state_inputs = rnn
-            .batch_state_inputs(batch_ids, true, None)
+        let start = ProfileTimer::start(profiled);
+        let state = rnn
+            .batch_state_inputs(ids, true, None, true)
             .map_err(py_value_error)?;
-        profile.state_lookup_packing_ns = state_start.elapsed().as_nanos();
-
-        let forward_start = Instant::now();
-        let logits = with_fast_layer_norm(batch_rows.len() > 1, || {
+        if let Some(profile) = profile.as_deref_mut() {
+            profile.state_lookup_packing_ns = start.elapsed_ns();
+        }
+        let start = ProfileTimer::start(profiled);
+        let logits = with_fast_layer_norm(ids.len() > 1, || {
             srs_review_predict_forward_lightning_profiled(
-                &rnn.weights,
-                &predict_features,
-                Some(state_inputs.0.as_slice()),
-                Some(state_inputs.1.as_slice()),
-                Some(state_inputs.2.as_slice()),
+                model_weights,
+                features,
+                Some(&state.0),
+                Some(&state.1),
+                Some(&state.2),
                 None,
             )
         })
         .map_err(py_value_error)?;
-        profile.model_forward_inclusive_ns = forward_start.elapsed().as_nanos();
-        profile.model_forward_ns = profile.model_forward_inclusive_ns;
+        if let Some(profile) = profile.as_deref_mut() {
+            profile.model_forward_inclusive_ns = start.elapsed_ns();
+            profile.model_forward_ns = profile.model_forward_inclusive_ns;
+        }
         logits
     };
-
-    let result_start = Instant::now();
-    let probabilities = probabilities_from_logits(&predict_p_logits).map_err(py_value_error)?;
-    profile.result_construction_ns = result_start.elapsed().as_nanos();
-    if probabilities.len() != batch_rows.len() {
+    let start = ProfileTimer::start(profiled);
+    let probabilities = probabilities_from_logits(&logits).map_err(py_value_error)?;
+    if let Some(profile) = profile {
+        profile.result_construction_ns = start.elapsed_ns();
+    }
+    if probabilities.len() != ids.len() {
         return Err(py_value_error(format!(
             "batched predict returned {} probabilities for {} rows",
             probabilities.len(),
-            batch_rows.len()
+            ids.len(),
         )));
     }
     Ok(probabilities)
 }
 
+fn fast_direct_features_eligible(
+    deterministic: &FeatureState,
+    inputs: &[ReviewInput],
+    batch_size: usize,
+    num_threads: Option<usize>,
+) -> bool {
+    inputs.len() >= PREDICT_MANY_LIGHTNING_PARALLEL_MIN_ROWS
+        && inputs.len() > batch_size
+        && num_threads != Some(1)
+        && predict_many_lightning_parallel_batches_enabled()
+        && std::env::var("RWKV_SRS_V1_FAST_DIRECT_FEATURES").map_or(true, |value| value != "0")
+        && inputs.iter().all(|input| {
+            deterministic.can_batch_predict_ids(FeatureState::normalized_review_ids(input))
+        })
+}
+
+fn fast_direct_sequential_features_eligible(
+    deterministic: &FeatureState,
+    inputs: &[ReviewInput],
+    batch_size: usize,
+    num_threads: Option<usize>,
+) -> bool {
+    !inputs.is_empty()
+        && (inputs.len() < PREDICT_MANY_LIGHTNING_PARALLEL_MIN_ROWS
+            || inputs.len() <= batch_size
+            || num_threads == Some(1)
+            || !predict_many_lightning_parallel_batches_enabled())
+        && std::env::var("RWKV_SRS_V1_FAST_DIRECT_FEATURES").map_or(true, |value| value != "0")
+        && inputs.iter().all(|input| {
+            deterministic.can_batch_predict_ids(FeatureState::normalized_review_ids(input))
+        })
+}
+
+/// Typed preparation for the existing sequential tensor consumer. Keep the
+/// requested Oracle/normal or explicit-Fast forward and its state policy; in
+/// particular, never substitute the parallel Fast modulewise packer.
+fn predict_direct_reviews_sequential(
+    rnn: &NativeRnn,
+    weights: &SrsRwkvRnnWeights,
+    deterministic: &FeatureState,
+    inputs: &[ReviewInput],
+    batch_size: usize,
+    num_threads: Option<usize>,
+    forward_mode: PredictManyForwardMode,
+    mut profile: Option<&mut FastPredictCallerProfile>,
+) -> PyResult<Vec<f64>> {
+    let profiled = profile.is_some();
+    let mut output = Vec::with_capacity(inputs.len());
+    for inputs in inputs.chunks(batch_size) {
+        let start = ProfileTimer::start(profiled);
+        let mut features = Vec::with_capacity(inputs.len());
+        let mut ids = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let (row, identity) = deterministic
+                .direct_predict_features(input)
+                .map_err(py_value_error)?
+                .ok_or_else(|| py_value_error("typed prediction lost validated state"))?;
+            features.push(row);
+            ids.push(identity);
+        }
+        let features = tensor_from_2d(features, "predict_features").map_err(py_value_error)?;
+        if let Some(profile) = profile.as_deref_mut() {
+            profile.prepare_predict_ns += start.elapsed_ns();
+        }
+        let start = ProfileTimer::start(profiled);
+        append_predict_feature_batch(
+            rnn,
+            weights,
+            &features,
+            &ids,
+            &mut output,
+            true,
+            forward_mode,
+            num_threads,
+            &mut None,
+        )?;
+        if let Some(profile) = profile.as_deref_mut() {
+            profile.prediction_wall_ns += start.elapsed_ns();
+        }
+    }
+    Ok(output)
+}
+
+/// V5o-style typed preparation without string-keyed intermediate rows.
+/// Keep preparation on the caller: interleaving allocation/trigonometry with
+/// neural workers regressed large scans in the same-build placement experiment.
+/// Unseen identities retain the original whole-call sequential fallback.
+fn predict_direct_batches_lightning(
+    rnn: &NativeRnn,
+    weights: &SrsRwkvRnnWeights,
+    deterministic: &FeatureState,
+    inputs: &[ReviewInput],
+    batch_size: usize,
+    num_threads: Option<usize>,
+    mut profile: Option<&mut FastPredictCallerProfile>,
+) -> PyResult<Vec<f64>> {
+    let profiled = profile.is_some();
+    let preparation_start = ProfileTimer::start(profiled);
+    let mut features = Vec::with_capacity(inputs.len());
+    let mut ids = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let (row, identity) = deterministic
+            .direct_predict_features(input)
+            .map_err(py_value_error)?
+            .ok_or_else(|| py_value_error("typed Fast prediction lost validated state"))?;
+        features.push(row);
+        ids.push(identity);
+    }
+    let features = tensor_from_2d(features, "predict_features").map_err(py_value_error)?;
+    if let Some(profile) = profile.as_deref_mut() {
+        profile.prepare_predict_ns += preparation_start.elapsed_ns();
+    }
+    let start = ProfileTimer::start(profiled);
+    let batches = with_rayon_threads(num_threads, || {
+        ids.par_chunks(batch_size)
+            .enumerate()
+            .map(|(index, ids)| {
+                let mut stage = FastPredictBatchStageProfile::default();
+                let start = ProfileTimer::start(profiled);
+                let features = features
+                    .narrow(0, index * batch_size, ids.len())
+                    .map_err(py_value_error)?;
+                stage.feature_preparation_ns = start.elapsed_ns();
+                let probabilities = predict_feature_batch_lightning(
+                    rnn,
+                    weights,
+                    &features,
+                    ids,
+                    if profiled { Some(&mut stage) } else { None },
+                )?;
+                Ok((ids.len(), probabilities, stage))
+            })
+            .collect::<PyResult<Vec<_>>>()
+    })?;
+    if let Some(profile) = profile.as_deref_mut() {
+        profile.prediction_wall_ns = start.elapsed_ns();
+    }
+    let mut output = Vec::with_capacity(inputs.len());
+    for (rows, probabilities, stage) in batches {
+        if let Some(profile) = profile.as_deref_mut() {
+            profile.record_batch(rows, &stage);
+        }
+        output.extend(probabilities);
+    }
+    Ok(output)
+}
+
 fn predict_prepared_reviews_with_state_sequential(
-    rnn: &mut NativeRnn,
+    rnn: &NativeRnn,
+    model_weights: &SrsRwkvRnnWeights,
     deterministic: &mut FeatureState,
     prepared_rows: Vec<PreparedRow>,
     prepared_ids: Vec<ReviewIds>,
@@ -1673,6 +2280,7 @@ fn predict_prepared_reviews_with_state_sequential(
             if batch_rows.len() >= batch_size {
                 flush_predict_batch(
                     rnn,
+                    model_weights,
                     deterministic,
                     &mut batch_rows,
                     &mut batch_ids,
@@ -1686,6 +2294,7 @@ fn predict_prepared_reviews_with_state_sequential(
         } else {
             flush_predict_batch(
                 rnn,
+                model_weights,
                 deterministic,
                 &mut batch_rows,
                 &mut batch_ids,
@@ -1697,6 +2306,7 @@ fn predict_prepared_reviews_with_state_sequential(
             )?;
             prediction_probabilities.push(predict_prepared_row_probability(
                 rnn,
+                model_weights,
                 deterministic,
                 &predict_row,
                 ids,
@@ -1708,6 +2318,7 @@ fn predict_prepared_reviews_with_state_sequential(
     }
     flush_predict_batch(
         rnn,
+        model_weights,
         deterministic,
         &mut batch_rows,
         &mut batch_ids,
@@ -1726,14 +2337,36 @@ pub(super) fn predict_probability_with_state(
     review: &Bound<'_, PyMapping>,
     num_threads: Option<usize>,
 ) -> PyResult<f64> {
+    rnn.require_v1_model("V1 scalar prediction")?;
     validate_num_threads(num_threads)?;
     rnn.materialize_flat_cpu_state().map_err(py_value_error)?;
+    let model_weights = rnn.v1_weights().map_err(py_value_error)?;
     let input = review_from_mapping(review, false)?;
+    // Mature observations need neither string-keyed rows nor transient RNG
+    // draws. Unseen/partially initialized identities retain the scalar path.
+    // Both preparations feed exactly the same neural consumer below.
+    if std::env::var("RWKV_SRS_V1_SCALAR_DIRECT_FEATURES").map_or(true, |value| value != "0") {
+        if let Some((features, ids)) = deterministic
+            .direct_predict_features(&input)
+            .map_err(py_value_error)?
+        {
+            return predict_feature_row_probability(
+                rnn,
+                model_weights,
+                features,
+                ids,
+                PredictManyForwardMode::Oracle,
+                num_threads,
+                &mut None,
+            );
+        }
+    }
     let predict_row = deterministic.prepare_predict_row(&input);
     let ids = review_ids_from_prepared(&predict_row).map_err(py_value_error)?;
     let mut profile = None;
     predict_prepared_row_probability(
         rnn,
+        model_weights,
         deterministic,
         &predict_row,
         ids,
@@ -1772,7 +2405,8 @@ pub(super) fn probabilities_from_logits(logits: &Tensor) -> Result<Vec<f64>> {
 }
 
 fn flush_predict_batch(
-    rnn: &mut NativeRnn,
+    rnn: &NativeRnn,
+    model_weights: &SrsRwkvRnnWeights,
     deterministic: &FeatureState,
     batch_rows: &mut Vec<PreparedRow>,
     batch_ids: &mut Vec<ReviewIds>,
@@ -1810,7 +2444,72 @@ fn flush_predict_batch(
         profile.materialization.feature_tensor_values += predict_feature_values;
     }
 
-    let state_inputs = if forward_mode.requires_state().map_err(py_value_error)? {
+    append_predict_feature_batch(
+        rnn,
+        model_weights,
+        &predict_features,
+        batch_ids,
+        prediction_probabilities,
+        allow_short_burst_broadcast,
+        forward_mode,
+        num_threads,
+        profile,
+    )?;
+    batch_rows.clear();
+    batch_ids.clear();
+    Ok(())
+}
+
+fn append_predict_feature_batch(
+    rnn: &NativeRnn,
+    model_weights: &SrsRwkvRnnWeights,
+    predict_features: &Tensor,
+    batch_ids: &[ReviewIds],
+    prediction_probabilities: &mut Vec<f64>,
+    allow_short_burst_broadcast: bool,
+    forward_mode: PredictManyForwardMode,
+    num_threads: Option<usize>,
+    profile: &mut Option<&mut RuntimeProfile>,
+) -> PyResult<()> {
+    let requires_state = forward_mode.requires_state().map_err(py_value_error)?;
+    // The ordinary observational recurrence can borrow canonical matrices.
+    // Keep scalar fallback and Fast/Lightning's packed native scratch kernels
+    // unchanged; the override is for same-build diagnostic controls.
+    let borrow_wkv = requires_state
+        && !forward_mode.is_lightning()
+        && batch_ids.len() > 1
+        && !native_centered_layer_norm_enabled()
+        && !native_time_mixer_middle_output_scratch_enabled()
+        && !native_time_mixer_reshape_recurrence_scratch_enabled()
+        && !std::env::var("RWKV_SRS_V1_ORACLE_BORROWED_WKV").is_ok_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no"
+            )
+        });
+    let borrowed_inputs = if borrow_wkv {
+        let start = ProfileTimer::start(profile.is_some());
+        let inputs = rnn
+            .batch_borrowed_state_inputs(
+                batch_ids,
+                allow_short_burst_broadcast,
+                profile
+                    .as_deref_mut()
+                    .map(|profile| &mut profile.state_input),
+            )
+            .map_err(py_value_error)?;
+        if let Some(profile) = profile.as_deref_mut() {
+            profile.materialization.state_input_ns += start.elapsed_ns();
+            profile.materialization.state_input_snapshots += 1;
+            profile.materialization.state_input_tensor_handles +=
+                inputs.time_shift.iter().map(Vec::len).sum::<usize>()
+                    + inputs.channel_shift.iter().map(Vec::len).sum::<usize>();
+        }
+        Some(inputs)
+    } else {
+        None
+    };
+    let state_inputs = if requires_state && !borrow_wkv {
         let start = ProfileTimer::start(profile.is_some());
         let state_inputs = rnn
             .batch_state_inputs(
@@ -1819,6 +2518,7 @@ fn flush_predict_batch(
                 profile
                     .as_deref_mut()
                     .map(|profile| &mut profile.state_input),
+                forward_mode.is_lightning(),
             )
             .map_err(py_value_error)?;
         if let Some(profile) = profile.as_deref_mut() {
@@ -1843,11 +2543,11 @@ fn flush_predict_batch(
 
     let start = ProfileTimer::start(profile.is_some());
     let predict_p_logits = with_rayon_threads(num_threads, || {
-        with_fast_layer_norm(batch_rows.len() > 1, || {
+        with_fast_layer_norm(batch_ids.len() > 1, || {
             if forward_mode.is_lightning() {
                 srs_review_predict_forward_lightning_profiled(
-                    &rnn.weights,
-                    &predict_features,
+                    model_weights,
+                    predict_features,
                     time_x_shift_b1c_by_module,
                     time_state_b1hkk_by_module,
                     channel_state_b1c_by_module,
@@ -1855,10 +2555,19 @@ fn flush_predict_batch(
                         .as_deref_mut()
                         .map(|profile| &mut profile.predict_forward),
                 )
+            } else if let Some(inputs) = borrowed_inputs.as_ref() {
+                srs_review_predict_forward_borrowed_profiled(
+                    model_weights,
+                    predict_features,
+                    inputs,
+                    profile
+                        .as_deref_mut()
+                        .map(|profile| &mut profile.predict_forward),
+                )
             } else {
                 srs_review_predict_forward_profiled(
-                    &rnn.weights,
-                    &predict_features,
+                    model_weights,
+                    predict_features,
                     time_x_shift_b1c_by_module,
                     time_state_b1hkk_by_module,
                     channel_state_b1c_by_module,
@@ -1876,11 +2585,11 @@ fn flush_predict_batch(
 
     let start = ProfileTimer::start(profile.is_some());
     let probabilities = probabilities_from_logits(&predict_p_logits).map_err(py_value_error)?;
-    if probabilities.len() != batch_rows.len() {
+    if probabilities.len() != batch_ids.len() {
         return Err(py_value_error(format!(
             "batched predict returned {} probabilities for {} rows",
             probabilities.len(),
-            batch_rows.len()
+            batch_ids.len()
         )));
     }
     if let Some(profile) = profile.as_deref_mut() {
@@ -1888,13 +2597,12 @@ fn flush_predict_batch(
         profile.materialization.prediction_probability_values += probabilities.len();
     }
     prediction_probabilities.extend(probabilities);
-    batch_rows.clear();
-    batch_ids.clear();
     Ok(())
 }
 
 fn predict_prepared_row_probability(
-    rnn: &mut NativeRnn,
+    rnn: &NativeRnn,
+    model_weights: &SrsRwkvRnnWeights,
     deterministic: &mut FeatureState,
     predict_row: &PreparedRow,
     ids: ReviewIds,
@@ -1912,6 +2620,26 @@ fn predict_prepared_row_probability(
         profile.materialization.predict_feature_vec_values += predict_features.len();
     }
 
+    predict_feature_row_probability(
+        rnn,
+        model_weights,
+        predict_features,
+        ids,
+        forward_mode,
+        num_threads,
+        profile,
+    )
+}
+
+fn predict_feature_row_probability(
+    rnn: &NativeRnn,
+    model_weights: &SrsRwkvRnnWeights,
+    predict_features: Vec<f32>,
+    ids: ReviewIds,
+    forward_mode: PredictManyForwardMode,
+    num_threads: Option<usize>,
+    profile: &mut Option<&mut RuntimeProfile>,
+) -> PyResult<f64> {
     let start = ProfileTimer::start(profile.is_some());
     let predict_feature_values = predict_features.len();
     let predict_features =
@@ -1950,7 +2678,7 @@ fn predict_prepared_row_probability(
     let predict_p_logits = with_rayon_threads(num_threads, || {
         if forward_mode.is_lightning() {
             srs_review_predict_forward_lightning_profiled(
-                &rnn.weights,
+                model_weights,
                 &predict_features,
                 time_x_shift_b1c_by_module,
                 time_state_b1hkk_by_module,
@@ -1961,7 +2689,7 @@ fn predict_prepared_row_probability(
             )
         } else {
             srs_review_predict_forward_profiled(
-                &rnn.weights,
+                model_weights,
                 &predict_features,
                 time_x_shift_b1c_by_module,
                 time_state_b1hkk_by_module,
@@ -2058,11 +2786,19 @@ where
     R: Send,
     F: FnOnce() -> PyResult<R> + Send,
 {
+    // Rayon may execute an unrelated installed operation while a worker is
+    // cooperatively waiting inside prediction. Reset that task's inherited
+    // TLS; its own Fast forward explicitly enters the approximate scopes.
+    let exact = || {
+        crate::ops::with_exact_observation_scope(|| {
+            super::time_mixer::with_time_mixer_prediction_scope(false, f)
+        })
+    };
     let Some(num_threads) = num_threads else {
-        return f();
+        return exact();
     };
     validate_num_threads(Some(num_threads))?;
-    rayon_pool(num_threads)?.install(f)
+    rayon_pool(num_threads)?.install(exact)
 }
 
 pub(super) fn rayon_pool(num_threads: usize) -> PyResult<Arc<ThreadPool>> {

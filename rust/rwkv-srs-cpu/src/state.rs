@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::features::{
-    day_offset_encoding, elapsed_seconds_cos, elapsed_seconds_sin, scale_cum_new_cards_today,
-    scale_cum_reviews_today, scale_day_offset_diff, scale_diff_new_cards, scale_diff_reviews,
-    scale_duration, scale_elapsed_days, scale_elapsed_days_cumulative, scale_elapsed_seconds,
-    scale_elapsed_seconds_cumulative, scale_state, CARD_FEATURE_COLUMNS, ID_PLACEHOLDER,
+    append_day_offset_encoding, append_day_offset_encoding_with_current,
+    current_day_offset_encoding, day_offset_encoding, elapsed_seconds_cos, elapsed_seconds_sin,
+    scale_cum_new_cards_today, scale_cum_reviews_today, scale_day_offset_diff,
+    scale_diff_new_cards, scale_diff_reviews, scale_duration, scale_elapsed_days,
+    scale_elapsed_days_cumulative, scale_elapsed_seconds, scale_elapsed_seconds_cumulative,
+    scale_state, CurrentDayOffsetEncoding, CARD_FEATURE_COLUMNS, ID_PLACEHOLDER,
 };
 use crate::id_encoding::{
     empty_id_encodings, IdEncodings, TorchMt19937, ID_ENCODING_LEN, ID_SUBMODULES,
@@ -29,6 +31,22 @@ pub struct ReviewInput {
     pub rating: Option<i64>,
     pub duration: Option<f64>,
     pub state: Option<f64>,
+    /// Exact-timestamp context used by binary-model. The shared Live index also uses
+    /// this as a timestamp carrier for V5o; its binary-model compatibility features
+    /// are never V5o learned inputs. V1 leaves this unset so its mapping and
+    /// fixed-record transports remain byte-for-byte compatible.
+    pub exact: Option<ExactReviewContext>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExactReviewContext {
+    /// Explicit card creation timestamp. Card IDs are never decoded as time.
+    /// Question-presentation/start timestamp observed by query and answer.
+    pub review_start_ms: i64,
+    /// Completed-review finish timestamp. Immutable queries leave this unset.
+    pub review_finish_ms: Option<i64>,
+    /// Canonical UTC epoch-day rollover phase used to derive time within the Anki day.
+    pub rollover_phase_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +77,13 @@ impl RowValue {
 }
 
 pub type PreparedRow = BTreeMap<String, RowValue>;
+
+/// Ephemeral target-day encoding for one immutable prediction chunk. Never
+/// persisted or reused across answers. A mismatched caller falls back exactly.
+pub(crate) struct CommonPredictionDay {
+    relative_day: f64,
+    encoded: CurrentDayOffsetEncoding,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct RecurrentStateKeys {
@@ -462,31 +487,84 @@ impl FeatureState {
         &self,
         input: &ReviewInput,
     ) -> Result<Option<(Vec<f32>, (i64, i64, i64, i64))>, String> {
+        let mut features = Vec::new();
+        let ids = self.direct_predict_features_into(input, &mut features)?;
+        Ok(ids.map(|ids| (features, ids)))
+    }
+
+    /// Reuse caller-owned scratch for immutable feature preparation. Clear it
+    /// even for unseen identities so a previous row can never leak into a tail.
+    pub(crate) fn direct_predict_features_into(
+        &self,
+        input: &ReviewInput,
+        features: &mut Vec<f32>,
+    ) -> Result<Option<(i64, i64, i64, i64)>, String> {
+        self.direct_predict_features_into_impl(input, features, |values, day, first| {
+            values.extend(day_offset_encoding(day, first));
+        })
+    }
+
+    /// Exact GPU feature-preparation experiment: reuse the caller's reserved
+    /// storage for day encoding instead of constructing one Vec per row.
+    pub(crate) fn direct_predict_features_append_day_into(
+        &self,
+        input: &ReviewInput,
+        features: &mut Vec<f32>,
+    ) -> Result<Option<(i64, i64, i64, i64)>, String> {
+        self.direct_predict_features_into_impl(input, features, append_day_offset_encoding)
+    }
+
+    pub(crate) fn common_prediction_day(
+        &self,
+        inputs: &[ReviewInput],
+    ) -> Option<CommonPredictionDay> {
+        let target = inputs.first()?.day_offset;
+        if !inputs
+            .iter()
+            .all(|input| input.day_offset.to_bits() == target.to_bits())
+        {
+            return None;
+        }
+        let relative_day = self.first_day_offset.map_or(0.0, |first| target - first);
+        Some(CommonPredictionDay {
+            relative_day,
+            encoded: current_day_offset_encoding(relative_day),
+        })
+    }
+
+    pub(crate) fn direct_predict_features_common_day_into(
+        &self,
+        input: &ReviewInput,
+        features: &mut Vec<f32>,
+        common: &CommonPredictionDay,
+    ) -> Result<Option<(i64, i64, i64, i64)>, String> {
+        self.direct_predict_features_into_impl(input, features, |values, day, first| {
+            if day.to_bits() == common.relative_day.to_bits() {
+                append_day_offset_encoding_with_current(values, &common.encoded, first);
+            } else {
+                // Do not trust a stale or mismatched preparation context.
+                append_day_offset_encoding(values, day, first);
+            }
+        })
+    }
+
+    fn direct_predict_features_into_impl<F>(
+        &self,
+        input: &ReviewInput,
+        features: &mut Vec<f32>,
+        encode_day: F,
+    ) -> Result<Option<(i64, i64, i64, i64)>, String>
+    where
+        F: FnOnce(&mut Vec<f32>, f64, f64),
+    {
+        features.clear();
         let card_id = input.card_id;
         let (note_id, note_missing) = normalize_id(input.note_id, Some(card_id));
         let (deck_id, deck_missing) = normalize_id(input.deck_id, None);
         let (preset_id, preset_missing) = normalize_id(input.preset_id, None);
         let ids = (card_id, note_id, deck_id, preset_id);
 
-        for ((submodule, _), id) in ID_SUBMODULES
-            .iter()
-            .copied()
-            .zip([card_id, note_id, deck_id, preset_id])
-        {
-            if !self
-                .id_encodings
-                .get(submodule)
-                .expect("id encoding map initialized for every submodule")
-                .contains_key(&id)
-            {
-                return Ok(None);
-            }
-        }
-        if !self.recurrent_state_keys.card_states.contains(&card_id)
-            || !self.recurrent_state_keys.note_states.contains(&note_id)
-            || !self.recurrent_state_keys.deck_states.contains(&deck_id)
-            || !self.recurrent_state_keys.preset_states.contains(&preset_id)
-        {
+        if !self.can_batch_predict_ids(ids) {
             return Ok(None);
         }
 
@@ -532,7 +610,7 @@ impl FeatureState {
             today_new_cards += 1;
         }
 
-        let mut features = Vec::with_capacity(CARD_FEATURE_COLUMNS.len() + ID_ENCODING_LEN + 28);
+        features.reserve(CARD_FEATURE_COLUMNS.len() + ID_ENCODING_LEN + 28);
         features.extend([
             scale_elapsed_days(input.elapsed_days) as f32,
             scale_elapsed_days_cumulative(elapsed_days_cumulative) as f32,
@@ -571,14 +649,33 @@ impl FeatureState {
                     .expect("identity encoding presence checked above"),
             );
         }
-        features.extend(day_offset_encoding(day_offset, day_offset_first));
+        encode_day(features, day_offset, day_offset_first);
         if features.len() != 92 {
             return Err(format!(
                 "direct prediction feature vector has {} values, expected 92",
                 features.len()
             ));
         }
-        Ok(Some((features, ids)))
+        Ok(Some(ids))
+    }
+
+    /// Typed equivalent of the prepared-row eligibility check. It performs no
+    /// feature arithmetic, allocation, RNG draw, or state mutation.
+    pub(crate) fn can_batch_predict_ids(&self, ids: (i64, i64, i64, i64)) -> bool {
+        let (card, note, deck, preset) = ids;
+        ID_SUBMODULES
+            .iter()
+            .zip([card, note, deck, preset])
+            .all(|((submodule, _), id)| {
+                self.id_encodings
+                    .get(*submodule)
+                    .expect("id encoding map initialized for every submodule")
+                    .contains_key(&id)
+            })
+            && self.recurrent_state_keys.card_states.contains(&card)
+            && self.recurrent_state_keys.note_states.contains(&note)
+            && self.recurrent_state_keys.deck_states.contains(&deck)
+            && self.recurrent_state_keys.preset_states.contains(&preset)
     }
 
     pub fn can_batch_predict(&self, row: &PreparedRow) -> Result<bool, String> {
@@ -887,6 +984,7 @@ mod tests {
             rating: Some(3),
             duration: Some(2.0),
             state: Some(1.0),
+            exact: None,
         }
     }
 
@@ -982,6 +1080,62 @@ mod tests {
 
         assert_eq!(ids, (1, 101, 7, 8));
         assert_eq!(direct, expected);
+        let mut scratch = vec![99.0; 256];
+        let capacity = scratch.capacity();
+        assert_eq!(
+            state
+                .direct_predict_features_into(&query_input, &mut scratch)
+                .unwrap(),
+            Some(ids)
+        );
+        assert_eq!(scratch, expected);
+        assert_eq!(scratch.capacity(), capacity);
+        let mut unknown = query_input.clone();
+        unknown.card_id = 9_999;
+        assert!(state
+            .direct_predict_features_into(&unknown, &mut scratch)
+            .unwrap()
+            .is_none());
+        assert!(scratch.is_empty());
+        assert_eq!(scratch.capacity(), capacity);
+        assert_eq!(
+            state
+                .direct_predict_features_into(&query_input, &mut scratch)
+                .unwrap(),
+            Some(ids)
+        );
+        assert_eq!(scratch, expected);
+    }
+
+    #[test]
+    fn appended_direct_day_features_are_exact_and_reuse_scratch() {
+        let mut state = FeatureState::with_torch_seed(12_345);
+        let first = state.prepare_process_row(&review(1, 10.0, 0.0)).unwrap();
+        state.process_feature_vector(&first).unwrap();
+        state.record_recurrent_state_update(&first).unwrap();
+        state.record_processed_row(&first).unwrap();
+        let mut scratch = Vec::with_capacity(256);
+        let pointer = scratch.as_ptr();
+        for day in [10.0, 10.5, 12.25, 365.0, 36_500.0] {
+            let query = review(1, day, day - 10.0);
+            let (expected, ids) = state.direct_predict_features(&query).unwrap().unwrap();
+            assert_eq!(
+                state
+                    .direct_predict_features_append_day_into(&query, &mut scratch)
+                    .unwrap(),
+                Some(ids)
+            );
+            assert_eq!(scratch, expected);
+            assert_eq!(scratch.as_ptr(), pointer);
+            let mut unknown = query.clone();
+            unknown.card_id = 9_999;
+            assert!(state
+                .direct_predict_features_append_day_into(&unknown, &mut scratch)
+                .unwrap()
+                .is_none());
+            assert!(scratch.is_empty());
+            assert_eq!(scratch.as_ptr(), pointer);
+        }
     }
 
     #[test]
@@ -991,6 +1145,103 @@ mod tests {
             .direct_predict_features(&review(1, 10.0, 0.0))
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn common_day_features_are_exact_for_uniform_mixed_and_stale_contexts() {
+        let mut state = FeatureState::with_torch_seed(12_345);
+        assert!(state.common_prediction_day(&[]).is_none());
+        let uninitialized = state
+            .common_prediction_day(&[review(1, 10.0, 0.0)])
+            .unwrap();
+        assert_eq!(uninitialized.relative_day.to_bits(), 0.0_f64.to_bits());
+        let first = state.prepare_process_row(&review(1, 10.0, 0.0)).unwrap();
+        state.process_feature_vector(&first).unwrap();
+        state.record_recurrent_state_update(&first).unwrap();
+        state.record_processed_row(&first).unwrap();
+        let mut scratch = Vec::with_capacity(256);
+        let pointer = scratch.as_ptr();
+        for day in [10.0, 10.5, 12.25, 365.0, 36_500.0] {
+            let query = review(1, day, day - 10.0);
+            let common = state
+                .common_prediction_day(&[query.clone(), query.clone()])
+                .unwrap();
+            let (expected, ids) = state.direct_predict_features(&query).unwrap().unwrap();
+            for context in [&common, &uninitialized] {
+                assert_eq!(
+                    state
+                        .direct_predict_features_common_day_into(&query, &mut scratch, context)
+                        .unwrap(),
+                    Some(ids)
+                );
+                assert_eq!(scratch, expected);
+                assert_eq!(scratch.as_ptr(), pointer);
+            }
+            let mut different = query.clone();
+            different.day_offset += 1.0;
+            assert!(state
+                .common_prediction_day(&[query.clone(), different])
+                .is_none());
+            let mut unknown = query;
+            unknown.card_id = 9_999;
+            assert!(state
+                .direct_predict_features_common_day_into(&unknown, &mut scratch, &common)
+                .unwrap()
+                .is_none());
+            assert!(scratch.is_empty());
+            assert_eq!(scratch.as_ptr(), pointer);
+        }
+    }
+
+    #[test]
+    fn typed_predict_eligibility_and_features_match_prepared_metadata_variants() {
+        for metadata in [
+            [
+                MaybeId::Present(101),
+                MaybeId::Present(7),
+                MaybeId::Present(8),
+            ],
+            [MaybeId::Missing, MaybeId::Missing, MaybeId::Missing],
+            [
+                MaybeId::Present(0),
+                MaybeId::Present(-1),
+                MaybeId::Present(0),
+            ],
+        ] {
+            let mut state = FeatureState::with_torch_seed(12_345);
+            let mut input = review(1, 10.0, 0.0);
+            [input.note_id, input.deck_id, input.preset_id] = metadata;
+            let prepared = state.prepare_predict_row(&input);
+            assert_eq!(
+                state.can_batch_predict(&prepared).unwrap(),
+                state.can_batch_predict_ids(FeatureState::normalized_review_ids(&input))
+            );
+            let first = state.prepare_process_row(&input).unwrap();
+            state.process_feature_vector(&first).unwrap();
+            state.record_recurrent_state_update(&first).unwrap();
+            state.record_processed_row(&first).unwrap();
+            for (days, seconds, offset) in [
+                (-1.0, -1.0, 10.0),
+                (0.0, 1.001, 10.5),
+                (2.25, 91_234.5, 12.5),
+                (900.0, 77_760_000.125, 910.0),
+            ] {
+                input.elapsed_days = days;
+                input.elapsed_seconds = seconds;
+                input.day_offset = offset;
+                let prepared = state.prepare_predict_row(&input);
+                assert!(state.can_batch_predict(&prepared).unwrap());
+                assert!(state.can_batch_predict_ids(FeatureState::normalized_review_ids(&input)));
+                let expected = state.feature_vectors(&[prepared]).unwrap().pop().unwrap();
+                let (actual, _) = state.direct_predict_features(&input).unwrap().unwrap();
+                assert_eq!(actual, expected);
+            }
+            input.card_id = 100;
+            let prepared = state.prepare_predict_row(&input);
+            assert!(!state.can_batch_predict(&prepared).unwrap());
+            assert!(!state.can_batch_predict_ids(FeatureState::normalized_review_ids(&input)));
+            assert!(state.direct_predict_features(&input).unwrap().is_none());
+        }
     }
 
     #[test]

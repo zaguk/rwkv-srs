@@ -12,7 +12,8 @@ import time
 import weakref
 from array import array
 from collections import deque
-from collections.abc import Iterable, Sized
+from collections.abc import Iterable, Mapping, Sized
+from itertools import islice
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -23,9 +24,6 @@ from rwkv_srs._api_core import (
     _DEFAULT_RUST_PROCESS_MANY_THREADS,
     _DEFAULT_RUST_SCALAR_THREADS,
     _HISTORY_FINGERPRINT_ALGORITHM,
-    _HISTORY_FINGERPRINT_CANONICALIZATION,
-    _HISTORY_FINGERPRINT_FIELDS,
-    _HISTORY_FINGERPRINT_VERSION,
     _INITIAL_HISTORY_DIGEST,
     _PREDICT_REQUIRED_COLUMNS,
     _PROCESS_REQUIRED_COLUMNS,
@@ -38,6 +36,8 @@ from rwkv_srs._api_core import (
     GpuOutOfMemoryError,
     GpuProcessError,
     GpuUnavailableError,
+    ModelArtifactInfo,
+    ModelCapabilities,
     PRETRAINED_MODEL_DIR,
     ReviewInput,
     TEST_MODEL_FIXTURE_DIR,
@@ -58,6 +58,8 @@ from rwkv_srs._api_core import (
     _validate_batch_size,
     _validate_num_threads,
     _validate_retention_probability,
+    _validate_rollover_phase_ms,
+    _history_fingerprint_schema,
 )
 from rwkv_srs.live import (
     LiveCandidateSeed,
@@ -76,6 +78,7 @@ from rwkv_srs.live import (
 )
 from rwkv_srs.prediction_batch import PredictionBatch
 from rwkv_srs.review_batch import ReviewBatch
+from rwkv_srs.v5o_batch import V5oReviewBatch
 
 DEFAULT_PREDICT_THREADS = _DEFAULT_RUST_SCALAR_THREADS
 DEFAULT_PREDICT_MANY_BATCH_SIZE = _DEFAULT_RUST_PREDICT_MANY_BATCH_SIZE
@@ -96,6 +99,7 @@ FAST_RUST_PROCESS_PROFILE_ENV = {
     CPU_PROFILE_ENV_VAR: "fast",
 }
 _NATIVE_USIZE_MAX = (1 << (struct.calcsize("P") * 8)) - 1
+_NATIVE_U64_MAX = (1 << 64) - 1
 
 _CPU_MODE_LOCK = threading.Lock()
 _CPU_MODE_CLAIMED: CpuMode | None = None
@@ -118,7 +122,7 @@ except ImportError as exc:  # pragma: no cover
         "rust/rwkv-srs-cpu/Cargo.toml` for local debug builds."
     ) from exc
 
-_EXPECTED_NATIVE_API_VERSION = 33
+_EXPECTED_NATIVE_API_VERSION = 80
 
 try:
     _LOADED_NATIVE_API_VERSION = int(_native.native_api_version())
@@ -157,25 +161,55 @@ def gpu_available(operation: GpuOperation = "predict") -> bool:
 
 def check_checkpoint_history_consistency(
     checkpoint: str | Path,
-    reviews: Iterable[ReviewInput] | ReviewBatch,
+    reviews: Iterable[ReviewInput] | ReviewBatch | V5oReviewBatch,
 ) -> bool:
     """Return whether reviews match the history represented by a checkpoint.
 
     This reads only the Rust checkpoint's bounded JSON metadata. It does not
-    construct a model runtime or load recurrent state. Review parsing,
-    canonicalization, and chained SHA-256 comparison remain in the native
-    :class:`~rwkv_srs.ReviewBatch` implementation.
+    construct a model runtime or load recurrent state. V1 can keep parsing and
+    hashing in :class:`~rwkv_srs.ReviewBatch`; V5o mapping rows use their
+    distinct timestamp-aware canonicalization in this facade.
     """
     metadata = _load_checkpoint_dict(checkpoint)
     fingerprint = metadata.get("history_fingerprint")
     if fingerprint is None:
         raise ValueError("This checkpoint does not contain a history fingerprint.")
-    _validate_fingerprint_metadata(fingerprint)
-    batch = reviews if isinstance(reviews, ReviewBatch) else ReviewBatch(reviews)
+    model_version = _checkpoint_model_version(metadata)
+    if model_version == "v5o":
+        from rwkv_srs.backends import _v5o
+
+        (
+            expected_last_review_id,
+            expected_processed_review_count,
+            expected_digest,
+        ) = _v5o.checkpoint_history(metadata)
+    else:
+        _validate_fingerprint_metadata(fingerprint, model_version=model_version)
+        expected_last_review_id = fingerprint["last_review_id"]
+        expected_processed_review_count = int(fingerprint["processed_review_count"])
+        expected_digest = str(fingerprint["digest"])
+    if model_version in {"v5o"}:
+        actual = _fingerprint_reviews(
+            cast(Iterable[ReviewInput], reviews),
+            limit=expected_processed_review_count,
+            model_version=model_version,
+        )
+        return (
+            actual["digest"] == expected_digest
+            and actual["processed_review_count"] == expected_processed_review_count
+            and actual["last_review_id"] == expected_last_review_id
+        )
+    batch = (
+        reviews
+        if isinstance(reviews, ReviewBatch)
+        else ReviewBatch(
+            islice(cast(Iterable[ReviewInput], reviews), expected_processed_review_count)
+        )
+    )
     return batch._matches_history_fingerprint(
-        digest=str(fingerprint["digest"]),
-        processed_review_count=int(fingerprint["processed_review_count"]),
-        last_review_id=fingerprint["last_review_id"],
+        digest=expected_digest,
+        processed_review_count=expected_processed_review_count,
+        last_review_id=expected_last_review_id,
     )
 
 
@@ -185,6 +219,226 @@ if _LOADED_NATIVE_API_VERSION != _EXPECTED_NATIVE_API_VERSION:  # pragma: no cov
         f"{_EXPECTED_NATIVE_API_VERSION}, got {_LOADED_NATIVE_API_VERSION}. "
         "Rebuild the native extension with `scripts/build_rust_release_extension.sh`."
     )
+
+
+_MODEL_INFO_FIELDS = {
+    "identity",
+    "capabilities",
+    "tensor_count",
+    "parameter_count",
+    "artifact_size_bytes",
+}
+_MODEL_IDENTITY_FIELDS = {
+    "model_version",
+    "model_format",
+    "model_input_schema",
+    "feature_state_schema",
+    "output_schema",
+    "artifact_sha256",
+    "source_checkpoint_sha256",
+    "source_weights_sha256",
+}
+_CHECKPOINT_MODEL_IDENTITY_FIELDS = (
+    "model_version",
+    "model_format",
+    "model_input_schema",
+    "feature_state_schema",
+    "output_schema",
+    "artifact_sha256",
+    "source_checkpoint_sha256",
+    "source_weights_sha256",
+)
+_MODEL_CAPABILITY_FIELDS = {
+    "feature_width",
+    "supports_curves",
+    "output_kind",
+}
+_MODEL_CAPABILITY_CONTRACTS = {
+    "v1": ModelCapabilities(
+        feature_width=92,
+        supports_curves=True,
+        output_kind="retrievability_curve_and_rating_probabilities",
+    ),
+    "v5o": ModelCapabilities(
+        feature_width=275,
+        supports_curves=False,
+        output_kind="immediate_pass_probability",
+    ),
+}
+
+
+def _exact_mapping(
+    value: Any,
+    *,
+    fields: set[str],
+    context: str,
+) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise RuntimeError(f"Native {context} must be a mapping.")
+    actual = set(value)
+    if actual != fields:
+        missing = sorted(fields - actual)
+        unknown = sorted(actual - fields)
+        detail = []
+        if missing:
+            detail.append(f"missing {missing}")
+        if unknown:
+            detail.append(f"unknown {unknown}")
+        raise RuntimeError(f"Native {context} fields are invalid: {', '.join(detail)}.")
+    return value
+
+
+def _model_info_string(value: Any, *, name: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise RuntimeError(f"Native model info {name} must be a nonempty string.")
+    return value
+
+
+def _model_info_optional_sha256(value: Any, *, name: str) -> str | None:
+    if value is None:
+        return None
+    return _model_info_sha256(value, name=name)
+
+
+def _model_info_sha256(value: Any, *, name: str) -> str:
+    value = _model_info_string(value, name=name)
+    if len(value) != 64 or any(
+        character not in "0123456789abcdef" for character in value
+    ):
+        raise RuntimeError(
+            f"Native model info {name} must be a lowercase SHA-256 digest."
+        )
+    return value
+
+
+def _model_info_count(value: Any, *, name: str, positive: bool = False) -> int:
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        raise RuntimeError(f"Native model info {name} must be an integer.")
+    result = int(value)
+    minimum = 1 if positive else 0
+    if result < minimum:
+        qualifier = "positive" if positive else "non-negative"
+        raise RuntimeError(f"Native model info {name} must be {qualifier}.")
+    return result
+
+
+def _model_artifact_info_from_mapping(value: Any) -> ModelArtifactInfo:
+    """Normalize the version-pinned native artifact-inspection contract."""
+
+    value = _exact_mapping(value, fields=_MODEL_INFO_FIELDS, context="model info")
+    identity = _exact_mapping(
+        value["identity"],
+        fields=_MODEL_IDENTITY_FIELDS,
+        context="model identity",
+    )
+    capabilities_value = _exact_mapping(
+        value["capabilities"],
+        fields=_MODEL_CAPABILITY_FIELDS,
+        context="model capabilities",
+    )
+    supports_curves = capabilities_value["supports_curves"]
+    if not isinstance(supports_curves, bool):
+        raise RuntimeError(
+            "Native model info capabilities.supports_curves must be a bool."
+        )
+    capabilities = ModelCapabilities(
+        feature_width=_model_info_count(
+            capabilities_value["feature_width"],
+            name="capabilities.feature_width",
+            positive=True,
+        ),
+        supports_curves=supports_curves,
+        output_kind=_model_info_string(
+            capabilities_value["output_kind"],
+            name="capabilities.output_kind",
+        ),
+    )
+    model_version = _model_info_string(
+        identity["model_version"],
+        name="identity.model_version",
+    )
+    expected_capabilities = _MODEL_CAPABILITY_CONTRACTS.get(model_version)
+    if expected_capabilities is None:
+        raise RuntimeError(f"Unsupported native model version {model_version!r}.")
+    if capabilities != expected_capabilities:
+        raise RuntimeError(
+            f"Native model capabilities do not match {model_version!r}: "
+            f"expected {expected_capabilities!r}, got {capabilities!r}."
+        )
+    return ModelArtifactInfo(
+        model_version=model_version,
+        model_format=_model_info_string(
+            identity["model_format"],
+            name="identity.model_format",
+        ),
+        model_input_schema=_model_info_string(
+            identity["model_input_schema"],
+            name="identity.model_input_schema",
+        ),
+        feature_state_schema=_model_info_string(
+            identity["feature_state_schema"],
+            name="identity.feature_state_schema",
+        ),
+        output_schema=_model_info_string(
+            identity["output_schema"],
+            name="identity.output_schema",
+        ),
+        artifact_sha256=_model_info_sha256(
+            identity["artifact_sha256"],
+            name="identity.artifact_sha256",
+        ),
+        source_checkpoint_sha256=_model_info_optional_sha256(
+            identity["source_checkpoint_sha256"],
+            name="identity.source_checkpoint_sha256",
+        ),
+        source_weights_sha256=_model_info_optional_sha256(
+            identity["source_weights_sha256"],
+            name="identity.source_weights_sha256",
+        ),
+        capabilities=capabilities,
+        tensor_count=_model_info_count(
+            value["tensor_count"],
+            name="tensor_count",
+            positive=True,
+        ),
+        parameter_count=_model_info_count(
+            value["parameter_count"],
+            name="parameter_count",
+            positive=True,
+        ),
+        artifact_size_bytes=_model_info_count(
+            value["artifact_size_bytes"],
+            name="artifact_size_bytes",
+            positive=True,
+        ),
+    )
+
+
+def _checkpoint_model_identity(info: ModelArtifactInfo) -> dict[str, Any]:
+    return {field: getattr(info, field) for field in _CHECKPOINT_MODEL_IDENTITY_FIELDS}
+
+
+def _checkpoint_model_version(metadata: Mapping[str, Any]) -> str:
+    identity = metadata.get("model_identity")
+    if identity is None:
+        return "v1"
+    if not isinstance(identity, Mapping):
+        raise ValueError("Checkpoint model_identity must be an object.")
+    model_version = identity.get("model_version")
+    if not isinstance(model_version, str):
+        raise ValueError("Checkpoint model_identity.model_version must be a string.")
+    _history_fingerprint_schema(model_version)
+    return model_version
+
+
+def inspect_model_artifact(model: str | Path) -> ModelArtifactInfo:
+    """Validate model metadata and its complete V1 or V5o weight schema.
+
+    This read-only operation does not construct a runtime or claim a CPU mode.
+    """
+
+    _, path = _resolve_rust_model(model)
+    return _model_artifact_info_from_mapping(_native.inspect_model_artifact(str(path)))
 
 
 def _translate_native_gpu_error(
@@ -222,6 +476,16 @@ def _translate_native_gpu_error(
             state_recoverable=recoverable,
             retryable_on_cpu=recoverable,
         )
+    if isinstance(exc, _native.NativeGpuStateLostError):
+        return GpuExecutionError(
+            str(exc),
+            operation=operation,
+            phase=phase,
+            committed_rows=committed_rows,
+            partial_results=partial_results,
+            state_recoverable=False,
+            retryable_on_cpu=False,
+        )
     if not isinstance(exc, _native.NativeGpuError):
         return None
     error_type: type[GpuError] = (
@@ -257,16 +521,33 @@ DEFAULT_PREDICT_MANY_THREADS = _PHYSICAL_CPU_COUNT
 
 
 ReviewCurve = tuple[array, array]
-_ProcessResult = float | tuple[float, ReviewCurve]
-_ProcessResults = list[float] | list[tuple[float, ReviewCurve]]
+_NATIVE_HISTORY_SCALAR_TYPES = (type(None), bool, int, float)
+_ProcessResult = float | None | tuple[float, ReviewCurve]
+_ProcessResults = list[float] | list[float | None] | list[tuple[float, ReviewCurve]]
 _NativeEntityState = tuple[list[Any], list[Any], list[Any]]
+
+
+class _ModelDefaultReturnCurves:
+    __slots__ = ()
+
+    def __repr__(self) -> str:  # pragma: no cover - introspection convenience.
+        return "MODEL_DEFAULT"
+
+
+_MODEL_DEFAULT_RETURN_CURVES = _ModelDefaultReturnCurves()
+_ReturnCurvesArgument = bool | _ModelDefaultReturnCurves
 
 _RUST_CHECKPOINT_FORMAT = "rwkv-p-rust-checkpoint-v1"
 _RUST_CHECKPOINT_BIN_MAGIC = b"RWKVPCPUBINCHK1"
 _RUST_CHECKPOINT_BIN_VERSION = 2
+_V5O_RUST_CHECKPOINT_BIN_VERSION = 4
+_FP16_RUST_CHECKPOINT_BIN_VERSION = 5
+_V5O_FP16_RUST_CHECKPOINT_BIN_VERSION = 6
 _PROCESS_REVIEW_PAYLOAD_MAGIC = b"RWSRSP01"
 _PROCESS_REVIEW_PAYLOAD_HEADER = struct.Struct("<8sQ")
 _PROCESS_REVIEW_PAYLOAD_RECORD = struct.Struct("<qqqqqqqqdddqdd")
+
+
 def _prefer_fully_resident_gpu_process_state(
     reviews: Iterable[ReviewInput] | ReviewBatch,
 ) -> bool:
@@ -338,6 +619,26 @@ def _native_usize(value: Any, name: str) -> int:
     return result
 
 
+def _gpu_prediction_state_limit_bytes(value: Any) -> int | None:
+    if value is None:
+        return None
+    result = _positive_int(value, "gpu_prediction_state_limit_bytes")
+    if result > _NATIVE_U64_MAX:
+        raise OverflowError(
+            "gpu_prediction_state_limit_bytes must fit in an unsigned 64-bit integer."
+        )
+    return result
+
+
+def _native_i64(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        raise TypeError(f"{name} must be an integer.")
+    result = int(value)
+    if not -(1 << 63) <= result < (1 << 63):
+        raise OverflowError(f"{name} must fit in a signed 64-bit integer.")
+    return result
+
+
 _DETERMINISTIC_RNNPROCESS_ATTRS = {
     "first_day_offset",
     "prev_row",
@@ -389,6 +690,10 @@ def _create_rnn_and_claim_cpu_mode(
     seed: int | None,
     undo_limit: int,
     runtime_owner_thread: bool,
+    gpu_prediction_state_limit_bytes: int | None,
+    allow_gpu_prediction_state_streaming: bool,
+    state_precision: str = "fp32",
+    gpu_prediction_math: str | None = None,
     restore_path: str | Path | None = None,
     restore_scope: _CheckpointCardScope | None = None,
 ) -> RustRNNProcess:
@@ -398,17 +703,13 @@ def _create_rnn_and_claim_cpu_mode(
     its final CPU warm-up. Serializing the environment override with the claim
     prevents concurrent constructors from observing a different profile and
     lets malformed inputs fail before native's process-wide profile is read.
+    V5o's CPU executors dispatch per runtime and do not use or claim the V1
+    process profile, so a V5o Oracle or Fast runtime can coexist with either
+    V1 mode.
     """
 
     global _CPU_MODE_CLAIMED
     with _CPU_MODE_LOCK:
-        if _CPU_MODE_CLAIMED is not None and _CPU_MODE_CLAIMED != mode:
-            raise RuntimeError(
-                "Rust CPU modes cannot be mixed in one Python process. "
-                f"This process already initialized {_CPU_MODE_CLAIMED!r}; "
-                f"start a fresh interpreter to use {mode!r}."
-            )
-
         previous = os.environ.get(CPU_PROFILE_ENV_VAR)
         os.environ[CPU_PROFILE_ENV_VAR] = mode
         rnn: RustRNNProcess | None = None
@@ -420,9 +721,35 @@ def _create_rnn_and_claim_cpu_mode(
                 seed=seed,
                 undo_limit=undo_limit,
                 runtime_owner_thread=runtime_owner_thread,
+                gpu_prediction_state_limit_bytes=gpu_prediction_state_limit_bytes,
+                allow_gpu_prediction_state_streaming=allow_gpu_prediction_state_streaming,
+                state_precision=state_precision,
+                gpu_prediction_math=gpu_prediction_math,
                 restore_path=restore_path,
                 restore_scope=restore_scope,
             )
+            # Use the identity attached to the tensors actually loaded by the
+            # native runtime. A separate path preflight would read and hash the
+            # full safetensors artifact twice and would still require this
+            # post-load check to close a replacement race.
+            loaded_info = rnn.model_info()
+            if loaded_info.model_version in {"v5o"}:
+                # V5o selects Oracle/Fast explicitly at each native call and
+                # never reads the process-wide V1 CPU profile. Do not let a
+                # V5o runtime claim or conflict with V1's Fast/Oracle OnceLock.
+                # Restore the constructor-only override on successful creation.
+                if previous is None:
+                    os.environ.pop(CPU_PROFILE_ENV_VAR, None)
+                else:
+                    os.environ[CPU_PROFILE_ENV_VAR] = previous
+                return rnn
+
+            if _CPU_MODE_CLAIMED is not None and _CPU_MODE_CLAIMED != mode:
+                raise RuntimeError(
+                    "Rust CPU modes cannot be mixed in one Python process. "
+                    f"This process already initialized {_CPU_MODE_CLAIMED!r}; "
+                    f"start a fresh interpreter to use {mode!r}."
+                )
             _native.claim_cpu_profile(mode)
             _CPU_MODE_CLAIMED = mode
         except BaseException:
@@ -537,7 +864,8 @@ def get_probability_many(
             "Rust curve probability returned "
             f"{len(probabilities)} values for {len(curve_values)} inputs."
         )
-    return [float(probability) for probability in probabilities]
+    # The native Vec<f64> conversion already owns a fresh list of Python floats.
+    return probabilities
 
 
 class RustLivePredictionSession:
@@ -605,34 +933,95 @@ class RustLivePredictionSession:
         self._generation = result.generation
         return result
 
+    def mixed_selection(
+        self,
+        *,
+        random_card_probability: float,
+        random_seed: int,
+        selection_index: int,
+        select_limit: int = 2,
+        exclude_card_ids: Iterable[int] = (),
+        priority_card_ids: Iterable[int] = (),
+    ) -> LiveRefreshResult:
+        """Mix normal selection with uniform non-intraday exploration.
+
+        Stateless seed/index inputs preserve read and undo determinism. Exclusions
+        apply to both branches; priority IDs lead the normal branch only. A random
+        draw bypasses retention, but requires a prior review before the current day.
+        Returned probabilities are ranking snapshots, as with current_selection().
+        """
+        self._require_open()
+        probability = _finite_float(random_card_probability, "random_card_probability")
+        if not 0 <= probability <= 1:
+            raise ValueError("random_card_probability must be between 0 and 1")
+        for name, selection_value in (
+            ("random_seed", random_seed),
+            ("selection_index", selection_index),
+        ):
+            if (
+                isinstance(selection_value, bool)
+                or not isinstance(selection_value, int)
+                or not 0 <= selection_value < 2**64
+            ):
+                raise ValueError(f"{name} must be an unsigned 64-bit integer")
+        value = self._runtime._rnn.live_mixed_selection(
+            self._token,
+            _non_negative_int(select_limit, "select_limit"),
+            _coerce_card_ids(exclude_card_ids),
+            _coerce_card_ids(priority_card_ids),
+            probability,
+            random_seed,
+            selection_index,
+        )
+        return _refresh_result_from_mapping(value)
+
     def refresh(
         self,
         *,
-        target_timestamp_seconds: float,
-        target_day_offset: float,
+        target_day_offset: float | None = None,
+        target_timestamp_seconds: float | None = None,
+        target_timestamp_ms: int | None = None,
         select_limit: int = 2,
         exclude_card_ids: Iterable[int] = (),
         exclude_refresh_card_ids: Iterable[int] = (),
         retention_extra: float = 0.0,
+        rollover_phase_ms: int | None = None,
     ) -> LiveRefreshResult:
-        """Refresh native-selected membership and return only compact selections."""
+        """Refresh native-selected membership and return compact selections.
+
+        V1 requires ``target_timestamp_seconds``. V5o instead require the
+        exact integer ``target_timestamp_ms`` plus ``rollover_phase_ms``.
+        V5o derives its day from those values, so omit ``target_day_offset``.
+        """
         self._require_open()
-        timestamp = _finite_float(target_timestamp_seconds, "target_timestamp_seconds")
-        day = _finite_float(target_day_offset, "target_day_offset")
+        timestamp_seconds, timestamp_ms = self._runtime._live_target_timestamp(
+            target_timestamp_seconds=target_timestamp_seconds,
+            target_timestamp_ms=target_timestamp_ms,
+            initial=False,
+        )
         select_limit = _non_negative_int(select_limit, "select_limit")
         extra = _finite_float(retention_extra, "retention_extra")
         excluded = _coerce_card_ids(exclude_card_ids)
         refresh_excluded = _coerce_card_ids(exclude_refresh_card_ids)
+        rollover_phase = self._runtime._live_rollover_phase_ms(
+            rollover_phase_ms,
+            operation="live refresh",
+        )
+        day = self._runtime._live_target_day(
+            target_day_offset, timestamp_ms, rollover_phase, initial=False
+        )
 
         def run() -> dict[str, Any]:
             return self._runtime._rnn.live_refresh(
                 self._token,
-                target_timestamp_seconds=timestamp,
+                target_timestamp_seconds=timestamp_seconds,
+                target_timestamp_ms=timestamp_ms,
                 target_day_offset=day,
                 select_limit=select_limit,
                 exclude_card_ids=excluded,
                 exclude_refresh_card_ids=refresh_excluded,
                 retention_extra=extra,
+                rollover_phase_ms=rollover_phase,
             )
 
         value = self._run_prediction_with_fallback(run)
@@ -644,39 +1033,52 @@ class RustLivePredictionSession:
         self,
         candidates: Iterable[LiveCandidateSeed],
         *,
-        target_timestamp_seconds: float,
-        target_day_offset: float,
+        target_day_offset: float | None = None,
+        target_timestamp_seconds: float | None = None,
+        target_timestamp_ms: int | None = None,
         select_limit: int = 2,
         exclude_card_ids: Iterable[int] = (),
         retention_extra: float = 0.0,
+        rollover_phase_ms: int | None = None,
     ) -> LiveRefreshResult:
         """Atomically replace, fully predict, and rank the candidate universe.
 
         Unlike :meth:`replace_candidates`, this operation preserves paired
         answer undo. Undoing across the boundary restores the exact universe
-        and rank that existed before the corresponding answer.
+        and rank that existed before the corresponding answer. V1 targets use
+        seconds; V5o targets use exact integer milliseconds. V5o derives
+        its day internally.
         """
 
         self._require_open()
-        seeds = _materialize_native_live_seeds(candidates)
-        timestamp = _finite_float(
-            target_timestamp_seconds,
-            "target_timestamp_seconds",
+        seeds = self._runtime._materialize_live_seeds(candidates)
+        timestamp_seconds, timestamp_ms = self._runtime._live_target_timestamp(
+            target_timestamp_seconds=target_timestamp_seconds,
+            target_timestamp_ms=target_timestamp_ms,
+            initial=False,
         )
-        day = _finite_float(target_day_offset, "target_day_offset")
         limit = _non_negative_int(select_limit, "select_limit")
         excluded = _coerce_card_ids(exclude_card_ids)
         extra = _finite_float(retention_extra, "retention_extra")
+        rollover_phase = self._runtime._live_rollover_phase_ms(
+            rollover_phase_ms,
+            operation="live reconcile_candidates",
+        )
+        day = self._runtime._live_target_day(
+            target_day_offset, timestamp_ms, rollover_phase, initial=False
+        )
 
         def run() -> dict[str, Any]:
             return self._runtime._rnn.live_reconcile_candidates(
                 self._token,
                 seeds,
-                target_timestamp_seconds=timestamp,
+                target_timestamp_seconds=timestamp_seconds,
+                target_timestamp_ms=timestamp_ms,
                 target_day_offset=day,
                 select_limit=limit,
                 exclude_card_ids=excluded,
                 retention_extra=extra,
+                rollover_phase_ms=rollover_phase,
             )
 
         value = self._run_prediction_with_fallback(run)
@@ -689,41 +1091,54 @@ class RustLivePredictionSession:
         card_ids: Iterable[int],
         changed_candidates: Iterable[LiveCandidateSeed] = (),
         *,
-        target_timestamp_seconds: float,
-        target_day_offset: float,
+        target_day_offset: float | None = None,
+        target_timestamp_seconds: float | None = None,
+        target_timestamp_ms: int | None = None,
         select_limit: int = 2,
         exclude_card_ids: Iterable[int] = (),
         retention_extra: float = 0.0,
+        rollover_phase_ms: int | None = None,
     ) -> LiveRefreshResult:
         """Atomically reconcile membership while reusing unchanged native anchors.
 
         ``card_ids`` is the complete desired universe in stable transport
         order. Supply seeds only for new candidates or existing candidates
         whose identities, anchors, targets, or tie-breaker changed.
+        V1 targets use seconds; V5o targets use exact integer milliseconds.
+        V5o derives its day internally.
         """
 
         self._require_open()
         desired_card_ids = _materialize_native_card_ids(card_ids)
-        changed = _materialize_native_live_seeds(changed_candidates)
-        timestamp = _finite_float(
-            target_timestamp_seconds,
-            "target_timestamp_seconds",
+        changed = self._runtime._materialize_live_seeds(changed_candidates)
+        timestamp_seconds, timestamp_ms = self._runtime._live_target_timestamp(
+            target_timestamp_seconds=target_timestamp_seconds,
+            target_timestamp_ms=target_timestamp_ms,
+            initial=False,
         )
-        day = _finite_float(target_day_offset, "target_day_offset")
         limit = _non_negative_int(select_limit, "select_limit")
         excluded = _coerce_card_ids(exclude_card_ids)
         extra = _finite_float(retention_extra, "retention_extra")
+        rollover_phase = self._runtime._live_rollover_phase_ms(
+            rollover_phase_ms,
+            operation="live reconcile_membership",
+        )
+        day = self._runtime._live_target_day(
+            target_day_offset, timestamp_ms, rollover_phase, initial=False
+        )
 
         def run() -> dict[str, Any]:
             return self._runtime._rnn.live_reconcile_membership(
                 self._token,
                 desired_card_ids,
                 changed,
-                target_timestamp_seconds=timestamp,
+                target_timestamp_seconds=timestamp_seconds,
+                target_timestamp_ms=timestamp_ms,
                 target_day_offset=day,
                 select_limit=limit,
                 exclude_card_ids=excluded,
                 retention_extra=extra,
+                rollover_phase_ms=rollover_phase,
             )
 
         value = self._run_prediction_with_fallback(run)
@@ -736,28 +1151,37 @@ class RustLivePredictionSession:
         review_row: ReviewInput,
         *,
         requeue_after_prediction: bool = False,
-        return_curves: bool = True,
+        return_curves: _ReturnCurvesArgument = _MODEL_DEFAULT_RETURN_CURVES,
         num_threads: int | None = None,
     ) -> _ProcessResult:
         """Undoably process one answer and update/remove its native candidate.
 
-        Pass ``return_curves=False`` to return only the immediate prediction and
-        skip calculation and materialization of the post-answer curve heads.
+        V1 returns its curve by default. V5o default to the immediate Pass
+        probability because those models have no curve head. V5o GPU sessions keep
+        ranking/refresh prediction on the GPU but commit answers through the
+        CPU Fast undoable path, so model and Live-index undo remain one paired
+        transaction. A V5o candidate's cached probability is only an
+        ahead-of-time ranking snapshot: the completed row supplies the
+        authoritative question start, and this method returns the freshly
+        evaluated causal probability without requiring those timestamps to
+        match. V5o follows the same ranking-versus-answer separation and also
+        atomically publishes its compact state and native history fingerprint.
         """
         self._require_open()
         if not isinstance(requeue_after_prediction, bool):
             raise TypeError("requeue_after_prediction must be a bool.")
-        if not isinstance(return_curves, bool):
-            raise TypeError("return_curves must be a bool.")
-        result, generation = self._runtime._live_process_answer(
+        return_curves = self._runtime._resolve_return_curves(
+            return_curves,
+            operation="live process_answer",
+        )
+        return self._runtime._live_process_answer(
             self._token,
             review_row,
             requeue_after_prediction=requeue_after_prediction,
             return_curves=return_curves,
             num_threads=num_threads,
+            facade=self,
         )
-        self._generation = generation
-        return result
 
     def undo_last_process(self) -> int:
         """Undo the latest live answer and all native index changes attached to it."""
@@ -794,14 +1218,14 @@ class RustLivePredictionSession:
     def upsert_candidates(self, candidates: Iterable[LiveCandidateSeed]) -> int:
         """Insert or replace seeds; changed candidates become refresh-priority."""
         self._require_open()
-        seeds = _materialize_native_live_seeds(candidates)
+        seeds = self._runtime._materialize_live_seeds(candidates)
         self._generation = self._runtime._rnn.live_upsert_candidates(self._token, seeds)
         return self._generation
 
     def replace_candidates(self, candidates: Iterable[LiveCandidateSeed]) -> int:
         """Atomically replace the transient universe and clear answer undo history."""
         self._require_open()
-        seeds = _materialize_native_live_seeds(candidates)
+        seeds = self._runtime._materialize_live_seeds(candidates)
         self._generation = self._runtime._rnn.live_replace_candidates(
             self._token, seeds
         )
@@ -905,10 +1329,24 @@ class RustLivePredictionSession:
                 self._mode != "gpu"
                 or self._fallback_mode is None
                 or not exc.retryable_on_cpu
+                or not exc.state_recoverable
             ):
                 raise
-            self.set_mode(self._fallback_mode)
-            return operation()
+            # Prediction is observational and the native refresh/reconciliation
+            # commit point has not run. Drop only derived GPU state, then make a
+            # generation-neutral executor switch for this one retry. If CPU
+            # prediction also fails, restore GPU mode before propagating so the
+            # failed operation changes neither session mode nor generation.
+            self._runtime.release_gpu()
+            fallback_mode = self._fallback_mode
+            self._runtime._rnn.live_set_mode_for_fallback(self._token, fallback_mode)
+            try:
+                result = operation()
+            except BaseException:
+                self._runtime._rnn.live_set_mode_for_fallback(self._token, "gpu")
+                raise
+            self._mode = fallback_mode
+            return result
 
     def _require_open(self) -> None:
         if self._closed:
@@ -925,7 +1363,36 @@ class RWKV_SRS:
     5489. The generic runtime wheel does not bundle model weights. A downstream
     distribution may install repository-owned weights under
     ``rwkv_srs/pretrained`` for named lookup; direct wheel users pass an
-    explicit ``.safetensors`` path through ``model=``.
+    explicit ``.safetensors`` path through ``model=``. V5o GPU prediction
+    attempts to retain the complete requested recurrent-state membership by
+    default. ``gpu_prediction_state_limit_bytes`` imposes an optional total
+    ceiling across all typed arenas (and all V5o partitions). Exceeding that
+    ceiling, a device binding limit, or available memory raises a retryable GPU
+    error so ``fallback_mode`` can select CPU. Set
+    ``allow_gpu_prediction_state_streaming=True`` only to opt into the slower
+    bounded state-upload fallback.
+
+    ``state_precision="fp16"`` stores canonical card/note recurrent tensors in
+    half precision on CPU and processing GPUs. The default is ``"fp32"``;
+    other streams and calculations stay FP32. Checkpoints retain the chosen
+    precision; FP16 checkpoints cannot be loaded as FP32. This lossy,
+    immutable option must be selected explicitly when reloading FP16 state. GPU
+    prediction mirror precision is separate from canonical state storage.
+
+    ``gpu_prediction_math="fp16"`` opts V1/V5o GPU predictions, including Live
+    refreshes, into optimized half arithmetic. Omission uses FP32 by default;
+    explicit ``"fp32"`` also overrides private diagnostic environment selectors.
+    The selection is immutable and independent of ``state_precision``. GPU
+    initialization tries optimized FP16, compatible FP16, then FP32 kernels;
+    ``gpu_profile()`` reports the actual selection and fallback reason. CPU
+    inference, processing and checkpoint contents do not use this setting.
+
+    ``checkpoint_model=`` supplies a relocated explicit ``.safetensors`` path
+    when restoring ``checkpoint=``. The checkpoint must record a model identity
+    and the replacement must match it exactly, including the artifact SHA-256.
+    It does not select different weights. Subsequent saves record the resolved
+    absolute replacement path; without an override, stored model lookup is
+    unchanged.
     """
 
     supports_native_review_batch_consistency = True
@@ -935,6 +1402,7 @@ class RWKV_SRS:
         *,
         model: str | Path | None = None,
         checkpoint: str | Path | None = None,
+        checkpoint_model: str | Path | None = None,
         cards: Iterable[ReviewInput] | None = None,
         device: Any = "cpu",
         dtype: Any = "float32",
@@ -942,19 +1410,36 @@ class RWKV_SRS:
         undo_limit: int = DEFAULT_UNDO_LIMIT,
         runtime_owner_thread: bool = False,
         cpu_mode: CpuMode = "oracle",
+        gpu_prediction_state_limit_bytes: int | None = None,
+        allow_gpu_prediction_state_streaming: bool = False,
+        state_precision: str = "fp32",
+        gpu_prediction_math: Literal["fp32", "fp16"] | None = None,
     ) -> None:
         if (model is None) == (checkpoint is None):
             raise ValueError("Pass exactly one of model=... or checkpoint=....")
+        if checkpoint_model is not None and checkpoint is None:
+            raise ValueError("checkpoint_model= is only valid when loading checkpoint=....")
         if cards is not None and checkpoint is None:
             raise ValueError("cards= is only valid when loading checkpoint=....")
 
         self.undo_limit = _validate_undo_limit(undo_limit)
         self.runtime_owner_thread = _validate_runtime_owner_thread(runtime_owner_thread)
         self.cpu_mode = _validate_cpu_mode(cpu_mode)
+        self._state_precision = _validate_state_precision(state_precision)
+        self._gpu_prediction_math = _validate_gpu_prediction_math(gpu_prediction_math)
+        self._gpu_prediction_state_limit_bytes = _gpu_prediction_state_limit_bytes(
+            gpu_prediction_state_limit_bytes
+        )
+        if not isinstance(allow_gpu_prediction_state_streaming, bool):
+            raise TypeError("allow_gpu_prediction_state_streaming must be a bool.")
+        self._allow_gpu_prediction_state_streaming = (
+            allow_gpu_prediction_state_streaming
+        )
         self.device = _normalize_device(device)
         self.dtype = _normalize_dtype(dtype)
         self.model_id: str | None = None
         self.model_path: Path | None = None
+        self._model_info: ModelArtifactInfo | None = None
         self.last_review_id: Any = None
         self.processed_review_count: int = 0
         self._history_digest: str | None = _INITIAL_HISTORY_DIGEST
@@ -967,10 +1452,11 @@ class RWKV_SRS:
         ) = None
 
         if checkpoint is not None:
-            requested_scope = (
-                None if cards is None else _CheckpointCardScope.from_cards(cards)
+            self._load_checkpoint(
+                checkpoint,
+                requested_cards=cards,
+                checkpoint_model=checkpoint_model,
             )
-            self._load_checkpoint(checkpoint, requested_scope=requested_scope)
             return
 
         self.model_id, self.model_path = _resolve_rust_model(model)
@@ -982,6 +1468,218 @@ class RWKV_SRS:
             seed=seed,
             undo_limit=self.undo_limit,
             runtime_owner_thread=self.runtime_owner_thread,
+            gpu_prediction_state_limit_bytes=self._gpu_prediction_state_limit_bytes,
+            allow_gpu_prediction_state_streaming=self._allow_gpu_prediction_state_streaming,
+            state_precision=self._state_precision,
+            gpu_prediction_math=self._gpu_prediction_math,
+        )
+        self._model_info = self._rnn.model_info()
+
+    @property
+    def state_precision(self) -> str:
+        """Canonical card/note storage precision; processing calculations remain FP32."""
+
+        return self._state_precision
+
+    @property
+    def gpu_prediction_math(self) -> str:
+        """Requested GPU prediction arithmetic; actual selection is in gpu_profile()."""
+
+        return self._gpu_prediction_math or "fp32"
+
+    def state_storage_info(self) -> dict[str, Any]:
+        """Return canonical neural payload bytes/counts in stream order.
+
+        Synchronizes deferred GPU processing first. Excludes model weights,
+        derived prediction mirrors, temporary buffers, metadata and undo frames.
+        """
+
+        return self._rnn._native_runtime.state_storage_info()
+
+    @property
+    def gpu_prediction_state_limit_bytes(self) -> int | None:
+        """Return the optional V5o complete-membership residency ceiling."""
+
+        return self._gpu_prediction_state_limit_bytes
+
+    @property
+    def allow_gpu_prediction_state_streaming(self) -> bool:
+        """Return whether V5o may stream state after residency cannot fit."""
+
+        return self._allow_gpu_prediction_state_streaming
+
+    @property
+    def model_info(self) -> ModelArtifactInfo:
+        """Return the immutable identity and capabilities of the loaded model."""
+
+        if self._model_info is None:  # pragma: no cover - constructor invariant.
+            raise RuntimeError("The runtime has no resolved model information.")
+        return self._model_info
+
+    @property
+    def model_version(self) -> str:
+        """Return the stable version selected from artifact metadata."""
+
+        return self.model_info.model_version
+
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        """Return immutable capabilities for the resolved model version."""
+
+        return self.model_info.capabilities
+
+    def _resolve_return_curves(
+        self,
+        value: _ReturnCurvesArgument,
+        *,
+        operation: str,
+    ) -> bool:
+        if isinstance(value, _ModelDefaultReturnCurves):
+            return self.capabilities.supports_curves
+        if not isinstance(value, bool):
+            raise TypeError("return_curves must be a bool.")
+        if value and not self.capabilities.supports_curves:
+            raise ValueError(
+                f"{operation}(return_curves=True) is unavailable for model version "
+                f"{self.model_version!r}; this model does not produce "
+                "retrievability curves."
+            )
+        return value
+
+    def _require_curve_capability(self, operation: str) -> None:
+        if not self.capabilities.supports_curves:
+            raise ValueError(
+                f"{operation} is unavailable for model version "
+                f"{self.model_version!r}; this model does not produce "
+                "retrievability curves."
+            )
+
+    def _coerce_predict_row(self, review: ReviewInput) -> dict[str, Any]:
+        row = _coerce_review(review)
+        _require_columns(row, _PREDICT_REQUIRED_COLUMNS)
+        return row
+
+    def _coerce_process_row(self, review: ReviewInput) -> dict[str, Any]:
+        row = _coerce_review(review)
+        _require_columns(row, _PROCESS_REQUIRED_COLUMNS)
+        return row
+
+    def _materialize_live_seeds(
+        self,
+        candidates: Iterable[LiveCandidateSeed],
+    ) -> list[LiveCandidateSeed]:
+        # The native Live parser owns the version-specific row contract. In
+        # particular, V5o seeds contain only the card identity;
+        # their operation-owned timing is derived from native state.
+        return _materialize_native_live_seeds(candidates)
+
+    def _live_rollover_phase_ms(
+        self,
+        value: int | None,
+        *,
+        operation: str,
+    ) -> int | None:
+        if self.model_version in {"v5o"}:
+            if value is None:
+                raise ValueError(
+                    f"{self.model_version.upper()} {operation} requires rollover_phase_ms."
+                )
+            return _validate_rollover_phase_ms(value)
+        if value is not None:
+            raise ValueError(f"V1 {operation} does not accept rollover_phase_ms.")
+        return None
+
+    def _live_target_timestamp(
+        self,
+        *,
+        target_timestamp_seconds: float | None,
+        target_timestamp_ms: int | None,
+        initial: bool,
+    ) -> tuple[float | None, int | None]:
+        """Normalize the model-specific Live target without changing units."""
+
+        seconds_name = (
+            "initial_target_timestamp_seconds"
+            if initial
+            else "target_timestamp_seconds"
+        )
+        milliseconds_name = (
+            "initial_target_timestamp_ms" if initial else "target_timestamp_ms"
+        )
+        if self.model_version in {"v5o"}:
+            if target_timestamp_seconds is not None:
+                raise ValueError(
+                    f"{self.model_version.upper()} Live prediction accepts {milliseconds_name}, "
+                    f"not {seconds_name}."
+                )
+            if target_timestamp_ms is None:
+                raise ValueError(
+                    f"{self.model_version.upper()} Live prediction requires {milliseconds_name}."
+                )
+            return None, _native_i64(target_timestamp_ms, milliseconds_name)
+        if target_timestamp_ms is not None:
+            raise ValueError(
+                f"V1 Live prediction accepts {seconds_name}, not {milliseconds_name}."
+            )
+        if target_timestamp_seconds is None:
+            raise ValueError(f"V1 Live prediction requires {seconds_name}.")
+        return _finite_float(target_timestamp_seconds, seconds_name), None
+
+    def _live_target_day(
+        self,
+        value: float | None,
+        timestamp_ms: int | None,
+        phase: int | None,
+        *,
+        initial: bool,
+    ) -> float:
+        name = "initial_target_day_offset" if initial else "target_day_offset"
+        if self.model_version != "v5o":
+            if value is None:
+                raise ValueError(f"{self.model_version.upper()} Live requires {name}.")
+            return _finite_float(value, name)
+        assert timestamp_ms is not None and phase is not None
+        day = (timestamp_ms - phase) // 86_400_000
+        if value is not None and _finite_float(value, name) != day:
+            raise ValueError(
+                f"V5o {name} must equal the day derived from target_timestamp_ms."
+            )
+        return float(day)
+
+    @property
+    def _history_fingerprint_schema(self):
+        return _history_fingerprint_schema(self.model_version)
+
+    def _chain_history_digest(self, previous_digest: str, row: ReviewInput) -> str:
+        if (
+            os.environ.get("RWKV_SRS_V1_SCALAR_NATIVE_HISTORY") != "0"
+            and self.model_version == "v1"
+            and type(row) is dict
+            and all(
+                type(row[field]) in _NATIVE_HISTORY_SCALAR_TYPES
+                for field in _PROCESS_REQUIRED_COLUMNS
+            )
+            # The transport stores scheduler state as f64; preserve Python's
+            # arbitrary-precision integer canonicalization on the cold edge.
+            and (
+                type(row["state"]) is not int
+                or -(1 << 53) <= row["state"] <= 1 << 53
+            )
+        ):
+            try:
+                digest, _ = _native.NativeReviewBatch([row]).history_advance(
+                    previous_digest
+                )
+                if digest is not None:
+                    return digest
+            except (TypeError, ValueError, OverflowError):
+                # Preserve scalar validation/error timing: batch parsing can
+                # reject a value before the legacy fingerprint would reject it.
+                pass
+        return _chain_digest(
+            previous_digest,
+            row,
+            schema=self._history_fingerprint_schema,
         )
 
     def close(self) -> None:
@@ -1021,14 +1719,16 @@ class RWKV_SRS:
     ) -> None:
         if facade._closed:
             return
-        try:
-            self._rnn.close_live_prediction_session(token)
-        finally:
-            self._undo_metadata_stack.clear()
-            facade._mark_closed()
-            current = self._active_live_session()
-            if current is facade:
-                self._live_session_ref = None
+        # Native validates the token before its infallible close commit. If
+        # that call raises, retain the facade/reference so callers can retry or
+        # close the parent runtime; otherwise an active native session would
+        # become unreachable while ordinary mutations remain blocked.
+        self._rnn.close_live_prediction_session(token)
+        self._undo_metadata_stack.clear()
+        facade._mark_closed()
+        current = self._active_live_session()
+        if current is facade:
+            self._live_session_ref = None
 
     def initialize_gpu(self, operation: GpuOperation = "predict") -> dict[str, Any]:
         """Initialize and retain the selected prediction or processing GPU cache."""
@@ -1058,6 +1758,10 @@ class RWKV_SRS:
         """Release model/state GPU buffers while retaining canonical CPU state."""
         return self._rnn.release_gpu()
 
+    def v5o_cpu_kernel(self) -> str:
+        """Return the selected V5o Fast CPU kernel without changing modes."""
+        return self._rnn.v5o_cpu_kernel()
+
     def __enter__(self) -> RWKV_SRS:
         return self
 
@@ -1077,8 +1781,19 @@ class RWKV_SRS:
         num_threads: int | None = None,
     ) -> float:
         """Return the immediate success probability without modifying state."""
-        row = _coerce_review(review)
-        _require_columns(row, _PREDICT_REQUIRED_COLUMNS)
+        if self.model_version == "v5o":
+            from rwkv_srs.backends import _v5o
+
+            return _v5o.predict_many(
+                self,
+                [review],
+                batch_size=1,
+                mode=self.cpu_mode,
+                num_threads=_native_num_threads(
+                    num_threads, default=DEFAULT_PREDICT_THREADS
+                ),
+            )[0]
+        row = self._coerce_predict_row(review)
         self._require_loaded_state(row)
         return self._predict_row(
             row,
@@ -1090,7 +1805,7 @@ class RWKV_SRS:
 
     def predict_many(
         self,
-        reviews: Iterable[ReviewInput] | PredictionBatch,
+        reviews: Iterable[ReviewInput] | PredictionBatch | V5oReviewBatch,
         *,
         batch_size: int | None = None,
         num_threads: int | None = None,
@@ -1106,9 +1821,43 @@ class RWKV_SRS:
         follow the constructor's process-wide ``cpu_mode``. GPU errors remain
         strict by default. Supplying ``fallback_mode="oracle"`` or ``"fast"``
         releases the failed GPU cache and retries the immutable call on CPU.
+        For V5o this includes a complete prediction membership that cannot fit
+        the runtime's optional residency ceiling; state streaming is attempted
+        only when explicitly enabled at construction.
         A prebuilt :class:`~rwkv_srs.PredictionBatch` bypasses repeated Python
-        mapping materialization and native field parsing on every call.
+        mapping materialization and native field parsing on every call. V5o
+        uses its distinct versioned :class:`~rwkv_srs.V5oReviewBatch`; mapping
+        inputs are parsed into that transport once, and all three executors
+        honor the requested native batch bound. For V5o GPU calls this bound is
+        capped internally at the portable 1,024-row streaming hint. Once the
+        complete immutable membership is resident, capable adapters may
+        coalesce as many as 131,072 rows into one dispatch. ``num_threads`` also
+        controls the stable-order CPU feature-preparation pool used to feed
+        those GPU dispatches.
+        V5o accepts :class:`~rwkv_srs.V5oReviewBatch` or mappings and uses the
+        same complete-membership policy, with residency partitioned across
+        per-buffer limits. GPU prediction uses capability-validated FP16
+        observational state/weight storage when available, falling back to
+        FP32 storage; arithmetic and recurrent processing state stay FP32.
+        Small explicit batch sizes remain dispatch bounds; larger resident
+        calls coalesce within each partition. Predictions never mutate V5o's
+        recurrent state, compact correction memory, or history fingerprint.
         """
+        if self.model_version == "v5o":
+            from rwkv_srs.backends import _v5o
+
+            return _v5o.predict_many(
+                self,
+                reviews,
+                batch_size=batch_size,
+                num_threads=_native_num_threads(
+                    num_threads, default=DEFAULT_PREDICT_MANY_THREADS
+                ),
+                mode="oracle" if mode is None else mode,
+                fallback_mode=fallback_mode,
+            )
+        if isinstance(reviews, V5oReviewBatch):
+            raise ValueError("V5oReviewBatch requires a V5o model runtime.")
         mode = "oracle" if mode is None else _validate_execution_mode(mode)
         fallback_mode = (
             None if fallback_mode is None else _validate_cpu_mode(fallback_mode)
@@ -1184,7 +1933,7 @@ class RWKV_SRS:
 
     def predict_many_f32(
         self,
-        reviews: Iterable[ReviewInput] | PredictionBatch,
+        reviews: Iterable[ReviewInput] | PredictionBatch | V5oReviewBatch,
         *,
         batch_size: int | None = None,
         num_threads: int | None = None,
@@ -1199,6 +1948,11 @@ class RWKV_SRS:
         executors produce FP32 probabilities before widening them for the
         ordinary Python list contract, so the compact result preserves those
         exact FP32 values. ``"oracle"`` is intentionally unsupported.
+        V5o accepts :class:`~rwkv_srs.V5oReviewBatch` or mappings parsed into one
+        once and forwards the complete immutable prediction transaction to
+        native code. It uses the same GPU precision policy and
+        capability-derived dispatches as its list-returning API across resident
+        shards; result values are FP32 regardless of cache storage precision.
 
         Callers that need a normal ``list[float]`` should continue using
         :meth:`predict_many`; converting this array back into a list merely
@@ -1211,14 +1965,28 @@ class RWKV_SRS:
         remains the frozen correctness oracle rather than a production
         performance surface.
         """
-        mode = _validate_execution_mode(mode)
-        if mode == "oracle":
+        validated_mode = _validate_execution_mode(mode)
+        if self.model_version == "v5o":
+            from rwkv_srs.backends import _v5o
+
+            return _v5o.predict_many_f32(
+                self,
+                reviews,
+                batch_size=batch_size,
+                num_threads=_native_num_threads(
+                    num_threads, default=DEFAULT_PREDICT_MANY_THREADS
+                ),
+                mode=validated_mode,
+            )
+        if isinstance(reviews, V5oReviewBatch):
+            raise ValueError("V5oReviewBatch requires a V5o model runtime.")
+        if validated_mode == "oracle":
             raise ValueError(
                 "predict_many_f32 mode must be 'fast' or 'gpu'; "
                 "the Oracle result is available through predict_many()."
             )
-        fast = mode == "fast"
-        gpu = mode == "gpu"
+        fast = validated_mode == "fast"
+        gpu = validated_mode == "gpu"
         rows: list[dict[str, Any]] | PredictionBatch
         if isinstance(reviews, PredictionBatch):
             rows = reviews
@@ -1251,8 +2019,10 @@ class RWKV_SRS:
         self,
         candidates: Iterable[LiveCandidateSeed],
         *,
-        initial_target_timestamp_seconds: float,
-        initial_target_day_offset: float,
+        initial_target_day_offset: float | None = None,
+        initial_target_timestamp_seconds: float | None = None,
+        initial_target_timestamp_ms: int | None = None,
+        initial_rollover_phase_ms: int | None = None,
         order: LiveOrder = "retrievability_ascending",
         mode: ExecutionMode = "gpu",
         batch_size: int | None = None,
@@ -1270,6 +2040,14 @@ class RWKV_SRS:
         those rows or probabilities in Python. With ``mode="gpu"``, an explicit
         CPU ``fallback_mode`` retries recoverable prediction failures and leaves
         the session in that CPU mode; strict GPU behavior remains the default.
+        V5o GPU sessions use the portable 1,024-row hint for bounded input
+        preparation/streaming. Complete resident memberships can coalesce
+        larger dispatches up to the adapter's validated limit; explicit
+        batch sizes below that hint remain dispatch bounds.
+        V1 requires ``initial_target_timestamp_seconds``; V5o requires the exact
+        integer ``initial_target_timestamp_ms`` and
+        ``initial_rollover_phase_ms``. V5o derives the day internally and needs
+        only ``card_id`` in each seed row.
         """
         active = self._active_live_session()
         if active is not None:
@@ -1281,15 +2059,26 @@ class RWKV_SRS:
         )
         if fallback_mode is not None and mode != "gpu":
             raise ValueError("fallback_mode is only valid when mode='gpu'.")
+        if self.model_version == "v5o":
+            from rwkv_srs.backends import _v5o
+
+            _v5o.execution_mode(mode, fallback_mode, prediction=True)
         refresh_limit = _positive_int(refresh_limit, "refresh_limit")
         if not isinstance(profiling, bool):
             raise TypeError("profiling must be a bool.")
-        timestamp = _finite_float(
-            initial_target_timestamp_seconds,
-            "initial_target_timestamp_seconds",
+        timestamp_seconds, timestamp_ms = self._live_target_timestamp(
+            target_timestamp_seconds=initial_target_timestamp_seconds,
+            target_timestamp_ms=initial_target_timestamp_ms,
+            initial=True,
         )
-        day = _finite_float(initial_target_day_offset, "initial_target_day_offset")
-        seeds = _materialize_native_live_seeds(candidates)
+        rollover_phase = self._live_rollover_phase_ms(
+            initial_rollover_phase_ms,
+            operation="Live prediction session creation",
+        )
+        day = self._live_target_day(
+            initial_target_day_offset, timestamp_ms, rollover_phase, initial=True
+        )
+        seeds = self._materialize_live_seeds(candidates)
         resolved_batch_size = _predict_many_batch_size(
             batch_size,
             lightning=mode == "fast",
@@ -1308,8 +2097,10 @@ class RWKV_SRS:
         try:
             token, initial_value = self._rnn.create_live_prediction_session(
                 seeds,
-                initial_target_timestamp_seconds=timestamp,
+                initial_target_timestamp_seconds=timestamp_seconds,
+                initial_target_timestamp_ms=timestamp_ms,
                 initial_target_day_offset=day,
+                initial_rollover_phase_ms=rollover_phase,
                 order=order,
                 mode=effective_mode,
                 batch_size=resolved_batch_size,
@@ -1331,8 +2122,10 @@ class RWKV_SRS:
             )
             token, initial_value = self._rnn.create_live_prediction_session(
                 seeds,
-                initial_target_timestamp_seconds=timestamp,
+                initial_target_timestamp_seconds=timestamp_seconds,
+                initial_target_timestamp_ms=timestamp_ms,
                 initial_target_day_offset=day,
+                initial_rollover_phase_ms=rollover_phase,
                 order=order,
                 mode=effective_mode,
                 batch_size=resolved_batch_size,
@@ -1373,67 +2166,103 @@ class RWKV_SRS:
         self,
         review: ReviewInput,
         *,
-        return_curves: bool = True,
+        return_curves: _ReturnCurvesArgument = _MODEL_DEFAULT_RETURN_CURVES,
         num_threads: int | None = None,
     ) -> _ProcessResult:
         """Return the immediate probability, then update inference state.
 
-        Pass ``return_curves=False`` to return only the probability and skip
-        calculation and materialization of the post-review curve heads.
+        V1 returns its curve by default. V5o defaults to its immediate Pass
+        probability because that model has no curve head. Pass
+        ``return_curves=False`` explicitly to request the compact V1 result.
+        V5o returns ``None`` for an unpredicted first retained answer, and an
+        immediate Pass probability for subsequent answers.
         """
         self._require_no_active_live_session("process")
-        if not isinstance(return_curves, bool):
-            raise TypeError("return_curves must be a bool.")
-        row = _coerce_review(review)
-        _require_columns(row, _PROCESS_REQUIRED_COLUMNS)
+        return_curves = self._resolve_return_curves(
+            return_curves,
+            operation="process",
+        )
+        if self.model_version == "v5o":
+            from rwkv_srs.backends import _v5o
+
+            return _v5o.process_one(
+                self,
+                review,
+                undoable=False,
+                num_threads=_native_num_threads(
+                    num_threads, default=DEFAULT_PROCESS_THREADS
+                ),
+            )
+        row = self._coerce_process_row(review)
         self._require_loaded_state(row)
         next_history_digest = None
         if self._history_digest is not None:
-            next_history_digest = _chain_digest(self._history_digest, row)
+            next_history_digest = self._chain_history_digest(self._history_digest, row)
 
         self._clear_undo_history()
-        result = self._rnn.process_row(
-            row,
-            return_curves=return_curves,
-            num_threads=_native_num_threads(
-                num_threads,
-                default=DEFAULT_PROCESS_THREADS,
-            ),
-        )
-        self.last_review_id = _normalize_review_id(row["review_id"])
-        if next_history_digest is not None:
-            self._history_digest = next_history_digest
-            self.processed_review_count += 1
+        publication_before = self._mutation_publication_snapshot()
+        token = self._rnn.begin_mutation()
+        try:
+            result = self._rnn.process_row(
+                row,
+                return_curves=return_curves,
+                num_threads=_native_num_threads(
+                    num_threads,
+                    default=DEFAULT_PROCESS_THREADS,
+                ),
+            )
+            self.last_review_id = _normalize_review_id(row["review_id"])
+            if next_history_digest is not None:
+                self._history_digest = next_history_digest
+                self.processed_review_count += 1
+            self._prepare_process_publication(result)
+        except BaseException:
+            self._abort_native_mutation(token, publication_before)
+            raise
+        self._commit_native_mutation(token, publication_before)
         return result
 
     def undoable_process(
         self,
         review: ReviewInput,
         *,
-        return_curves: bool = True,
+        return_curves: _ReturnCurvesArgument = _MODEL_DEFAULT_RETURN_CURVES,
         num_threads: int | None = None,
     ) -> _ProcessResult:
         """Process one review and record enough Rust state to undo it.
 
-        Pass ``return_curves=False`` to return only the probability and skip
-        calculation and materialization of the post-review curve heads.
+        V1 returns its curve by default. V5o defaults to its immediate Pass
+        probability because that model has no curve head.
         """
         self._require_no_active_live_session("undoable_process")
-        if not isinstance(return_curves, bool):
-            raise TypeError("return_curves must be a bool.")
+        return_curves = self._resolve_return_curves(
+            return_curves,
+            operation="undoable_process",
+        )
+        if self.model_version == "v5o":
+            from rwkv_srs.backends import _v5o
+
+            return _v5o.process_one(
+                self,
+                review,
+                undoable=True,
+                num_threads=_native_num_threads(
+                    num_threads, default=DEFAULT_PROCESS_THREADS
+                ),
+            )
         if self.undo_limit == 0:
             raise UndoUnavailableError(
                 "undoable_process is disabled because undo_limit=0."
             )
-        row = _coerce_review(review)
-        _require_columns(row, _PROCESS_REQUIRED_COLUMNS)
+        row = self._coerce_process_row(review)
         self._require_loaded_state(row)
         previous_metadata = self._undo_metadata_snapshot()
         next_history_digest = None
         if self._history_digest is not None:
-            next_history_digest = _chain_digest(self._history_digest, row)
+            next_history_digest = self._chain_history_digest(self._history_digest, row)
 
-        native_depth_before = self._rnn.undo_depth()
+        publication_before = self._mutation_publication_snapshot()
+        token = self._rnn.begin_mutation()
         try:
             result = self._rnn.undoable_process_row(
                 row,
@@ -1447,13 +2276,17 @@ class RWKV_SRS:
             if next_history_digest is not None:
                 self._history_digest = next_history_digest
                 self.processed_review_count += 1
+            # Publish into a new deque.  The prior deque remains intact in the
+            # transaction snapshot even if append/trim allocation or signal
+            # delivery fails at a full undo ring.
+            self._undo_metadata_stack = deque(publication_before[3])
             self._undo_metadata_stack.append(previous_metadata)
             self._trim_undo_metadata_stack()
-            return result
-        except Exception:
-            if self._rnn.undo_depth() > native_depth_before:
-                self._rnn.undo_last_process()
+        except BaseException:
+            self._abort_native_mutation(token, publication_before)
             raise
+        self._commit_native_mutation(token, publication_before)
+        return result
 
     def undo_last_process(self) -> int:
         """Undo the latest `undoable_process()` call and return remaining depth."""
@@ -1492,14 +2325,14 @@ class RWKV_SRS:
 
     def process_many(
         self,
-        reviews: Iterable[ReviewInput] | ReviewBatch,
+        reviews: Iterable[ReviewInput] | ReviewBatch | V5oReviewBatch,
         *,
         batch_size: int | None = None,
         return_curves: bool = False,
         num_threads: int | None = None,
         mode: ExecutionMode | None = None,
         fallback_mode: CpuMode | None = None,
-    ) -> list[float] | list[tuple[float, ReviewCurve]]:
+    ) -> _ProcessResults:
         """Sequentially process review rows and update inference state.
 
         Inputs are consumed in ordered batches so long histories do not need to
@@ -1507,7 +2340,7 @@ class RWKV_SRS:
         mutating process path, so calling it clears undo history immediately
         even if there are no rows or later validation rejects the input.
 
-        With ``mode="gpu"``, this uses the FP32 associative-scan
+        For V1, ``mode="gpu"`` uses the FP32 associative-scan
         executor and lazily materializes its flat FP32 state before later CPU
         operations. For a sized input of at least 200,000 rows, the executor
         keeps all process state in a sharded GPU arena for the duration of the
@@ -1522,10 +2355,36 @@ class RWKV_SRS:
         synchronizes any safely committed GPU prefix, processes the exact
         remaining suffix on CPU, and keeps later input batches on CPU. Without
         fallback, ``GpuError.committed_rows`` and ``partial_results`` expose the
-        complete successful prefix of this public call. A process fallback mode
-        must match the runtime's constructor ``cpu_mode``.
+        complete successful prefix of this public call. For V1, a process
+        fallback mode must match the runtime's constructor ``cpu_mode``.
+
+        V5o has no curves. Its mapping rows are parsed once into a versioned
+        :class:`~rwkv_srs.V5oReviewBatch`, and Oracle, Fast, and GPU share those
+        typed inputs. V5o CPU selection is per call and does not claim V1's
+        process-wide profile. Each V5o GPU chunk is transactional: a failure
+        commits zero rows from that chunk, reports complete earlier chunks,
+        and an explicit fallback retries only the uncommitted chunk and suffix.
+        The public V5o GPU path limits native transactions to 1,024 rows for
+        portability; a larger ``batch_size`` remains a valid upper bound.
         """
         self._require_no_active_live_session("process_many")
+        if self.model_version == "v5o":
+            from rwkv_srs.backends import _v5o
+
+            self._resolve_return_curves(return_curves, operation="process_many")
+            return _v5o.process_many(
+                self,
+                reviews,
+                output=True,
+                batch_size=batch_size,
+                mode=mode,
+                num_threads=_native_num_threads(
+                    num_threads, default=DEFAULT_PROCESS_MANY_THREADS
+                ),
+                fallback_mode=fallback_mode,
+            )
+        if isinstance(reviews, V5oReviewBatch):
+            raise ValueError("V5oReviewBatch requires a V5o model runtime.")
         mode = self.cpu_mode if mode is None else _validate_execution_mode(mode)
         fallback_mode = (
             None if fallback_mode is None else _validate_cpu_mode(fallback_mode)
@@ -1544,9 +2403,10 @@ class RWKV_SRS:
                 f"with cpu_mode={self.cpu_mode!r}; Rust CPU modes are process-wide. "
                 f"Start a fresh interpreter and construct RWKV_SRS(cpu_mode={mode!r})."
             )
+        v1_reviews = cast(Iterable[ReviewInput] | ReviewBatch, reviews)
         if mode == "gpu":
             return self._process_many_gpu_scan_impl(
-                reviews,
+                v1_reviews,
                 batch_size=batch_size,
                 return_curves=return_curves,
                 num_threads=num_threads,
@@ -1554,37 +2414,86 @@ class RWKV_SRS:
             )
         if mode == "fast":
             return self._process_many_pipeline_impl(
-                reviews,
+                v1_reviews,
                 batch_size=batch_size,
                 return_curves=return_curves,
                 num_threads=num_threads,
             )
-        bulk_layered = _process_many_bulk_enabled()
+        bulk_layered = self.state_precision == "fp32" and _process_many_bulk_enabled()
         return self._process_many_impl(
-            reviews,
+            v1_reviews,
             batch_size=batch_size,
             return_curves=return_curves,
             num_threads=num_threads,
             bulk_layered=bulk_layered,
         )
 
+    def rebuild_retained_history(
+        self,
+        reviews: Iterable[ReviewInput] | V5oReviewBatch,
+        *,
+        cards: Iterable[ReviewInput],
+        rollover_phase_ms: int,
+        batch_size: int | None = None,
+        num_threads: int | None = None,
+        mode: ExecutionMode | None = None,
+    ) -> int:
+        """Atomically replace V5o state using the complete retained history.
+
+        Use this after card deletions or changes to note/deck/preset/creation
+        metadata. ``cards`` is the complete current catalog, including unreviewed
+        cards. Its metadata and the explicit rollover phase override values in
+        review rows. Rows absent from that catalog are discarded before answer
+        parsing; surviving rows must be ordered by finish time/source ordinal.
+
+        Replay restarts causal identity allocation from the persisted seed,
+        using Oracle, Fast, or GPU execution. The return value is the number of
+        retained reviews. Success clears undo and any selective-checkpoint scope
+        or backing dependency. Close an active Live Session before rebuilding.
+
+        Failure publishes no prefix and preserves the previous logical state,
+        history and undo. GPU cache residency may change. Atomic replacement
+        temporarily holds old and new state plus parsed retained rows in RAM;
+        ``batch_size`` bounds execution chunks, not that total memory cost.
+        """
+        self._require_no_active_live_session("rebuild_retained_history")
+        if self.model_version != "v5o":
+            raise ValueError("rebuild_retained_history requires a V5o model.")
+        from rwkv_srs.backends import _v5o
+
+        return _v5o.rebuild_retained_history(
+            self,
+            reviews,
+            cards=cards,
+            rollover_phase_ms=rollover_phase_ms,
+            batch_size=batch_size,
+            mode=mode,
+            num_threads=_native_num_threads(
+                num_threads, default=DEFAULT_PROCESS_MANY_THREADS
+            ),
+        )
+
     def build_state_only(
         self,
-        reviews: Iterable[ReviewInput] | ReviewBatch,
+        reviews: Iterable[ReviewInput] | ReviewBatch | V5oReviewBatch,
         *,
         batch_size: int | None = None,
         num_threads: int | None = None,
         mode: ExecutionMode | None = None,
     ) -> int:
-        """Build canonical state from answers without calculating predictions.
+        """Build canonical state from answers without returning predictions.
+
+        V5o still evaluates eligible immediate predictions internally because
+        their error updates compact memory. Skipping those predictions would
+        produce different state from process_many().
 
         This consumes the same ordered review rows and updates the same history
         metadata as :meth:`process_many`, but returns only the number of
         committed reviews. It supports the runtime's configured ``oracle`` or
-        ``fast`` CPU mode and a dedicated ``gpu`` path that omits query rows,
+        ``fast`` CPU mode. V1's dedicated ``gpu`` path omits query rows,
         prediction heads, curves, and prediction readback.
 
-        A sized GPU input of at least 200,000 rows automatically uses sharded,
+        For V1, a sized GPU input of at least 200,000 rows automatically uses sharded,
         fully resident process state. This reduces per-batch host transfer and
         materialization work at the cost of higher transient GPU memory. It is
         synchronized before checkpointing or CPU work and is never serialized
@@ -1595,8 +2504,31 @@ class RWKV_SRS:
         Native work is transactional within each public batch. If a later
         input batch fails, earlier successful batches remain committed and the
         runtime metadata continues to describe that committed prefix.
+
+        V5o accepts mappings or :class:`~rwkv_srs.V5oReviewBatch`, supports
+        Oracle, Fast, and GPU modes, and omits result transport rather than the
+        predictions required for compact-state updates. Its GPU chunks are all-or-nothing;
+        a translated :class:`GpuError` reports the complete earlier prefix so
+        callers can explicitly resume the remaining suffix on CPU.
+        Public V5o GPU transactions are limited to 1,024 rows; larger requested
+        batch bounds are split while CPU modes retain their existing defaults.
         """
         self._require_no_active_live_session("build_state_only")
+        if self.model_version == "v5o":
+            from rwkv_srs.backends import _v5o
+
+            return _v5o.process_many(
+                self,
+                reviews,
+                output=False,
+                batch_size=batch_size,
+                mode=mode,
+                num_threads=_native_num_threads(
+                    num_threads, default=DEFAULT_PROCESS_MANY_THREADS
+                ),
+            )
+        if isinstance(reviews, V5oReviewBatch):
+            raise ValueError("V5oReviewBatch requires a V5o model runtime.")
         mode = self.cpu_mode if mode is None else _validate_execution_mode(mode)
         if mode == "gpu":
             return self._build_state_only_gpu_scan_impl(
@@ -1646,7 +2578,10 @@ class RWKV_SRS:
         batch_size: int | None,
         num_threads: int | None,
     ) -> int:
-        fully_resident_state = _prefer_fully_resident_gpu_process_state(reviews)
+        fully_resident_state = (
+            self.state_precision == "fp16"
+            or _prefer_fully_resident_gpu_process_state(reviews)
+        )
         if batch_size is None:
             batch_size = DEFAULT_GPU_BUILD_STATE_ONLY_BATCH_SIZE
         resolved_threads = _native_num_threads(
@@ -1707,7 +2642,10 @@ class RWKV_SRS:
         num_threads: int | None,
         fallback_mode: CpuMode | None,
     ) -> list[float] | list[tuple[float, ReviewCurve]]:
-        fully_resident_state = _prefer_fully_resident_gpu_process_state(reviews)
+        fully_resident_state = (
+            self.state_precision == "fp16"
+            or _prefer_fully_resident_gpu_process_state(reviews)
+        )
         requested_batch_size = batch_size
         if batch_size is None:
             batch_size = DEFAULT_GPU_PROCESS_MANY_BATCH_SIZE
@@ -1721,7 +2659,9 @@ class RWKV_SRS:
             default=DEFAULT_PROCESS_MANY_THREADS,
         )
         fallback_bulk_layered = (
-            _process_many_bulk_enabled() if fallback_mode == "oracle" else False
+            self.state_precision == "fp32" and _process_many_bulk_enabled()
+            if fallback_mode == "oracle"
+            else False
         )
         self._clear_undo_history()
         results: list[_ProcessResult] = []
@@ -1762,18 +2702,24 @@ class RWKV_SRS:
                     bulk_layered=fallback_bulk_layered,
                 )
                 continue
+            completed_before_batch = len(results)
             try:
-                results.extend(
-                    self._process_many_gpu_scan_rows(
-                        rows,
-                        return_curves=return_curves,
-                        num_threads=resolved_threads,
-                        defer_cpu_state=True,
-                        fully_resident_state=fully_resident_state,
-                    )
+                batch_results = self._process_many_gpu_scan_rows(
+                    rows,
+                    return_curves=return_curves,
+                    num_threads=resolved_threads,
+                    defer_cpu_state=True,
+                    fully_resident_state=fully_resident_state,
+                    result_sink=results,
                 )
+                # The built-in helper publishes into ``result_sink`` before
+                # crossing the native commit point. Keep compatibility with
+                # tests/downstream instrumentation that replaces this private
+                # helper and only returns its results.
+                if len(results) == completed_before_batch:
+                    results.extend(cast(list[_ProcessResult], batch_results))
+                    self._prepare_process_publication(batch_results, results)
             except GpuError as exc:
-                completed_before_batch = len(results)
                 if (
                     fallback_mode is None
                     or not exc.retryable_on_cpu
@@ -1782,6 +2728,22 @@ class RWKV_SRS:
                     exc._prepend_process_progress(completed_before_batch, results)
                     raise
                 results.extend(cast(tuple[_ProcessResult, ...], exc.partial_results))
+                if exc.partial_results:
+                    # V1 GPU makes this exact prefix authoritative internally.
+                    # Publish its optional output once before retrying the suffix.
+                    try:
+                        self._prepare_process_publication(exc.partial_results, results)
+                    except Exception as publication_error:
+                        raise GpuProcessError(
+                            "Could not publish a committed GPU process prefix: "
+                            f"{publication_error}",
+                            operation="process",
+                            phase="result_publication",
+                            committed_rows=len(results),
+                            partial_results=results,
+                            state_recoverable=True,
+                            retryable_on_cpu=False,
+                        ) from publication_error
                 try:
                     self.release_gpu()
                 except GpuError as synchronization_error:
@@ -1820,17 +2782,19 @@ class RWKV_SRS:
             chunk = rows._slice(start, min(start + batch_size, len(rows)))
             try:
                 if mode == "fast":
-                    chunk_results = self._process_many_pipeline_rows(
+                    self._process_many_pipeline_rows(
                         chunk,
                         return_curves=return_curves,
                         num_threads=num_threads,
+                        result_sink=results,
                     )
                 else:
-                    chunk_results = self._process_many_rows(
+                    self._process_many_rows(
                         chunk,
                         return_curves=return_curves,
                         num_threads=num_threads,
                         bulk_layered=bulk_layered,
+                        result_sink=results,
                     )
             except Exception as exc:
                 if not results:
@@ -1844,7 +2808,6 @@ class RWKV_SRS:
                     state_recoverable=True,
                     retryable_on_cpu=False,
                 ) from exc
-            results.extend(cast(list[_ProcessResult], chunk_results))
 
     def _process_many_bulk_layered(
         self,
@@ -1884,13 +2847,12 @@ class RWKV_SRS:
             reviews,
             batch_size=batch_size,
         ):
-            results.extend(
-                self._process_many_rows(
-                    rows,
-                    return_curves=return_curves,
-                    num_threads=resolved_threads,
-                    bulk_layered=bulk_layered,
-                )
+            self._process_many_rows(
+                rows,
+                return_curves=return_curves,
+                num_threads=resolved_threads,
+                bulk_layered=bulk_layered,
+                result_sink=results,
             )
         return cast(_ProcessResults, results)
 
@@ -1914,12 +2876,11 @@ class RWKV_SRS:
             reviews,
             batch_size=batch_size,
         ):
-            results.extend(
-                self._process_many_pipeline_rows(
-                    rows,
-                    return_curves=return_curves,
-                    num_threads=resolved_threads,
-                )
+            self._process_many_pipeline_rows(
+                rows,
+                return_curves=return_curves,
+                num_threads=resolved_threads,
+                result_sink=results,
             )
         return cast(_ProcessResults, results)
 
@@ -1929,6 +2890,7 @@ class RWKV_SRS:
         retention_probability: float,
     ) -> float | None:
         """Return when a processed-review curve first falls below a threshold."""
+        self._require_curve_capability("get_interval")
         return get_interval(curve, retention_probability)
 
     def get_probability(
@@ -1937,6 +2899,7 @@ class RWKV_SRS:
         elapsed_seconds: float,
     ) -> float:
         """Return the curve probability at an elapsed-second interval."""
+        self._require_curve_capability("get_probability")
         return get_probability(curve, elapsed_seconds)
 
     def get_probability_many(
@@ -1945,10 +2908,14 @@ class RWKV_SRS:
         elapsed_seconds: Iterable[float],
     ) -> list[float]:
         """Return pairwise probabilities for curves and elapsed intervals."""
+        self._require_curve_capability("get_probability_many")
         return get_probability_many(curves, elapsed_seconds)
 
     def _predict_row(self, row: dict[str, Any], *, num_threads: int | None) -> float:
-        return self._rnn.imm_predict_probability(row, num_threads=num_threads)
+        return self._rnn.imm_predict_probability(
+            row,
+            num_threads=num_threads,
+        )
 
     def _live_process_answer(
         self,
@@ -1958,19 +2925,36 @@ class RWKV_SRS:
         requeue_after_prediction: bool,
         return_curves: bool,
         num_threads: int | None,
-    ) -> tuple[_ProcessResult, int]:
+        facade: RustLivePredictionSession,
+    ) -> _ProcessResult:
         if self.undo_limit == 0:
             raise UndoUnavailableError(
                 "live process_answer is disabled because undo_limit=0."
             )
-        row = _coerce_review(review)
-        _require_columns(row, _PROCESS_REQUIRED_COLUMNS)
+        if self.model_version == "v5o":
+            from rwkv_srs.backends import _v5o
+
+            return _v5o.process_live_answer(
+                self,
+                token,
+                review,
+                facade=facade,
+                requeue=requeue_after_prediction,
+                num_threads=num_threads,
+            )
+        row = self._coerce_process_row(review)
         self._require_loaded_state(row)
         previous_metadata = self._undo_metadata_snapshot()
         next_history_digest = None
         if self._history_digest is not None:
-            next_history_digest = _chain_digest(self._history_digest, row)
-        native_depth_before = self._rnn.undo_depth()
+            next_history_digest = self._chain_history_digest(self._history_digest, row)
+        publication_before = self._mutation_publication_snapshot()
+        facade_generation_before = facade._generation
+        mutation_token = self._rnn.begin_mutation()
+
+        def restore_facade_generation() -> None:
+            facade._generation = facade_generation_before
+
         try:
             result, generation = self._rnn.live_process_answer(
                 token,
@@ -1986,13 +2970,20 @@ class RWKV_SRS:
             if next_history_digest is not None:
                 self._history_digest = next_history_digest
                 self.processed_review_count += 1
+            self._undo_metadata_stack = deque(publication_before[3])
             self._undo_metadata_stack.append(previous_metadata)
             self._trim_undo_metadata_stack()
-            return result, generation
-        except Exception:
-            if self._rnn.undo_depth() > native_depth_before:
-                self._rnn.live_undo_last_process(token)
+            facade._generation = generation
+        except BaseException:
+            if self._abort_native_mutation(mutation_token, publication_before):
+                restore_facade_generation()
             raise
+        self._commit_native_mutation(
+            mutation_token,
+            publication_before,
+            on_abort=restore_facade_generation,
+        )
+        return result
 
     def _live_undo_last_process(self, token: int) -> tuple[int, int]:
         if not self._undo_metadata_stack:
@@ -2020,16 +3011,43 @@ class RWKV_SRS:
         return_curves: bool,
         num_threads: int | None,
         bulk_layered: bool = False,
+        result_sink: list[_ProcessResult] | None = None,
     ) -> list[float] | list[tuple[float, ReviewCurve]]:
         prepared_metadata = self._prepare_processed_batch(rows)
-        results = self._rnn.process_batch(
-            rows,
-            return_curves=return_curves,
-            num_threads=num_threads,
-            packed=not bulk_layered,
-            bulk_layered=bulk_layered,
+        publication_before = self._mutation_publication_snapshot()
+        sink_length = None if result_sink is None else len(result_sink)
+        token = self._rnn.begin_mutation()
+
+        def restore_result_sink() -> None:
+            if result_sink is not None and sink_length is not None:
+                del result_sink[sink_length:]
+
+        try:
+            results = self._rnn.process_batch(
+                rows,
+                return_curves=return_curves,
+                num_threads=num_threads,
+                packed=not bulk_layered,
+                bulk_layered=bulk_layered,
+            )
+            if len(results) != len(rows):
+                raise RuntimeError(
+                    "Native process_many prepared "
+                    f"{len(results)} results for a {len(rows)}-row batch."
+                )
+            if result_sink is not None:
+                result_sink.extend(cast(list[_ProcessResult], results))
+            self._commit_processed_batch(rows, prepared_metadata=prepared_metadata)
+            self._prepare_process_publication(results, result_sink)
+        except BaseException:
+            if self._abort_native_mutation(token, publication_before):
+                restore_result_sink()
+            raise
+        self._commit_native_mutation(
+            token,
+            publication_before,
+            on_abort=restore_result_sink,
         )
-        self._commit_processed_batch(rows, prepared_metadata=prepared_metadata)
         return results
 
     def _process_many_pipeline_rows(
@@ -2038,14 +3056,41 @@ class RWKV_SRS:
         *,
         return_curves: bool,
         num_threads: int | None,
+        result_sink: list[_ProcessResult] | None = None,
     ) -> list[float] | list[tuple[float, ReviewCurve]]:
         prepared_metadata = self._prepare_processed_batch(rows)
-        results = self._rnn.process_batch_pipeline(
-            rows,
-            return_curves=return_curves,
-            num_threads=num_threads,
+        publication_before = self._mutation_publication_snapshot()
+        sink_length = None if result_sink is None else len(result_sink)
+        token = self._rnn.begin_mutation()
+
+        def restore_result_sink() -> None:
+            if result_sink is not None and sink_length is not None:
+                del result_sink[sink_length:]
+
+        try:
+            results = self._rnn.process_batch_pipeline(
+                rows,
+                return_curves=return_curves,
+                num_threads=num_threads,
+            )
+            if len(results) != len(rows):
+                raise RuntimeError(
+                    "Native Fast process_many prepared "
+                    f"{len(results)} results for a {len(rows)}-row batch."
+                )
+            if result_sink is not None:
+                result_sink.extend(cast(list[_ProcessResult], results))
+            self._commit_processed_batch(rows, prepared_metadata=prepared_metadata)
+            self._prepare_process_publication(results, result_sink)
+        except BaseException:
+            if self._abort_native_mutation(token, publication_before):
+                restore_result_sink()
+            raise
+        self._commit_native_mutation(
+            token,
+            publication_before,
+            on_abort=restore_result_sink,
         )
-        self._commit_processed_batch(rows, prepared_metadata=prepared_metadata)
         return results
 
     def _build_state_only_rows(
@@ -2056,13 +3101,24 @@ class RWKV_SRS:
         num_threads: int | None,
     ) -> int:
         prepared_metadata = self._prepare_processed_batch(rows)
-        committed_count = self._rnn.build_state_only_batch(
-            rows,
-            fast=fast,
-            num_threads=num_threads,
-        )
-        if committed_count == len(rows):
+        publication_before = self._mutation_publication_snapshot()
+        token = self._rnn.begin_mutation()
+        try:
+            committed_count = self._rnn.build_state_only_batch(
+                rows,
+                fast=fast,
+                num_threads=num_threads,
+            )
+            if committed_count != len(rows):
+                raise RuntimeError(
+                    "Native build_state_only prepared "
+                    f"{committed_count} rows for a {len(rows)}-row batch."
+                )
             self._commit_processed_batch(rows, prepared_metadata=prepared_metadata)
+        except BaseException:
+            self._abort_native_mutation(token, publication_before)
+            raise
+        self._commit_native_mutation(token, publication_before)
         return committed_count
 
     def _build_state_only_gpu_scan_rows(
@@ -2074,24 +3130,38 @@ class RWKV_SRS:
         fully_resident_state: bool,
     ) -> int:
         prepared_metadata = self._prepare_processed_batch(rows)
+        publication_before = self._mutation_publication_snapshot()
+        token = self._rnn.begin_mutation()
         try:
             committed_count = self._rnn.build_state_only_batch_gpu_scan(
                 rows,
                 num_threads=num_threads,
                 defer_cpu_state=defer_cpu_state,
                 fully_resident_state=fully_resident_state,
+                defer_publication=True,
             )
         except GpuError as exc:
-            self._record_processed_batch(rows, count=exc.committed_rows)
+            if not self._abort_native_mutation(token, publication_before):
+                self._restore_mutation_publication(publication_before)
+                self._record_processed_batch(rows, count=exc.committed_rows)
             raise
         except BaseException:
             committed_rows = self._rnn.take_gpu_process_committed_rows()
-            self._record_processed_batch(rows, count=committed_rows)
+            if not self._abort_native_mutation(token, publication_before):
+                self._restore_mutation_publication(publication_before)
+                self._record_processed_batch(rows, count=committed_rows)
             raise
-        if committed_count == len(rows):
-            self._commit_processed_batch(rows, prepared_metadata=prepared_metadata)
-        else:
-            self._record_processed_batch(rows, count=committed_count)
+        try:
+            if committed_count == len(rows):
+                self._commit_processed_batch(rows, prepared_metadata=prepared_metadata)
+            else:
+                self._record_processed_batch(rows, count=committed_count)
+        except BaseException:
+            if not self._abort_native_mutation(token, publication_before):
+                self._restore_mutation_publication(publication_before)
+                self._record_processed_batch(rows, count=committed_count)
+            raise
+        self._commit_native_mutation(token, publication_before)
         return committed_count
 
     def _process_many_gpu_scan_rows(
@@ -2102,8 +3172,17 @@ class RWKV_SRS:
         num_threads: int | None,
         defer_cpu_state: bool,
         fully_resident_state: bool,
+        result_sink: list[_ProcessResult] | None = None,
     ) -> list[float] | list[tuple[float, ReviewCurve]]:
         prepared_metadata = self._prepare_processed_batch(rows)
+        publication_before = self._mutation_publication_snapshot()
+        sink_length = None if result_sink is None else len(result_sink)
+        token = self._rnn.begin_mutation()
+
+        def restore_result_sink() -> None:
+            if result_sink is not None and sink_length is not None:
+                del result_sink[sink_length:]
+
         try:
             results = self._rnn.process_batch_gpu_scan(
                 rows,
@@ -2111,15 +3190,60 @@ class RWKV_SRS:
                 num_threads=num_threads,
                 defer_cpu_state=defer_cpu_state,
                 fully_resident_state=fully_resident_state,
+                defer_publication=True,
             )
+            if len(results) != len(rows):
+                raise RuntimeError(
+                    "Native GPU process_many returned "
+                    f"{len(results)} results for a {len(rows)}-row batch."
+                )
         except GpuError as exc:
-            self._record_processed_batch(rows, count=exc.committed_rows)
+            if not self._abort_native_mutation(token, publication_before):
+                self._restore_mutation_publication(publication_before)
+                self._record_processed_batch(rows, count=exc.committed_rows)
+            restore_result_sink()
             raise
         except BaseException:
             committed_rows = self._rnn.take_gpu_process_committed_rows()
-            self._record_processed_batch(rows, count=committed_rows)
+            if not self._abort_native_mutation(token, publication_before):
+                self._restore_mutation_publication(publication_before)
+                self._record_processed_batch(rows, count=committed_rows)
+            restore_result_sink()
             raise
-        self._commit_processed_batch(rows, prepared_metadata=prepared_metadata)
+        try:
+            if result_sink is not None:
+                result_sink.extend(cast(list[_ProcessResult], results))
+            self._commit_processed_batch(rows, prepared_metadata=prepared_metadata)
+            self._prepare_process_publication(results, result_sink)
+        except BaseException as publication_error:
+            committed_forward = not self._abort_native_mutation(
+                token, publication_before
+            )
+            if committed_forward:
+                self._restore_mutation_publication(publication_before)
+                self._commit_processed_batch(rows, prepared_metadata=prepared_metadata)
+            restore_result_sink()
+            if (
+                committed_forward
+                and getattr(self, "_process_result_preparer", None) is not None
+                and isinstance(publication_error, Exception)
+            ):
+                raise GpuProcessError(
+                    "Could not publish committed GPU process results: "
+                    f"{publication_error}",
+                    operation="process",
+                    phase="result_publication",
+                    committed_rows=len(results),
+                    partial_results=results,
+                    state_recoverable=True,
+                    retryable_on_cpu=False,
+                ) from publication_error
+            raise
+        self._commit_native_mutation(
+            token,
+            publication_before,
+            on_abort=restore_result_sink,
+        )
         return results
 
     def _prepare_processed_batch(
@@ -2153,7 +3277,9 @@ class RWKV_SRS:
         digest, last_review_id = prepared_metadata
         if self._history_digest is not None:
             if digest is None:
-                raise RuntimeError("Native ReviewBatch omitted a tracked history digest.")
+                raise RuntimeError(
+                    "Native ReviewBatch omitted a tracked history digest."
+                )
             self._history_digest = digest
             self.processed_review_count += committed_count
         self.last_review_id = last_review_id
@@ -2170,38 +3296,66 @@ class RWKV_SRS:
         self,
         rows: list[dict[str, Any]] | ReviewBatch,
     ) -> None:
+        """Advance public history metadata for an already-committed prefix.
+
+        GPU recovery tests and downstream adapters use this narrow helper when
+        simulating a native committed prefix. Keep ReviewBatch on its native
+        V1 fingerprint path; mapping rows use the loaded model's versioned
+        canonicalization so the helper cannot silently apply V1 hashing to
+        V5o timestamp-aware rows.
+        """
+
         if isinstance(rows, ReviewBatch):
             self._record_processed_batch(rows)
             return
-        track_history = self._history_digest is not None
+
+        next_history_digest = self._history_digest
+        next_last_review_id = self.last_review_id
         for row in rows:
-            if track_history:
-                assert self._history_digest is not None
-                self._history_digest = _chain_digest(self._history_digest, row)
-                self.processed_review_count += 1
-            self.last_review_id = _normalize_review_id(row["review_id"])
+            if next_history_digest is not None:
+                next_history_digest = self._chain_history_digest(
+                    next_history_digest,
+                    row,
+                )
+            next_last_review_id = _normalize_review_id(row["review_id"])
+
+        if self._history_digest is not None:
+            if next_history_digest is None:  # pragma: no cover - loop invariant.
+                raise RuntimeError("Processed rows omitted a tracked history digest.")
+            self._history_digest = next_history_digest
+            self.processed_review_count += len(rows)
+        self.last_review_id = next_last_review_id
 
     def check_history_consistency(
         self,
-        reviews: Iterable[ReviewInput] | ReviewBatch,
+        reviews: Iterable[ReviewInput] | ReviewBatch | V5oReviewBatch,
     ) -> bool:
         """Return whether reviews match the prefix represented by this state.
 
-        A :class:`~rwkv_srs.ReviewBatch` keeps parsing, canonicalization, and
-        chained SHA-256 work in Rust. Ordinary iterables retain the established
-        backend-neutral Python path.
+        A V1 :class:`~rwkv_srs.ReviewBatch` keeps parsing, canonicalization,
+        and chained SHA-256 work in Rust. Ordinary iterables use the matching
+        versioned Python canonicalization; V5o rejects the V1 fixed record.
         """
         if self._history_digest is None:
             raise ValueError("This checkpoint does not contain a history fingerprint.")
         expected = self._history_fingerprint_dict()
         assert expected is not None
+        if self.model_version == "v5o":
+            actual = _fingerprint_reviews(
+                reviews, limit=self.processed_review_count, model_version="v5o"
+            )
+            return actual == expected
         if isinstance(reviews, ReviewBatch):
             return reviews._matches_history_fingerprint(
                 digest=str(expected["digest"]),
                 processed_review_count=int(expected["processed_review_count"]),
                 last_review_id=expected["last_review_id"],
             )
-        actual = _fingerprint_reviews(reviews, limit=self.processed_review_count)
+        actual = _fingerprint_reviews(
+            reviews,
+            limit=self.processed_review_count,
+            model_version=self.model_version,
+        )
         return (
             actual["digest"] == expected["digest"]
             and actual["processed_review_count"] == expected["processed_review_count"]
@@ -2209,7 +3363,12 @@ class RWKV_SRS:
         )
 
     def save_checkpoint(self, path: str | Path) -> None:
-        """Write a Rust-native checkpoint containing resumable state."""
+        """Write resumable state using this runtime's card/note precision.
+
+        FP16 checkpoints require ``state_precision="fp16"`` when loading.
+        FP32 checkpoints can be loaded as FP16 and re-saved to convert them.
+        The reverse conversion is intentionally rejected.
+        """
         path = Path(path)
         if path.suffix != ".bin":
             raise ValueError("Rust backend checkpoints must use the .bin extension.")
@@ -2228,13 +3387,14 @@ class RWKV_SRS:
 
         Counts are distinct normalized identities that will have recurrent
         state, not review-row counts. The calculation includes the current
-        binary-v2 metadata, deterministic per-card records, ID encodings, RNG
-        state, all four recurrent maps, the global recurrent state, and format
-        indexes. It excludes transient undo, live-session, and GPU state.
+        model-version-specific binary metadata, deterministic state, identity
+        encodings, recurrent maps, global recurrent state, and format indexes.
+        It excludes transient undo, live-session, and GPU state.
 
-        A nonempty canonical history stores at least one normalized note, deck,
-        and preset identity. Missing note IDs normalize per card; missing deck
-        and preset IDs share one placeholder apiece.
+        A nonempty canonical history stores at least one note, deck, and preset
+        state. V1 represents missing identities with its established sentinels;
+        V5o retains missing note state per card and shared missing deck/preset
+        state without placing synthetic IDs in selective-scope identity sets.
         """
         counts = {
             "card_count": _native_usize(card_count, "card_count"),
@@ -2258,19 +3418,51 @@ class RWKV_SRS:
                 raise RuntimeError(
                     "A backed selective runtime is missing its state scope."
                 )
-            with _atomic_output_path(Path(path)) as temporary_path:
+            if self.model_version == "v5o":
+                # The qualified native writer owns its temporary and atomic
+                # replacement; wrapping it again adds a redundant replacement.
                 self._rnn.write_merged_checkpoint_bin(
                     self._backing_checkpoint_path,
-                    temporary_path,
+                    path,
                     metadata_json,
                     self._state_scope,
                 )
+            else:
+                with _atomic_output_path(Path(path)) as temporary_path:
+                    self._rnn.write_merged_checkpoint_bin(
+                        self._backing_checkpoint_path,
+                        temporary_path,
+                        metadata_json,
+                        self._state_scope,
+                    )
         if self._backing_checkpoint_path is not None:
             self._backing_checkpoint_path = Path(path).resolve()
 
     def _checkpoint_metadata_json(self) -> bytes:
+        if self.model_version == "v5o":
+            native = self._rnn._native_runtime.v5o_history_metadata()
+            if native != (
+                self.processed_review_count,
+                self.last_review_id,
+                self._history_digest,
+            ):
+                raise RuntimeError(
+                    "Cannot serialize V5o checkpoint: facade/native history metadata disagree."
+                )
+        binary_version = {
+            "v1": (
+                _FP16_RUST_CHECKPOINT_BIN_VERSION
+                if self.state_precision == "fp16"
+                else _RUST_CHECKPOINT_BIN_VERSION
+            ),
+            "v5o": (
+                _V5O_FP16_RUST_CHECKPOINT_BIN_VERSION
+                if self.state_precision == "fp16"
+                else _V5O_RUST_CHECKPOINT_BIN_VERSION
+            ),
+        }[self.model_version]
         metadata = self._checkpoint_metadata_dict(
-            storage_format="rwkv-p-rust-checkpoint-bin-v2",
+            storage_format=f"rwkv-p-rust-checkpoint-bin-v{binary_version}",
         )
         if self._backing_checkpoint_path is not None:
             metadata["state_scope"] = None
@@ -2290,6 +3482,7 @@ class RWKV_SRS:
             "version": _CHECKPOINT_VERSION,
             "model_id": self.model_id,
             "model_path": str(self.model_path) if self.model_id is None else None,
+            "model_identity": _checkpoint_model_identity(self.model_info),
             "last_review_id": self.last_review_id,
             "processed_review_count": self.processed_review_count,
             "history_fingerprint": self._history_fingerprint_dict(),
@@ -2299,16 +3492,21 @@ class RWKV_SRS:
         }
         if storage_format is not None:
             metadata["storage_format"] = storage_format
+        # Leave legacy FP32 metadata/bytes unchanged; new half containers must
+        # explicitly identify their irreversible storage choice.
+        if self.state_precision == "fp16":
+            metadata["state_precision"] = "fp16"
         return metadata
 
     def _history_fingerprint_dict(self) -> dict[str, Any] | None:
         if self._history_digest is None:
             return None
+        schema = self._history_fingerprint_schema
         return {
-            "version": _HISTORY_FINGERPRINT_VERSION,
+            "version": schema.version,
             "algorithm": _HISTORY_FINGERPRINT_ALGORITHM,
-            "canonicalization": _HISTORY_FINGERPRINT_CANONICALIZATION,
-            "fields": list(_HISTORY_FINGERPRINT_FIELDS),
+            "canonicalization": schema.canonicalization,
+            "fields": list(schema.fields),
             "last_review_id": self.last_review_id,
             "processed_review_count": self.processed_review_count,
             "digest": self._history_digest,
@@ -2320,6 +3518,88 @@ class RWKV_SRS:
             "processed_review_count": self.processed_review_count,
             "history_digest": self._history_digest,
         }
+
+    def _mutation_publication_snapshot(
+        self,
+    ) -> tuple[Any, int, str | None, deque[dict[str, Any]]]:
+        """Capture the facade fields paired with one native mutation."""
+
+        return (
+            self.last_review_id,
+            self.processed_review_count,
+            self._history_digest,
+            self._undo_metadata_stack,
+        )
+
+    def _prepare_process_publication(
+        self, output: Any, cumulative_output: Any = None
+    ) -> None:
+        """Fault-injection boundary before publishing native mutation results.
+
+        Keep allocation/cancellation rollback testable without exposing a
+        supplemental inference callback or changing the commit protocol.
+        """
+        return None
+
+    def _restore_mutation_publication(
+        self,
+        snapshot: tuple[Any, int, str | None, deque[dict[str, Any]]],
+    ) -> None:
+        (
+            self.last_review_id,
+            self.processed_review_count,
+            self._history_digest,
+            self._undo_metadata_stack,
+        ) = snapshot
+
+    def _abort_native_mutation(
+        self,
+        token: int,
+        snapshot: tuple[Any, int, str | None, deque[dict[str, Any]]],
+    ) -> bool:
+        """Abort a tentative mutation and restore facade publication state."""
+
+        try:
+            aborted = self._rnn.abort_mutation(token)
+        except BaseException as rollback_boundary_error:
+            # The native finalization status is idempotent for this token. A
+            # signal can be delivered after rollback completed but before its
+            # bool reached Python, so retry once before declaring state lost.
+            try:
+                aborted = self._rnn.abort_mutation(token)
+            except BaseException as rollback_error:
+                raise RuntimeError(
+                    "Native mutation rollback failed; discard this runtime and "
+                    "restore it from its last checkpoint."
+                ) from rollback_error
+            if not aborted:
+                raise RuntimeError(
+                    "Native mutation finalization changed while rollback was "
+                    "being retried; discard this runtime and restore it from "
+                    "its last checkpoint."
+                ) from rollback_boundary_error
+        if aborted:
+            self._restore_mutation_publication(snapshot)
+        return aborted
+
+    def _commit_native_mutation(
+        self,
+        token: int,
+        snapshot: tuple[Any, int, str | None, deque[dict[str, Any]]],
+        *,
+        on_abort: Any = None,
+    ) -> None:
+        """Cross the native commit point or restore a still-pending mutation."""
+
+        try:
+            self._rnn.commit_mutation(token)
+        except BaseException:
+            # False means commit completed and interruption was delivered on
+            # the return boundary.  Facade metadata was published first, so
+            # leaving it intact keeps both sides coherent.
+            if self._abort_native_mutation(token, snapshot) and on_abort is not None:
+                on_abort()
+            raise
 
     def _restore_undo_metadata(self, metadata: dict[str, Any]) -> None:
         self.last_review_id = metadata["last_review_id"]
@@ -2348,11 +3628,48 @@ class RWKV_SRS:
         self,
         path: str | Path,
         *,
-        requested_scope: _CheckpointCardScope | None,
+        requested_cards: Iterable[ReviewInput] | None,
+        checkpoint_model: str | Path | None = None,
     ) -> None:
         path = Path(path)
         checkpoint = _load_checkpoint_dict(path)
-        stored_scope = _checkpoint_scope_from_metadata(checkpoint.get("state_scope"))
+        if checkpoint_model is not None and not isinstance(
+            checkpoint.get("model_identity"), Mapping
+        ):
+            raise ValueError(
+                "checkpoint_model= requires a checkpoint with model_identity; "
+                "the model identity of a legacy checkpoint cannot be verified."
+            )
+        if (
+            checkpoint.get("state_precision", "fp32") == "fp16"
+            and self.state_precision != "fp16"
+        ):
+            raise ValueError(
+                "FP16 checkpoint cannot be converted to FP32; "
+                "load with state_precision='fp16'."
+            )
+        model_version = _checkpoint_model_version(checkpoint)
+        last_review_id: Any
+        processed_review_count: int
+        history_digest: str | None
+        if model_version == "v5o":
+            from rwkv_srs.backends import _v5o
+
+            last_review_id, processed_review_count, history_digest = (
+                _v5o.checkpoint_history(checkpoint)
+            )
+        requested_scope = (
+            None
+            if requested_cards is None
+            else _CheckpointCardScope.from_cards(
+                requested_cards,
+                model_version=model_version,
+            )
+        )
+        stored_scope = _checkpoint_scope_from_metadata(
+            checkpoint.get("state_scope"),
+            model_version=model_version,
+        )
         if (
             requested_scope is not None
             and stored_scope is not None
@@ -2367,30 +3684,40 @@ class RWKV_SRS:
         if requested_scope is not None and stored_scope is None:
             self._backing_checkpoint_path = path.resolve()
 
-        self.model_id = checkpoint.get("model_id")
-        model_path_value = checkpoint.get("model_path")
-        if self.model_id is not None:
-            self.model_path = _get_safetensors_model_path(self.model_id)
-        elif model_path_value is not None:
-            self.model_path = _require_safetensors_model_path(model_path_value)
+        if checkpoint_model is not None:
+            # Override only the locator, never the recorded identity. Native
+            # restore validates every identity field before publishing state.
+            self.model_id = None
+            self.model_path = _require_safetensors_model_path(checkpoint_model).resolve()
         else:
-            raise ValueError("Checkpoint is missing model_id/model_path metadata.")
+            self.model_id = checkpoint.get("model_id")
+            model_path_value = checkpoint.get("model_path")
+            if self.model_id is not None:
+                self.model_path = _get_safetensors_model_path(self.model_id)
+            elif model_path_value is not None:
+                self.model_path = _require_safetensors_model_path(model_path_value)
+            else:
+                raise ValueError("Checkpoint is missing model_id/model_path metadata.")
 
-        last_review_id = checkpoint.get(
-            "last_review_id",
-            checkpoint.get("last_review_th", None),
-        )
-        processed_review_count = int(checkpoint.get("processed_review_count", 0))
-        fingerprint = checkpoint.get("history_fingerprint")
-        if fingerprint is None:
-            history_digest = None
-        else:
-            _validate_fingerprint_metadata(fingerprint)
-            history_digest = fingerprint["digest"]
-            processed_review_count = int(fingerprint["processed_review_count"])
-            last_review_id = fingerprint["last_review_id"]
+        if model_version not in {"v5o"}:
+            last_review_id = checkpoint.get(
+                "last_review_id",
+                checkpoint.get("last_review_th", None),
+            )
+            processed_review_count = int(checkpoint.get("processed_review_count", 0))
+            fingerprint = checkpoint.get("history_fingerprint")
+            if fingerprint is None:
+                history_digest = None
+            else:
+                _validate_fingerprint_metadata(
+                    fingerprint,
+                    model_version=model_version,
+                )
+                history_digest = fingerprint["digest"]
+                processed_review_count = int(fingerprint["processed_review_count"])
+                last_review_id = fingerprint["last_review_id"]
 
-        self._rnn = _create_rnn_and_claim_cpu_mode(
+        rnn = _create_rnn_and_claim_cpu_mode(
             mode=self.cpu_mode,
             path=self.model_path,
             device=self.device,
@@ -2398,9 +3725,33 @@ class RWKV_SRS:
             seed=self._seed,
             undo_limit=self.undo_limit,
             runtime_owner_thread=self.runtime_owner_thread,
+            gpu_prediction_state_limit_bytes=self._gpu_prediction_state_limit_bytes,
+            allow_gpu_prediction_state_streaming=self._allow_gpu_prediction_state_streaming,
+            state_precision=self._state_precision,
+            gpu_prediction_math=self._gpu_prediction_math,
             restore_path=path,
             restore_scope=self._state_scope,
         )
+        try:
+            model_info = rnn.model_info()
+            if model_version == "v5o":
+                native = rnn._native_runtime.v5o_history_metadata()
+                if native != (processed_review_count, last_review_id, history_digest):
+                    raise ValueError(
+                        "V5o checkpoint history differs from authoritative native state."
+                    )
+        except BaseException:
+            # A constructor failure must not leak an unsendable runtime or its
+            # optional owner thread. The partially initialized public facade is
+            # never exposed, and V5o does not claim V1's process-wide CPU mode.
+            try:
+                rnn.close()
+            except BaseException:
+                pass
+            raise
+
+        self._rnn = rnn
+        self._model_info = model_info
 
         self.last_review_id = last_review_id
         self.processed_review_count = processed_review_count
@@ -2448,6 +3799,10 @@ class _OwnerThreadNativeRuntime:
         note_ids: list[int] | None,
         deck_ids: list[int] | None,
         preset_ids: list[int] | None,
+        gpu_prediction_state_limit_bytes: int | None,
+        allow_gpu_prediction_state_streaming: bool,
+        state_precision: str,
+        gpu_prediction_math: str | None,
     ) -> None:
         self._calls: queue.Queue = queue.Queue()
         self._closed = False
@@ -2465,6 +3820,10 @@ class _OwnerThreadNativeRuntime:
                 note_ids,
                 deck_ids,
                 preset_ids,
+                gpu_prediction_state_limit_bytes,
+                allow_gpu_prediction_state_streaming,
+                state_precision,
+                gpu_prediction_math,
                 ready,
             ),
             name="rwkv-srs-native-runtime",
@@ -2513,6 +3872,10 @@ class _OwnerThreadNativeRuntime:
             pass
 
     def _call(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        if threading.current_thread() is self._thread:
+            raise RuntimeError(
+                "Cannot re-enter a native runtime from an input callback on its owner thread."
+            )
         response: queue.Queue = queue.Queue(maxsize=1)
         with self._lock:
             if self._closed:
@@ -2534,6 +3897,10 @@ def _owner_thread_runtime_main(
     note_ids: list[int] | None,
     deck_ids: list[int] | None,
     preset_ids: list[int] | None,
+    gpu_prediction_state_limit_bytes: int | None,
+    allow_gpu_prediction_state_streaming: bool,
+    state_precision: str,
+    gpu_prediction_math: str | None,
     ready: queue.Queue,
 ) -> None:
     runtime = None
@@ -2547,6 +3914,10 @@ def _owner_thread_runtime_main(
             note_ids,
             deck_ids,
             preset_ids,
+            gpu_prediction_state_limit_bytes,
+            allow_gpu_prediction_state_streaming,
+            state_precision,
+            gpu_prediction_math,
         )
     except BaseException as exc:
         ready.put(_OwnerThreadError.from_exception(exc))
@@ -2588,6 +3959,16 @@ def _owner_thread_runtime_main(
         runtime = None
 
 
+class _ClosedNativeRuntime:
+    """Uniform terminal sentinel for direct and owner-thread native runtimes."""
+
+    def __getattr__(self, name: str) -> Any:
+        raise RuntimeError("Native runtime is closed.")
+
+
+_CLOSED_NATIVE_RUNTIME = _ClosedNativeRuntime()
+
+
 class RustRNNProcess:
     """Low-level native bridge; public callers should construct :class:`RWKV_SRS`.
 
@@ -2605,17 +3986,37 @@ class RustRNNProcess:
         seed: int | None = None,
         undo_limit: int = DEFAULT_UNDO_LIMIT,
         runtime_owner_thread: bool = False,
+        gpu_prediction_state_limit_bytes: int | None = None,
+        allow_gpu_prediction_state_streaming: bool = False,
         restore_path: str | Path | None = None,
         restore_scope: _CheckpointCardScope | None = None,
+        state_precision: str = "fp32",
+        gpu_prediction_math: str | None = None,
     ) -> None:
         undo_limit = _validate_undo_limit(undo_limit)
         object.__setattr__(self, "device", _normalize_device(device))
         object.__setattr__(self, "dtype", _normalize_dtype(dtype))
         object.__setattr__(self, "undo_limit", undo_limit)
         object.__setattr__(
+            self, "state_precision", _validate_state_precision(state_precision)
+        )
+        object.__setattr__(self, "gpu_prediction_math", _validate_gpu_prediction_math(gpu_prediction_math))
+        object.__setattr__(
             self,
             "runtime_owner_thread",
             _validate_runtime_owner_thread(runtime_owner_thread),
+        )
+        object.__setattr__(
+            self,
+            "gpu_prediction_state_limit_bytes",
+            _gpu_prediction_state_limit_bytes(gpu_prediction_state_limit_bytes),
+        )
+        if not isinstance(allow_gpu_prediction_state_streaming, bool):
+            raise TypeError("allow_gpu_prediction_state_streaming must be a bool.")
+        object.__setattr__(
+            self,
+            "allow_gpu_prediction_state_streaming",
+            allow_gpu_prediction_state_streaming,
         )
         object.__setattr__(
             self,
@@ -2649,6 +4050,10 @@ class RustRNNProcess:
             DEFAULT_RUST_SEED if seed is None else int(seed),
             undo_limit,
             *restore_args,
+            self.gpu_prediction_state_limit_bytes,
+            self.allow_gpu_prediction_state_streaming,
+            self.state_precision,
+            self.gpu_prediction_math,
         )
         object.__setattr__(self, "_native_runtime", runtime)
         default_predict_many_threads = _native_num_threads(
@@ -2660,12 +4065,33 @@ class RustRNNProcess:
 
     def close(self) -> None:
         runtime = self.__dict__.get("_native_runtime")
-        if runtime is None:
+        if runtime is None or runtime is _CLOSED_NATIVE_RUNTIME:
             return
         if hasattr(runtime, "close"):
             runtime.close()
-            return
-        object.__setattr__(self, "_native_runtime", None)
+        object.__setattr__(self, "_native_runtime", _CLOSED_NATIVE_RUNTIME)
+
+    def begin_mutation(self) -> int:
+        """Begin one adapter-owned two-phase native mutation."""
+
+        try:
+            return int(self._native_runtime.begin_mutation())
+        except BaseException:
+            # A signal may be delivered after native begin succeeded but
+            # before its small integer token reached this frame. Concurrent
+            # mutation of one runtime is outside the public contract, so any
+            # pending transaction here is the begin attempt being unwound.
+            try:
+                self._native_runtime.abort_any_mutation()
+            except BaseException:
+                pass
+            raise
+
+    def commit_mutation(self, token: int) -> None:
+        self._native_runtime.commit_mutation(token)
+
+    def abort_mutation(self, token: int) -> bool:
+        return bool(self._native_runtime.abort_mutation(token))
 
     def __del__(self) -> None:  # pragma: no cover - best-effort finalizer.
         try:
@@ -2706,6 +4132,11 @@ class RustRNNProcess:
 
     def warm_predict_path(self) -> None:
         self._native_runtime.warm_predict_path()
+
+    def model_info(self) -> ModelArtifactInfo:
+        """Return version-pinned native information for the loaded artifact."""
+
+        return _model_artifact_info_from_mapping(self._native_runtime.model_info())
 
     def initialize_gpu(self, operation: GpuOperation = "predict") -> dict[str, Any]:
         operation = _validate_gpu_operation(operation)
@@ -2760,6 +4191,9 @@ class RustRNNProcess:
         self.synchronize_gpu_process_state()
         return bool(self._native_runtime.release_gpu())
 
+    def v5o_cpu_kernel(self) -> str:
+        return str(self._native_runtime.v5o_cpu_kernel())
+
     def imm_predict_many(
         self,
         rows: list[dict[str, Any]] | PredictionBatch,
@@ -2776,9 +4210,7 @@ class RustRNNProcess:
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")
         self.synchronize_gpu_process_state()
-        native_batch = (
-            rows._native_batch if isinstance(rows, PredictionBatch) else None
-        )
+        native_batch = rows._native_batch if isinstance(rows, PredictionBatch) else None
         if gpu:
             try:
                 if native_batch is None:
@@ -2818,7 +4250,9 @@ class RustRNNProcess:
                     num_threads,
                     lightning,
                 )
-        return [float(prediction) for prediction in predictions]
+        # Both native CPU and GPU bindings return a fresh list of Python floats.
+        # Rebuilding it here adds an O(rows) pass and a second pointer array.
+        return predictions
 
     def imm_predict_many_f32(
         self,
@@ -2833,9 +4267,7 @@ class RustRNNProcess:
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")
         self.synchronize_gpu_process_state()
-        native_batch = (
-            rows._native_batch if isinstance(rows, PredictionBatch) else None
-        )
+        native_batch = rows._native_batch if isinstance(rows, PredictionBatch) else None
         if fast:
             if native_batch is None:
                 encoded = self._native_runtime.predict_reviews_fast_f32(
@@ -2923,10 +4355,11 @@ class RustRNNProcess:
 
         adapter_result_start = time.perf_counter_ns()
         if compact:
-            predictions: list[float] | array = array("f")
-            if predictions.itemsize != 4:  # pragma: no cover - exotic C ABI.
+            compact_predictions = array("f")
+            if compact_predictions.itemsize != 4:  # pragma: no cover - exotic C ABI.
                 raise RuntimeError("predict_many_f32 requires 32-bit C float storage.")
-            predictions.frombytes(encoded)
+            compact_predictions.frombytes(encoded)
+            predictions: list[float] | array = compact_predictions
         else:
             predictions = encoded
         adapter_result_ns = time.perf_counter_ns() - adapter_result_start
@@ -2957,8 +4390,10 @@ class RustRNNProcess:
         self,
         candidates: list[LiveCandidateSeed],
         *,
-        initial_target_timestamp_seconds: float,
+        initial_target_timestamp_seconds: float | None,
+        initial_target_timestamp_ms: int | None,
         initial_target_day_offset: float,
+        initial_rollover_phase_ms: int | None,
         order: LiveOrder,
         mode: ExecutionMode,
         batch_size: int,
@@ -2972,7 +4407,9 @@ class RustRNNProcess:
             token, initial_result = self._native_runtime.create_live_prediction_session(
                 candidates,
                 initial_target_timestamp_seconds,
+                initial_target_timestamp_ms,
                 initial_target_day_offset,
+                initial_rollover_phase_ms,
                 order,
                 mode,
                 batch_size,
@@ -3022,28 +4459,56 @@ class RustRNNProcess:
             )
         )
 
+    def live_mixed_selection(
+        self,
+        token: int,
+        select_limit: int,
+        exclude_card_ids: list[int],
+        priority_card_ids: list[int],
+        random_card_probability: float,
+        random_seed: int,
+        selection_index: int,
+    ) -> dict[str, Any]:
+        return dict(
+            self._native_runtime.live_mixed_selection(
+                token,
+                select_limit,
+                exclude_card_ids,
+                priority_card_ids,
+                random_card_probability,
+                random_seed,
+                selection_index,
+            )
+        )
+
     def live_refresh(
         self,
         token: int,
         *,
-        target_timestamp_seconds: float,
+        target_timestamp_seconds: float | None,
+        target_timestamp_ms: int | None,
         target_day_offset: float,
         select_limit: int,
         exclude_card_ids: list[int],
         exclude_refresh_card_ids: list[int],
         retention_extra: float,
+        rollover_phase_ms: int | None = None,
     ) -> dict[str, Any]:
         try:
+            arguments = (
+                token,
+                target_timestamp_seconds,
+                target_timestamp_ms,
+                target_day_offset,
+                select_limit,
+                exclude_card_ids,
+                exclude_refresh_card_ids,
+                retention_extra,
+            )
             return dict(
-                self._native_runtime.live_refresh(
-                    token,
-                    target_timestamp_seconds,
-                    target_day_offset,
-                    select_limit,
-                    exclude_card_ids,
-                    exclude_refresh_card_ids,
-                    retention_extra,
-                )
+                self._native_runtime.live_refresh(*arguments)
+                if rollover_phase_ms is None
+                else self._native_runtime.live_refresh(*arguments, rollover_phase_ms)
             )
         except BaseException as exc:
             translated = _translate_native_gpu_error(
@@ -3074,6 +4539,7 @@ class RustRNNProcess:
                 requeue_after_prediction,
                 num_threads,
                 return_curves,
+                compact_curves=True,
             )
             if not return_curves:
                 assert ahead is None
@@ -3121,22 +4587,31 @@ class RustRNNProcess:
         token: int,
         candidates: list[LiveCandidateSeed],
         *,
-        target_timestamp_seconds: float,
+        target_timestamp_seconds: float | None,
+        target_timestamp_ms: int | None,
         target_day_offset: float,
         select_limit: int,
         exclude_card_ids: list[int],
         retention_extra: float,
+        rollover_phase_ms: int | None = None,
     ) -> dict[str, Any]:
         try:
+            arguments = (
+                token,
+                candidates,
+                target_timestamp_seconds,
+                target_timestamp_ms,
+                target_day_offset,
+                select_limit,
+                exclude_card_ids,
+                retention_extra,
+            )
             return dict(
-                self._native_runtime.live_reconcile_candidates(
-                    token,
-                    candidates,
-                    target_timestamp_seconds,
-                    target_day_offset,
-                    select_limit,
-                    exclude_card_ids,
-                    retention_extra,
+                self._native_runtime.live_reconcile_candidates(*arguments)
+                if rollover_phase_ms is None
+                else self._native_runtime.live_reconcile_candidates(
+                    *arguments,
+                    rollover_phase_ms,
                 )
             )
         except BaseException as exc:
@@ -3156,23 +4631,32 @@ class RustRNNProcess:
         card_ids: list[Any],
         changed_candidates: list[LiveCandidateSeed],
         *,
-        target_timestamp_seconds: float,
+        target_timestamp_seconds: float | None,
+        target_timestamp_ms: int | None,
         target_day_offset: float,
         select_limit: int,
         exclude_card_ids: list[int],
         retention_extra: float,
+        rollover_phase_ms: int | None = None,
     ) -> dict[str, Any]:
         try:
+            arguments = (
+                token,
+                card_ids,
+                changed_candidates,
+                target_timestamp_seconds,
+                target_timestamp_ms,
+                target_day_offset,
+                select_limit,
+                exclude_card_ids,
+                retention_extra,
+            )
             return dict(
-                self._native_runtime.live_reconcile_membership(
-                    token,
-                    card_ids,
-                    changed_candidates,
-                    target_timestamp_seconds,
-                    target_day_offset,
-                    select_limit,
-                    exclude_card_ids,
-                    retention_extra,
+                self._native_runtime.live_reconcile_membership(*arguments)
+                if rollover_phase_ms is None
+                else self._native_runtime.live_reconcile_membership(
+                    *arguments,
+                    rollover_phase_ms,
                 )
             )
         except BaseException as exc:
@@ -3198,6 +4682,9 @@ class RustRNNProcess:
 
     def live_set_mode(self, token: int, mode: ExecutionMode) -> int:
         return int(self._native_runtime.live_set_mode(token, mode))
+
+    def live_set_mode_for_fallback(self, token: int, mode: ExecutionMode) -> None:
+        self._native_runtime.live_set_mode_for_fallback(token, mode)
 
     def live_profile(self, token: int) -> dict[str, Any]:
         value = dict(self._native_runtime.live_profile(token))
@@ -3252,6 +4739,7 @@ class RustRNNProcess:
                 row,
                 return_curves,
                 num_threads,
+                compact_curves=True,
             )
             if not return_curves:
                 assert ahead is None
@@ -3260,7 +4748,7 @@ class RustRNNProcess:
             assert ahead is not None
             assert w is not None
             return float(prediction), (_curve_array(ahead), _curve_array(w))
-        except Exception:
+        except BaseException:
             if self.undo_depth() > undo_depth_before:
                 self._native_runtime.undo_last_process()
             raise
@@ -3296,6 +4784,7 @@ class RustRNNProcess:
                 payload,
                 return_curves,
                 num_threads,
+                compact_curves=True,
             )
         elif bulk_reference:
             payload = _pack_process_reviews(rows)
@@ -3307,6 +4796,7 @@ class RustRNNProcess:
                 payload,
                 return_curves,
                 num_threads,
+                compact_curves=True,
             )
         elif packed:
             payload = _pack_process_reviews(rows)
@@ -3318,6 +4808,7 @@ class RustRNNProcess:
                 payload,
                 return_curves,
                 num_threads,
+                compact_curves=True,
             )
         else:
             (
@@ -3328,17 +4819,13 @@ class RustRNNProcess:
                 rows,
                 return_curves,
                 num_threads,
+                compact_curves=True,
             )
-        predictions = [float(probability) for probability in prediction_probabilities]
+        predictions = prediction_probabilities
 
-        if not return_curves:
-            return predictions
-        assert curve_aheads is not None
-        assert curve_ws is not None
-        return [
-            (prediction, (_curve_array(ahead), _curve_array(w)))
-            for prediction, ahead, w in zip(predictions, curve_aheads, curve_ws)
-        ]
+        return _cpu_process_results(
+            predictions, curve_aheads, curve_ws, return_curves=return_curves
+        )
 
     def process_batch(
         self,
@@ -3352,9 +4839,7 @@ class RustRNNProcess:
     ):
         if not batch:
             return []
-        mode_count = sum(
-            bool(value) for value in (bulk_reference, bulk_layered)
-        )
+        mode_count = sum(bool(value) for value in (bulk_reference, bulk_layered))
         if mode_count > 1:
             raise ValueError("bulk_reference and bulk_layered are mutually exclusive")
 
@@ -3364,12 +4849,14 @@ class RustRNNProcess:
                 batch._native_batch,
                 return_curves,
                 num_threads,
+                compact_curves=True,
             )
         elif bulk_reference:
             output = self._native_runtime.process_review_batch_bulk_reference(
                 batch._native_batch,
                 return_curves,
                 num_threads,
+                compact_curves=True,
             )
         else:
             # ``packed`` is retained in this internal signature for callers
@@ -3380,17 +4867,13 @@ class RustRNNProcess:
                 batch._native_batch,
                 return_curves,
                 num_threads,
+                compact_curves=True,
             )
         prediction_probabilities, curve_aheads, curve_ws = output
-        predictions = [float(probability) for probability in prediction_probabilities]
-        if not return_curves:
-            return predictions
-        assert curve_aheads is not None
-        assert curve_ws is not None
-        return [
-            (prediction, (_curve_array(ahead), _curve_array(w)))
-            for prediction, ahead, w in zip(predictions, curve_aheads, curve_ws)
-        ]
+        predictions = prediction_probabilities
+        return _cpu_process_results(
+            predictions, curve_aheads, curve_ws, return_curves=return_curves
+        )
 
     def process_rows_pipeline(
         self,
@@ -3411,17 +4894,13 @@ class RustRNNProcess:
             payload,
             return_curves,
             num_threads,
+            compact_curves=True,
         )
-        predictions = [float(probability) for probability in prediction_probabilities]
+        predictions = prediction_probabilities
 
-        if not return_curves:
-            return predictions
-        assert curve_aheads is not None
-        assert curve_ws is not None
-        return [
-            (prediction, (_curve_array(ahead), _curve_array(w)))
-            for prediction, ahead, w in zip(predictions, curve_aheads, curve_ws)
-        ]
+        return _cpu_process_results(
+            predictions, curve_aheads, curve_ws, return_curves=return_curves
+        )
 
     def process_batch_pipeline(
         self,
@@ -3438,17 +4917,13 @@ class RustRNNProcess:
                 batch._native_batch,
                 return_curves,
                 num_threads,
+                compact_curves=True,
             )
         )
-        predictions = [float(probability) for probability in prediction_probabilities]
-        if not return_curves:
-            return predictions
-        assert curve_aheads is not None
-        assert curve_ws is not None
-        return [
-            (prediction, (_curve_array(ahead), _curve_array(w)))
-            for prediction, ahead, w in zip(predictions, curve_aheads, curve_ws)
-        ]
+        predictions = prediction_probabilities
+        return _cpu_process_results(
+            predictions, curve_aheads, curve_ws, return_curves=return_curves
+        )
 
     def build_state_only_rows(
         self,
@@ -3502,6 +4977,7 @@ class RustRNNProcess:
         num_threads: int | None = None,
         defer_cpu_state: bool = False,
         fully_resident_state: bool = False,
+        defer_publication: bool = False,
     ) -> int:
         if not batch:
             return 0
@@ -3513,9 +4989,7 @@ class RustRNNProcess:
                 fully_resident_state,
             )
         except BaseException as exc:
-            committed_rows = int(
-                self._native_runtime.take_gpu_process_committed_rows()
-            )
+            committed_rows = int(self._native_runtime.take_gpu_process_committed_rows())
             translated = _translate_native_gpu_error(
                 exc,
                 operation="process",
@@ -3541,7 +5015,9 @@ class RustRNNProcess:
                     retryable_on_cpu=False,
                 ) from exc
             raise
-        committed_rows = self.take_gpu_process_committed_rows()
+        committed_rows = int(processed_count)
+        if not defer_publication:
+            committed_rows = self.take_gpu_process_committed_rows()
         if committed_rows != int(processed_count):
             raise GpuProcessError(
                 "GPU state-only progress reported "
@@ -3585,9 +5061,11 @@ class RustRNNProcess:
                 )
             )
         else:
-            processed_count, profile = self._native_runtime.build_state_only_packed_profiled(
-                payload,
-                num_threads,
+            processed_count, profile = (
+                self._native_runtime.build_state_only_packed_profiled(
+                    payload,
+                    num_threads,
+                )
             )
         native_call_ns = time.perf_counter_ns() - native_start
 
@@ -3628,6 +5106,7 @@ class RustRNNProcess:
         num_threads: int | None = None,
         defer_cpu_state: bool = False,
         fully_resident_state: bool = False,
+        defer_publication: bool = False,
     ):
         if not batch:
             return []
@@ -3698,7 +5177,8 @@ class RustRNNProcess:
             curve_ws,
             return_curves=return_curves,
         )
-        self.take_gpu_process_committed_rows()
+        if not defer_publication:
+            self.take_gpu_process_committed_rows()
         return results
 
     def take_gpu_process_committed_rows(self) -> int:
@@ -3782,6 +5262,7 @@ class RustRNNProcess:
                 payload,
                 return_curves,
                 num_threads,
+                compact_curves=True,
             )
         elif bulk_reference:
             assert payload is not None
@@ -3794,6 +5275,7 @@ class RustRNNProcess:
                 payload,
                 return_curves,
                 num_threads,
+                compact_curves=True,
             )
         elif packed:
             assert payload is not None
@@ -3806,6 +5288,7 @@ class RustRNNProcess:
                 payload,
                 return_curves,
                 num_threads,
+                compact_curves=True,
             )
         else:
             (
@@ -3817,13 +5300,14 @@ class RustRNNProcess:
                 rows,
                 return_curves,
                 num_threads,
+                compact_curves=True,
             )
         native_call_ns = time.perf_counter_ns() - native_start
 
         sync_state_ns = 0
 
         prediction_start = time.perf_counter_ns()
-        predictions = [float(probability) for probability in prediction_probabilities]
+        predictions = prediction_probabilities
         prediction_materialization_ns = time.perf_counter_ns() - prediction_start
 
         if not return_curves:
@@ -3844,10 +5328,9 @@ class RustRNNProcess:
         assert curve_aheads is not None
         assert curve_ws is not None
         curve_start = time.perf_counter_ns()
-        results = [
-            (prediction, (_curve_array(ahead), _curve_array(w)))
-            for prediction, ahead, w in zip(predictions, curve_aheads, curve_ws)
-        ]
+        results = _cpu_process_results(
+            predictions, curve_aheads, curve_ws, return_curves=True
+        )
         curve_materialization_ns = time.perf_counter_ns() - curve_start
         profile["python_adapter"] = {
             "total_ns": time.perf_counter_ns() - total_start,
@@ -3860,7 +5343,7 @@ class RustRNNProcess:
             "prediction_materialization_ns": prediction_materialization_ns,
             "curve_materialization_ns": curve_materialization_ns,
             "prediction_rows": len(prediction_probabilities),
-            "curve_rows": len(curve_aheads),
+            "curve_rows": len(results),
         }
         return results, profile
 
@@ -3894,7 +5377,7 @@ class RustRNNProcess:
         native_call_ns = time.perf_counter_ns() - native_start
 
         prediction_start = time.perf_counter_ns()
-        predictions = [float(probability) for probability in prediction_probabilities]
+        predictions = prediction_probabilities
         prediction_materialization_ns = time.perf_counter_ns() - prediction_start
 
         profile["python_adapter"] = {
@@ -3954,7 +5437,7 @@ class RustRNNProcess:
         native_call_ns = time.perf_counter_ns() - native_start
 
         prediction_start = time.perf_counter_ns()
-        predictions = [float(probability) for probability in prediction_probabilities]
+        predictions = prediction_probabilities
         prediction_materialization_ns = time.perf_counter_ns() - prediction_start
         native_profile_total_ns = int(profile["total_ns"])
         profile["python_adapter"] = {
@@ -3968,9 +5451,7 @@ class RustRNNProcess:
             "prediction_materialization_ns": prediction_materialization_ns,
             "prediction_rows": len(prediction_probabilities),
             "input_surface": (
-                "prediction_batch"
-                if isinstance(rows, PredictionBatch)
-                else "mappings"
+                "prediction_batch" if isinstance(rows, PredictionBatch) else "mappings"
             ),
         }
         return predictions, profile
@@ -4036,6 +5517,7 @@ class RustRNNProcess:
                     int(row["preset_id"]),
                     True,
                     False,
+                    compact_curves=True,
                 )
                 profile["native_review_ns"] += time.perf_counter_ns() - start
 
@@ -4078,6 +5560,7 @@ class RustRNNProcess:
                 int(row["preset_id"]),
                 bool(skip),
                 return_curve,
+                compact_curves=True,
             )
 
             if not skip:
@@ -4103,7 +5586,7 @@ class RustRNNProcess:
             _curve_matrix_for_native(out_w),
             _float_list_1d(elapsed_seconds),
         )
-        return array("f", (float(probability) for probability in probs))
+        return array("f", probs)
 
     def get_tensor(self, row, *, mutate_id_encodings: bool):
         vector = self._native_runtime.feature_vector(
@@ -4380,11 +5863,18 @@ def _resolve_rust_model(model: str | Path | None) -> tuple[str | None, Path]:
     return None, path
 
 
+_REPOSITORY_MODEL_PATHS = {
+    "rwkv-p-v5o": Path("rwkv-p-v5o/model/v5o-a.safetensors"),
+}
+
+
 def _get_safetensors_model_path(model_id: str) -> Path:
-    candidates = (
+    candidates = [
         TEST_MODEL_FIXTURE_DIR / f"{model_id}.safetensors",
         PRETRAINED_MODEL_DIR / f"{model_id}.safetensors",
-    )
+    ]
+    if relative := _REPOSITORY_MODEL_PATHS.get(model_id):
+        candidates.append(TEST_MODEL_FIXTURE_DIR / relative)
     for path in candidates:
         if path.exists():
             return path
@@ -4403,6 +5893,9 @@ def _available_safetensors_model_ids() -> tuple[str, ...]:
     for root in (TEST_MODEL_FIXTURE_DIR, PRETRAINED_MODEL_DIR):
         if root.exists():
             model_ids.update(path.stem for path in root.glob("*.safetensors"))
+    for model_id, relative in _REPOSITORY_MODEL_PATHS.items():
+        if (TEST_MODEL_FIXTURE_DIR / relative).exists():
+            model_ids.add(model_id)
     return tuple(sorted(model_ids))
 
 
@@ -4437,11 +5930,24 @@ def _load_checkpoint_bin_metadata(path: Path) -> dict[str, Any]:
         if magic != _RUST_CHECKPOINT_BIN_MAGIC:
             raise ValueError("Unsupported Rust binary checkpoint magic.")
         version = int.from_bytes(f.read(4), "little")
-        if version not in {1, _RUST_CHECKPOINT_BIN_VERSION}:
+        if version not in {
+            1,
+            _RUST_CHECKPOINT_BIN_VERSION,
+            _V5O_RUST_CHECKPOINT_BIN_VERSION,
+            _FP16_RUST_CHECKPOINT_BIN_VERSION,
+            _V5O_FP16_RUST_CHECKPOINT_BIN_VERSION,
+        }:
             raise ValueError(
-                f"Unsupported Rust binary checkpoint version {version}; expected 1 or {_RUST_CHECKPOINT_BIN_VERSION}."
+                "Unsupported Rust binary checkpoint version "
+                f"{version}; expected 1, 2, 4, 5, or 6."
             )
         metadata_len = int.from_bytes(f.read(8), "little")
+        if (
+            version
+            in {_V5O_RUST_CHECKPOINT_BIN_VERSION, _V5O_FP16_RUST_CHECKPOINT_BIN_VERSION}
+            and metadata_len > 1024 * 1024
+        ):
+            raise ValueError("V5o checkpoint metadata exceeds its size bound.")
         metadata_remaining = path.stat().st_size - f.tell()
         if metadata_len > metadata_remaining:
             raise ValueError("Rust binary checkpoint metadata is truncated.")
@@ -4458,6 +5964,22 @@ def _load_checkpoint_bin_metadata(path: Path) -> dict[str, Any]:
         raise ValueError(
             f"Unsupported Rust checkpoint storage format: {checkpoint.get('storage_format')!r}"
         )
+    expected_precision = (
+        "fp16"
+        if version
+        in {_FP16_RUST_CHECKPOINT_BIN_VERSION, _V5O_FP16_RUST_CHECKPOINT_BIN_VERSION}
+        else "fp32"
+    )
+    if checkpoint.get("state_precision", "fp32") != expected_precision:
+        raise ValueError(
+            "Checkpoint state_precision differs from its binary container."
+        )
+    model_version = _checkpoint_model_version(checkpoint)
+    if (model_version == "v5o") != (
+        version
+        in {_V5O_RUST_CHECKPOINT_BIN_VERSION, _V5O_FP16_RUST_CHECKPOINT_BIN_VERSION}
+    ):
+        raise ValueError("Checkpoint model version differs from its binary container.")
     return checkpoint
 
 
@@ -4595,12 +6117,47 @@ class _ScalarFloat(float):
 
 
 def _curve_array(values: Any) -> array:
+    if isinstance(values, bytes):
+        result = array("f")
+        result.frombytes(values)
+        return result
     values = _to_list(values)
     if values and isinstance(values[0], (array, list, tuple)):
         if len(values) != 1:
             raise ValueError(f"Expected a single curve row, got {len(values)} rows.")
         values = _to_list(values[0])
-    return array("f", (float(value) for value in values))
+    # This helper only normalizes native result rows (Vec<f32>/Vec<f64>),
+    # which PyO3 has already boxed as Python floats. Let array convert those
+    # directly in C instead of re-entering Python for each curve coordinate.
+    return array("f", values)
+
+
+def _cpu_curve_rows(values: Any, rows: int) -> list[array]:
+    """Decode compact CPU curves; retain boxed input for private tooling."""
+    if isinstance(values, bytes):
+        return _gpu_scan_curve_rows(values, rows)
+    if len(values) != rows:
+        raise ValueError(f"Expected {rows} native curve rows, got {len(values)}.")
+    return [_curve_array(row) for row in values]
+
+
+def _cpu_process_results(
+    predictions: list[float],
+    curve_aheads: Any,
+    curve_weights: Any,
+    *,
+    return_curves: bool,
+) -> list[_ProcessResult]:
+    if not return_curves:
+        return cast(list[_ProcessResult], predictions)
+    if curve_aheads is None or curve_weights is None:
+        raise RuntimeError("CPU process omitted requested curve results.")
+    ahead_rows = _cpu_curve_rows(curve_aheads, len(predictions))
+    weight_rows = _cpu_curve_rows(curve_weights, len(predictions))
+    return [
+        (prediction, (ahead, weight))
+        for prediction, ahead, weight in zip(predictions, ahead_rows, weight_rows)
+    ]
 
 
 def _gpu_scan_curve_rows(values: bytes, rows: int) -> list[array]:
@@ -4609,7 +6166,7 @@ def _gpu_scan_curve_rows(values: bytes, rows: int) -> list[array]:
     flat.frombytes(values)
     expected = rows * GPU_PROCESS_CURVE_SIZE
     if len(flat) != expected:
-        raise ValueError(f"Expected {expected} flat GPU curve values, got {len(flat)}.")
+        raise ValueError(f"Expected {expected} flat native curve values, got {len(flat)}.")
     return [
         flat[start : start + GPU_PROCESS_CURVE_SIZE]
         for start in range(0, expected, GPU_PROCESS_CURVE_SIZE)
@@ -4719,6 +6276,18 @@ def _native_ready(value: Any) -> Any:
         return [_native_ready(item) for item in value]
     if isinstance(value, set):
         return sorted(_native_ready(item) for item in value)
+    return value
+
+
+def _validate_gpu_prediction_math(value: Any) -> str | None:
+    if value is not None and (not isinstance(value, str) or value not in ("fp32", "fp16")):
+        raise ValueError("gpu_prediction_math must be 'fp32' or 'fp16'.")
+    return value
+
+
+def _validate_state_precision(value: Any) -> str:
+    if not isinstance(value, str) or value not in {"fp32", "fp16"}:
+        raise ValueError("state_precision must be 'fp32' or 'fp16'.")
     return value
 
 

@@ -20,9 +20,11 @@ use super::bulk::{
     BulkWorkingModuleState,
 };
 use super::process_payload::parse_process_review_payload;
-use super::runtime::{rayon_pool, validate_num_threads, with_rayon_threads};
+use super::runtime::{
+    fast_process_direct_features_enabled, rayon_pool, validate_num_threads, with_rayon_threads,
+};
 use super::state::{native_module_state_from_parts, NativeRnnModuleState, ReviewIds};
-use super::undo::BatchDeterministicUndoFrame;
+use super::undo::{BatchDeterministicTransaction, BatchDeterministicUndoFrame};
 use super::{
     features2card_forward_profiled, py_value_error,
     rwkv_rnn_forward_flat_working_state_values_profiled, rwkv_rnn_forward_profiled,
@@ -30,7 +32,7 @@ use super::{
     NativeProcessManyPyOutput, NativeRnn,
 };
 use crate::cpu_config::*;
-use crate::model_weights::{Features2CardWeights, Rwkv7RnnWeights};
+use crate::model_weights::{Features2CardWeights, Rwkv7RnnWeights, SrsRwkvRnnWeights};
 use crate::ops::f32_tensor_data;
 use crate::state::{FeatureState, ReviewInput};
 
@@ -81,41 +83,55 @@ struct PipelineStateOutput {
     global_state: Option<NativeRnnModuleState>,
 }
 
-struct DeterministicPipelineTransaction<'a> {
-    deterministic: &'a mut FeatureState,
-    undo: Option<BatchDeterministicUndoFrame>,
-    committed: bool,
+/// Detached Fast successor state retained until public result/history
+/// publication succeeds. No old recurrent tensors need to be cloned because
+/// the canonical maps remain untouched during preparation.
+pub(crate) struct PipelineMutation {
+    deterministic_undo: Option<BatchDeterministicUndoFrame>,
+    states: Option<PipelineStateOutput>,
 }
 
-impl<'a> DeterministicPipelineTransaction<'a> {
-    fn new(deterministic: &'a mut FeatureState, ids: &[ReviewIds]) -> Self {
-        let undo = BatchDeterministicUndoFrame::capture(deterministic, ids);
-        Self {
-            deterministic,
-            undo: Some(undo),
-            committed: false,
-        }
-    }
-
-    fn feature_step(&mut self, input: &ReviewInput) -> PyResult<super::bulk::BulkFeatureStep> {
-        let mut profile = None;
-        feature_prepass_step(self.deterministic, input, &mut profile)
-    }
-
-    fn commit(mut self) {
-        self.committed = true;
-        self.undo = None;
-    }
-}
-
-impl Drop for DeterministicPipelineTransaction<'_> {
-    fn drop(&mut self) {
-        if self.committed {
+impl PipelineMutation {
+    pub(crate) fn commit(&mut self, rnn: &mut NativeRnn) {
+        let Some(states) = self.states.take() else {
             return;
+        };
+        rnn.invalidate_gpu();
+        rnn.card_states.extend(states.card_states);
+        rnn.deck_states.extend(states.deck_states);
+        rnn.note_states.extend(states.note_states);
+        rnn.preset_states.extend(states.preset_states);
+        rnn.global_state = states.global_state;
+    }
+
+    pub(crate) fn abort(&mut self, deterministic: &mut FeatureState) {
+        if let Some(undo) = self.deterministic_undo.take() {
+            undo.restore(deterministic);
         }
-        if let Some(frame) = self.undo.take() {
-            frame.restore(self.deterministic);
+    }
+}
+
+impl BatchDeterministicTransaction<'_> {
+    fn feature_step(
+        &mut self,
+        input: &ReviewInput,
+        direct: bool,
+    ) -> PyResult<super::bulk::BulkFeatureStep> {
+        if direct {
+            let mut features = Vec::with_capacity(184);
+            let ids = self
+                .state_mut()
+                .append_process_feature_pair(input, &mut features)
+                .map_err(py_value_error)?;
+            let process_features = features.split_off(92);
+            return Ok(super::bulk::BulkFeatureStep {
+                ids,
+                predict_features: features,
+                process_features,
+            });
         }
+        let mut profile = None;
+        feature_prepass_step(self.state_mut(), input, &mut profile)
     }
 }
 
@@ -126,6 +142,7 @@ pub(super) fn process_reviews_pipeline_with_state(
     return_curves: bool,
     num_threads: Option<usize>,
 ) -> PyResult<NativeProcessManyPyOutput> {
+    rnn.require_v1_model("Fast process_many pipeline")?;
     let total_start = Instant::now();
     validate_num_threads(num_threads)?;
     let parse_start = Instant::now();
@@ -142,16 +159,17 @@ pub(super) fn process_reviews_pipeline_with_state(
     )
 }
 
-pub(super) fn process_review_inputs_pipeline_with_state(
+pub(super) fn process_review_inputs_pipeline_with_state_deferred(
     rnn: &mut NativeRnn,
     deterministic: &mut FeatureState,
     inputs: &[ReviewInput],
     return_curves: bool,
     num_threads: Option<usize>,
-) -> PyResult<NativeProcessManyPyOutput> {
+) -> PyResult<(NativeProcessManyPyOutput, PipelineMutation)> {
+    rnn.require_v1_model("Fast process_many pipeline")?;
     let total_start = Instant::now();
     validate_num_threads(num_threads)?;
-    process_review_inputs_pipeline_with_state_impl(
+    process_review_inputs_pipeline_with_state_impl_deferred(
         rnn,
         deterministic,
         inputs,
@@ -171,18 +189,47 @@ fn process_review_inputs_pipeline_with_state_impl(
     total_start: Instant,
     parse_ns: u128,
 ) -> PyResult<NativeProcessManyPyOutput> {
+    let (output, mut mutation) = process_review_inputs_pipeline_with_state_impl_deferred(
+        rnn,
+        deterministic,
+        inputs,
+        return_curves,
+        num_threads,
+        total_start,
+        parse_ns,
+    )?;
+    mutation.commit(rnn);
+    Ok(output)
+}
+
+fn process_review_inputs_pipeline_with_state_impl_deferred(
+    rnn: &mut NativeRnn,
+    deterministic: &mut FeatureState,
+    inputs: &[ReviewInput],
+    return_curves: bool,
+    num_threads: Option<usize>,
+    total_start: Instant,
+    parse_ns: u128,
+) -> PyResult<(NativeProcessManyPyOutput, PipelineMutation)> {
     if inputs.is_empty() {
         return Ok((
-            Vec::new(),
-            return_curves.then(Vec::new),
-            return_curves.then(Vec::new),
+            (
+                Vec::new(),
+                return_curves.then(Vec::new),
+                return_curves.then(Vec::new),
+            ),
+            PipelineMutation {
+                deterministic_undo: Some(BatchDeterministicUndoFrame::capture(deterministic, &[])),
+                states: None,
+            },
         ));
     }
     rnn.materialize_flat_cpu_state().map_err(py_value_error)?;
-    if rnn.weights.rwkv_modules.len() != PIPELINE_STAGE_COUNT {
+    let weights = rnn.v1_weights().map_err(py_value_error)?;
+    if weights.rwkv_modules.len() != PIPELINE_STAGE_COUNT {
         return Err(py_value_error(format!(
             "fast process pipeline expected {PIPELINE_STAGE_COUNT} RWKV modules, got {}",
-            rnn.weights.rwkv_modules.len()
+            weights.rwkv_modules.len()
         )));
     }
 
@@ -191,19 +238,19 @@ fn process_review_inputs_pipeline_with_state_impl(
         .map(FeatureState::normalized_review_ids)
         .collect::<Vec<_>>();
     let transaction_start = Instant::now();
-    let mut deterministic_transaction = DeterministicPipelineTransaction::new(deterministic, &ids);
+    let mut deterministic_transaction = BatchDeterministicTransaction::new(deterministic, &ids);
     let transaction_ns = transaction_start.elapsed().as_nanos();
     let feature_start = Instant::now();
     let worker_threads = pipeline_threads(num_threads);
     let rows = build_pipeline_rows(
-        &rnn.weights.features2card,
+        &weights.features2card,
         &mut deterministic_transaction,
         inputs,
         worker_threads,
     )?;
     let feature_ns = feature_start.elapsed().as_nanos();
     let pipeline_start = Instant::now();
-    let (rows, states) = execute_pipeline(rnn, rows, num_threads)?;
+    let (rows, states) = execute_pipeline(rnn, weights, rows, num_threads)?;
     let pipeline_ns = pipeline_start.elapsed().as_nanos();
 
     let row_count = rows.len();
@@ -236,12 +283,12 @@ fn process_review_inputs_pipeline_with_state_impl(
         .map_err(py_value_error)?;
     let mut profile = None;
     let probabilities =
-        bulk_prediction_probabilities(rnn, &query_x, &mut profile).map_err(py_value_error)?;
+        bulk_prediction_probabilities(weights, &query_x, &mut profile).map_err(py_value_error)?;
     let (curve_ahead_logits, curve_w) = if let Some(process_values) = process_values {
         let process_x = Tensor::from_vec(process_values, (row_count, channels), &Device::Cpu)
             .map_err(py_value_error)?;
         let (ahead, w) =
-            bulk_curve_outputs(rnn, &process_x, &mut profile).map_err(py_value_error)?;
+            bulk_curve_outputs(weights, &process_x, &mut profile).map_err(py_value_error)?;
         (Some(ahead), Some(w))
     } else {
         (None, None)
@@ -255,25 +302,26 @@ fn process_review_inputs_pipeline_with_state_impl(
         );
     }
 
-    rnn.invalidate_gpu();
-    rnn.card_states.extend(states.card_states);
-    rnn.deck_states.extend(states.deck_states);
-    rnn.note_states.extend(states.note_states);
-    rnn.preset_states.extend(states.preset_states);
-    rnn.global_state = states.global_state;
-    deterministic_transaction.commit();
-    Ok((probabilities, curve_ahead_logits, curve_w))
+    let deterministic_undo = deterministic_transaction.into_undo();
+    Ok((
+        (probabilities, curve_ahead_logits, curve_w),
+        PipelineMutation {
+            deterministic_undo: Some(deterministic_undo),
+            states: Some(states),
+        },
+    ))
 }
 
 fn build_pipeline_rows(
     weights: &Features2CardWeights,
-    deterministic: &mut DeterministicPipelineTransaction<'_>,
+    deterministic: &mut BatchDeterministicTransaction<'_>,
     inputs: &[ReviewInput],
     worker_threads: usize,
 ) -> PyResult<Vec<PipelineRow>> {
+    let direct = fast_process_direct_features_enabled();
     let mut steps = Vec::with_capacity(inputs.len());
     for input in inputs {
-        steps.push(deterministic.feature_step(input)?);
+        steps.push(deterministic.feature_step(input, direct)?);
     }
 
     with_rayon_threads(Some(worker_threads), move || {
@@ -326,6 +374,7 @@ fn features_to_card_values(
 
 fn execute_pipeline(
     rnn: &NativeRnn,
+    model_weights: &SrsRwkvRnnWeights,
     rows: Vec<PipelineRow>,
     num_threads: Option<usize>,
 ) -> PyResult<(Vec<PipelineRow>, PipelineStateOutput)> {
@@ -344,7 +393,7 @@ fn execute_pipeline(
     let preset_states = clone_states_for_keys(&rnn.preset_states, rows.iter().map(|row| row.ids.3));
     let global_state = rnn.global_state.clone();
 
-    let weights = &rnn.weights.rwkv_modules;
+    let weights = &model_weights.rwkv_modules;
     let outcome = thread::scope(|scope| {
         let (card_tx, card_rx) = sync_channel::<PipelineMessage>(channel_capacity);
         let (deck_tx, deck_rx) = sync_channel::<PipelineMessage>(channel_capacity);
@@ -364,6 +413,7 @@ fn execute_pipeline(
                 deck_tx,
                 row_count,
                 card_pool,
+                rnn.state_precision,
             )
         });
         let deck_pool = Arc::clone(&pool);
@@ -376,6 +426,7 @@ fn execute_pipeline(
                 note_tx,
                 row_count,
                 deck_pool,
+                Default::default(),
             )
         });
         let note_pool = Arc::clone(&pool);
@@ -388,6 +439,7 @@ fn execute_pipeline(
                 preset_tx,
                 row_count,
                 note_pool,
+                rnn.state_precision,
             )
         });
         let preset_pool = Arc::clone(&pool);
@@ -400,6 +452,7 @@ fn execute_pipeline(
                 global_tx,
                 row_count,
                 preset_pool,
+                Default::default(),
             )
         });
         let global_pool = Arc::clone(&pool);
@@ -485,6 +538,7 @@ fn run_keyed_stage(
     output: SyncSender<PipelineMessage>,
     row_count: usize,
     pool: Arc<ThreadPool>,
+    precision: crate::state_precision::StatePrecision,
 ) -> Result<BTreeMap<i64, NativeRnnModuleState>, String> {
     let mut compute_ns = 0u128;
     let mut working_states: HashMap<i64, Option<BulkWorkingModuleState>> =
@@ -519,7 +573,10 @@ fn run_keyed_stage(
                         entry.insert(working)
                     }
                 };
-                let next_state = process_stage_row_in_pool(weights, state.as_ref(), &mut row)?;
+                let mut next_state = process_stage_row_in_pool(weights, state.as_ref(), &mut row)?;
+                next_state
+                    .round_storage(precision)
+                    .map_err(|e| e.to_string())?;
                 *state = Some(next_state);
                 processed.push(row);
             }
@@ -564,7 +621,7 @@ fn run_keyed_stage(
                     kind.name()
                 )
             })?;
-        native_states.insert(key, native);
+        native_states.insert(key, native.stored(precision).map_err(|e| e.to_string())?);
     }
     if pipeline_profile_enabled() {
         eprintln!(

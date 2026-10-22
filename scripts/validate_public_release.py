@@ -40,6 +40,13 @@ except ModuleNotFoundError:  # Direct execution from the scripts directory.
 
 
 FORBIDDEN_SDIST_SUFFIXES = (
+    "src/rwkv_srs/v2o_batch.py",
+    "rust/rwkv-srs-cpu/src/v2o_runtime.rs",
+    "rust/rwkv-srs-cpu/src/model/v2o_runtime.rs",
+    "rust/rwkv-srs-cpu/src/model/v2o_batch.rs",
+    "rust/rwkv-srs-cpu/src/v2o/features.rs",
+    "rust/rwkv-srs-cpu/src/v2o_qualification.rs",
+    "tests/release/fixtures/v2o_frozen_outputs.json",
     "src/rwkv_srs/_state.py",
     "src/rwkv_srs/_torch_checkpoint.py",
     "src/rwkv_srs/api.py",
@@ -48,6 +55,16 @@ FORBIDDEN_SDIST_SUFFIXES = (
     "src/rwkv_srs/cpu_inference.py",
     "src/rwkv_srs/data_processing.py",
     "src/rwkv_srs/backends/torch.py",
+    "src/rwkv_srs/auxiliary.py",
+    "src/rwkv_srs/correction_training.py",
+    "src/rwkv_srs/review_features.py",
+    "src/rwkv_srs/prediction_experiment.py",
+    "src/rwkv_srs/query_representation.py",
+    "rust/rwkv-srs-cpu/src/correction_training.rs",
+    "rust/rwkv-srs-cpu/src/recurrent_adapter.rs",
+    "rust/rwkv-srs-cpu/src/model/auxiliary.rs",
+    "rust/rwkv-srs-cpu/src/model/live_auxiliary.rs",
+    "scripts/generate_tabm_reference.py",
 )
 REQUIRED_SDIST_SUFFIXES = (
     "THIRD_PARTY_LICENSES.txt",
@@ -62,8 +79,16 @@ REQUIRED_SDIST_SUFFIXES = (
     "tests/release/test_import_contract.py",
     "tests/release/test_execution_modes.py",
     "tests/release/test_model_distribution.py",
+    "tests/release/test_v5o_distribution.py",
+    "tests/release/test_release_matrix_contract.py",
     "tests/release/test_runtime_contract.py",
+    "tests/release/test_state_precision.py",
+    "tests/release/state_precision_probe.py",
+    "rust/rwkv-srs-cpu/src/state_precision.rs",
+    "rust/rwkv-srs-cpu/src/state_precision.wgsl",
     "tests/release/fixtures/PROVENANCE.json",
+    "tests/release/fixtures/v5o_frozen_outputs.json",
+    "tests/release/fixtures/v5o_fp16_frozen_outputs.json",
 )
 CARGO_TEST_MODEL_NAMES = (
     "RWKV_trained_on_101_4999.safetensors",
@@ -72,6 +97,13 @@ CARGO_TEST_MODEL_NAMES = (
 DOWNSTREAM_MODEL_ID = "RWKV_trained_on_101_4999"
 DOWNSTREAM_MODEL_RELATIVE = Path(
     "tests/fixtures/models/RWKV_trained_on_101_4999.safetensors"
+)
+DOWNSTREAM_V5O_MODEL_ID = "rwkv-p-v5o"
+DOWNSTREAM_V5O_MODEL_RELATIVE = Path(
+    "tests/fixtures/models/rwkv-p-v5o/model/v5o-a.safetensors"
+)
+DOWNSTREAM_V5O_REFERENCE_RELATIVE = Path(
+    "tests/release/fixtures/v5o_frozen_outputs.json"
 )
 
 
@@ -158,6 +190,16 @@ def _create_test_environment(
 def _artifact_test_environment(source_roots: tuple[Path, ...]) -> dict[str, str]:
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)
+    # Generic-artifact checks must not inherit a caller's model-overlay test
+    # configuration. The overlay step below adds its own verified identities.
+    for name in tuple(env):
+        if name.startswith(
+            (
+                "RWKV_SRS_RELEASE_PACKAGED_",
+                "RWKV_SRS_RELEASE_V5O_",
+            )
+        ):
+            env.pop(name)
     env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     env["RWKV_SRS_BACKEND"] = "rust"
     env["RWKV_SRS_RELEASE_ARTIFACT_TEST"] = "1"
@@ -206,17 +248,34 @@ def _test_downstream_model_packaging(
     source_roots: tuple[Path, ...],
 ) -> None:
     source_model = root / DOWNSTREAM_MODEL_RELATIVE
-    if not source_model.is_file():
-        raise RuntimeError(f"repository model is missing: {source_model}")
+    source_v5o_model = root / DOWNSTREAM_V5O_MODEL_RELATIVE
+    source_v5o_reference = root / DOWNSTREAM_V5O_REFERENCE_RELATIVE
+    missing = [
+        model
+        for model in (
+            source_model,
+            source_v5o_model,
+            source_v5o_reference,
+        )
+        if not model.is_file()
+    ]
+    if missing:
+        raise RuntimeError(f"repository model is missing: {missing}")
 
     model_dir = _installed_pretrained_model_dir(python, cwd=test_root)
     model_dir.mkdir(parents=True, exist_ok=True)
     packaged_model = model_dir / f"{DOWNSTREAM_MODEL_ID}.safetensors"
     shutil.copy2(source_model, packaged_model)
+    shutil.copy2(source_v5o_model, model_dir / f"{DOWNSTREAM_V5O_MODEL_ID}.safetensors")
 
     env = _artifact_test_environment(source_roots)
     env["RWKV_SRS_RELEASE_PACKAGED_MODEL_ID"] = DOWNSTREAM_MODEL_ID
     env["RWKV_SRS_RELEASE_PACKAGED_MODEL_SHA256"] = _sha256(source_model)
+    env["RWKV_SRS_RELEASE_V5O_MODEL_ID"] = DOWNSTREAM_V5O_MODEL_ID
+    env["RWKV_SRS_RELEASE_V5O_MODEL_SHA256"] = _sha256(source_v5o_model)
+    env["RWKV_SRS_RELEASE_V5O_REFERENCE_SHA256"] = _sha256(source_v5o_reference)
+    env.pop("RWKV_SRS_DISABLE_SIMD", None)
+    env.pop("RWKV_SRS_SIMD_BACKEND", None)
     _run(
         [
             str(python),
@@ -230,6 +289,25 @@ def _test_downstream_model_packaging(
         ],
         cwd=test_root,
         env=env,
+    )
+    binary_model_tests = (
+        "tests/release/test_model_distribution.py",
+        "tests/release/test_v5o_distribution.py",
+        "-k",
+        "downstream_packaged_v5o",
+    )
+    _run(
+        [str(python), "-m", "pytest", "-q", *binary_model_tests],
+        cwd=test_root,
+        env=env,
+    )
+    scalar_env = env.copy()
+    scalar_env["RWKV_SRS_DISABLE_SIMD"] = "1"
+    scalar_env.pop("RWKV_SRS_SIMD_BACKEND", None)
+    _run(
+        [str(python), "-m", "pytest", "-q", *binary_model_tests],
+        cwd=test_root,
+        env=scalar_env,
     )
 
 
@@ -422,6 +500,10 @@ def _verify_sdist(sdist: Path) -> None:
         or "/src/rwkv_srs/model/" in name
         or "/src/rwkv_srs/pretrained/" in name
         or "/tests/fixtures/models/" in name
+        or "/src/rwkv_srs/experimental/" in name
+        or "/src/correction_training/" in name
+        or "/third_party/tabm/" in name
+        or "/tests/fixtures/tabm/" in name
     ]
     if missing:
         raise RuntimeError(f"source distribution is missing release files: {missing}")
@@ -502,10 +584,14 @@ def _test_sdist(
         [str(python), "-m", "pip", "install", "--no-deps", str(sdist)],
         cwd=work,
     )
-    _run_release_tests(
+    test_root = _copy_release_tests(source, work, "sdist-test-root")
+    source_roots = (root, source)
+    _run_release_tests(python, test_root, source_roots=source_roots)
+    _test_downstream_model_packaging(
         python,
-        _copy_release_tests(source, work, "sdist-test-root"),
-        source_roots=(root, source),
+        test_root,
+        root=root,
+        source_roots=source_roots,
     )
 
 
@@ -569,22 +655,38 @@ def _verify_directory_layout(work: Path, output: Path) -> None:
         )
 
 
-def _publish_validated_wheel(wheel: Path, output_dir: Path) -> Path:
-    destination = output_dir / wheel.name
+def _publish_validated_file(source: Path, output_dir: Path) -> Path:
+    destination = output_dir / source.name
     descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{wheel.name}.", suffix=".tmp", dir=output_dir
+        prefix=f".{source.name}.", suffix=".tmp", dir=output_dir
     )
     os.close(descriptor)
     temporary = Path(temporary_name)
     try:
-        shutil.copy2(wheel, temporary)
+        shutil.copy2(source, temporary)
+        if _sha256(temporary) != _sha256(source):
+            raise RuntimeError("published artifact bytes differ from the tested artifact")
         os.replace(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
-    if _sha256(destination) != _sha256(wheel):
-        destination.unlink(missing_ok=True)
-        raise RuntimeError("published wheel bytes differ from the tested wheel")
     return destination
+
+
+def _publish_validated_artifacts(
+    wheel: Path, sidecars: tuple[Path, Path], output_dir: Path
+) -> Path:
+    """Publish a complete validated bundle, rolling back partial copy failures."""
+    if any(output_dir.iterdir()):
+        raise RuntimeError(f"output directory must be empty: {output_dir}")
+    sources = (wheel, *sidecars)
+    try:
+        for source in sources:
+            _publish_validated_file(source, output_dir)
+    except BaseException:
+        for source in sources:
+            (output_dir / source.name).unlink(missing_ok=True)
+        raise
+    return output_dir / wheel.name
 
 
 def _verify_portable_build_environment() -> None:
@@ -745,6 +847,7 @@ def _validate(
     if run_cargo_tests:
         _test_native_crate(root, python)
     build_artifacts = work / "build-artifacts"
+    wheel: Path | None = None
     if artifact_kind in {"wheel", "both"}:
         wheel = _build_wheel(
             root,
@@ -760,18 +863,6 @@ def _validate(
                 base_python=test_python,
                 work=work / f"wheel-test-{index}",
             )
-        published_wheel = _publish_validated_wheel(wheel, output_dir)
-        write_wheel_sidecars(
-            published_wheel,
-            root=root,
-            build_python=python,
-            tested_pythons=test_pythons,
-            target_id=target_id,
-            source_commit=source_commit,
-            source_ref=source_ref,
-            release_tag=release_tag,
-        )
-        print(f"verified installed wheel: {published_wheel}")
     if artifact_kind in {"sdist", "both"}:
         sdist = _build_sdist(root, python, build_artifacts / "sdist")
         _test_sdist(
@@ -781,6 +872,21 @@ def _validate(
             work=work / "sdist-test",
         )
         print(f"verified validation-only source distribution: {sdist}")
+    if wheel is not None:
+        # Keep even successfully tested wheels in the work directory until all
+        # requested validation and provenance generation have succeeded.
+        sidecars = write_wheel_sidecars(
+            wheel,
+            root=root,
+            build_python=python,
+            tested_pythons=test_pythons,
+            target_id=target_id,
+            source_commit=source_commit,
+            source_ref=source_ref,
+            release_tag=release_tag,
+        )
+        published_wheel = _publish_validated_artifacts(wheel, sidecars, output_dir)
+        print(f"verified installed wheel: {published_wheel}")
 
 
 if __name__ == "__main__":

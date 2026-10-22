@@ -1,11 +1,22 @@
 # Public Rust package release checks
 
 The generated public repository contains the Rust/PyO3 runtime, the thin
-Python facade, a compact test suite, and two redistribution-cleared Safetensors
-models. It deliberately omits the internal Torch oracle, private/reference
-corpora, `.pth` source checkpoints, experimental benchmarks, and PGO training
-machinery. It is a generated distribution mirror of the canonical private
-repository and does not operate a public contribution workflow.
+Python facade, a compact test suite, and the runtime-supported V1 and V5o
+Safetensors models. It deliberately omits the internal Torch oracle,
+private/reference corpora, `.pth` source checkpoints, experimental benchmarks,
+and PGO training machinery. It is a generated distribution mirror of the
+canonical private repository and does not operate a public contribution workflow.
+
+The source export includes V5o-a alongside V1, with independently generated
+synthetic release outputs. V5o-a is experimental, with a reported marginal
+LogLoss improvement over V1 (less than 1% relative reduction), and is intended
+to be superseded by a future model.
+See its [integration contract](V5O_DOWNSTREAM_INTEGRATION.md).
+Model weights are excluded from generic wheels and sdists.
+
+Package version **0.1.1** uses native API **80**. The
+[release notes](RELEASE_NOTES.md) describe the changes since 0.1.0 and upgrade
+requirements. The Python facade and native extension must be installed together.
 
 Package metadata intentionally contains no project-level license declaration.
 Required third-party notices remain separate from that choice.
@@ -19,6 +30,85 @@ explicit Safetensors path. Downstream products may deliberately copy one of the
 repository models from `tests/fixtures/models/` into
 `rwkv_srs/pretrained/`; the artifact validator exercises this overlay and
 named-model lookup separately from the generic wheel contract.
+
+Native API 76 adds optional, per-runtime `state_precision="fp16"` storage for
+card/note recurrent tensors on CPU and resident processing GPUs. FP32 remains
+the default and arithmetic remains FP32. FP16 checkpoints encode card/note
+tensors at half size (V1 container v5, V5o v6); existing FP32 formats remain
+unchanged and readable. FP32 → FP16 checkpoint conversion is supported, while
+FP16 → FP32 is rejected. Select `state_precision="fp16"` explicitly to load
+an FP16 checkpoint. CPU/GPU/checkpoint rounding follows one central nearest/even
+policy. Installed-artifact tests cover both
+models, Oracle/Fast/forced-scalar execution, owner threads, checkpoint/undo/Live
+lifecycle, selective merge-save, V5o rebuilds and GPU-unavailable recovery.
+FP16 storage and GPU prediction arithmetic are separate public opt-ins;
+alternate rounding policies are not supported.
+
+Native API 77 adds compact CPU curve transport. The Python facade still returns
+independent mutable `array('f')` curves with the same values; native transport
+avoids creating a Python float for each coordinate. Rebuild the extension when
+updating the facade. FP16 checkpoint loading and V5o model loading also avoid
+redundant temporary buffers while retaining finite-value and identity checks.
+Checkpoint formats, public method signatures and precision defaults are unchanged.
+
+Native API 78 adds per-runtime `gpu_prediction_math="fp16"` for V1 GPU
+predictions and Live refreshes, independent of canonical storage precision.
+FP32 remains the default. Initialization selects optimized FP16, compatible
+FP16, or FP32 kernels and reports actual math/fallback in `gpu_profile()`.
+Native API 79 extends this opt-in to V5o, using the shared observational half
+shader with V5o's interleaved schedule and compact probability correction.
+V5o's state-producing pre-answer predictions/feedback remain FP32. Rebuild
+the extension together with the facade.
+Native API 80 adds one-pass V5o selective checkpoint merge-save with atomic
+publication; checkpoint formats and precision defaults remain unchanged.
+GPU-less release tests cover configuration, checkpoint/CPU invariance, owner
+threads and recovery; set `RWKV_SRS_RELEASE_GPU_TEST=1` to additionally test the
+installed artifact on actual GPU hardware. See the
+[prediction arithmetic contract](#gpu-prediction-math).
+
+<a id="v1-gpu-prediction-math"></a>
+
+## GPU prediction math
+
+Construct a V1 or V5o runtime with `gpu_prediction_math="fp16"` to opt into
+full-half GPU prediction arithmetic. Both models use their retained input/state
+preparation optimizations; performance still depends on the model and workload.
+Use `gpu_prediction_math="fp32"` to select FP32 explicitly. Omission or `None`
+defaults to FP32; the private diagnostic environment selectors remain available
+only when the public option is omitted. Explicit choices belong to individual
+runtimes and can coexist, including with `runtime_owner_thread=True`.
+
+The choice applies to GPU `predict_many()`, `predict_many_f32()` and Live
+Session refreshes. It is independent of `state_precision`, which controls
+canonical card/note storage. CPU inference and all processing retain their
+existing arithmetic. It is not checkpoint metadata: supply the option again
+when restoring. V5o's existing optional FP16 cached state/weights remain a
+separate policy, and processing (including its feedback predictions) stays FP32.
+
+Initialization tries the optimized FP16 kernels when subgroup features permit,
+then compatible FP16 kernels, then FP32. This decision is retained until the
+GPU executor is released. Both V1 math modes require FP16 shader execution for
+the existing state mirrors. V5o can also fall back to FP32 state mirrors on
+hardware without executable FP16. Allocation/execution errors use the usual GPU
+exceptions and caller-selected CPU `fallback_mode`.
+
+`initialize_gpu()` and `gpu_profile()` report:
+
+| Field | Meaning |
+| --- | --- |
+| `requested_prediction_math` | Explicit `"fp16"` / `"fp32"`, or `"default"`. |
+| `prediction_math` | Actual `"fp16"` or `"fp32"` computation. |
+| `prediction_math_fallback_reason` | Why a less specialized kernel/precision was selected, or `None`. |
+
+FP16 can therefore appear with a fallback reason when compatible kernels
+replace the optimized ones. Output probabilities remain FP32 values in either
+math mode; `predict_many_f32()` names the output transport.
+
+FP16 error and performance depend on the model, workload, and GPU. There is no
+universal error bound; validate the opt-in on the intended deployment. FP32
+remains the default.
+
+## Build requirements
 
 The native crate declares Rust 1.87 as its MSRV. Public CI checks that version
 explicitly while ordinary release jobs use the exact compiler pinned in
@@ -55,8 +145,13 @@ On Linux this builds and validates an `abi3` wheel tagged exactly
    while Torch-only source and model weights are absent;
 8. installs that source distribution into a second fresh environment;
 9. runs the release suite from the extracted source artifact; and
-10. overlays one repository model into an installed generic wheel environment
-   and verifies named lookup plus native inference.
+10. overlays the repository V1 and V5o models into each installed generic
+    wheel environment and verifies named lookup, artifact identity, V1 native
+    inference, and V5o Oracle/Fast/forced-scalar prediction, processing,
+    state-only replay, frozen external-CPU probabilities, versioned transport,
+    checkpoint continuation, Live undo/lifecycle, curve rejection, and typed
+    GPU-unavailable fallback. This overlay is also checked against the package
+    rebuilt from the sdist, after proving that artifact itself is model-free.
 
 Use `--artifact-kind wheel` on a non-Linux target when only the native wheel
 lane is needed. No test requires GPU hardware: GPU recovery is verified through
@@ -94,13 +189,18 @@ Python (3.14):
 | `windows-x86_64` | `windows-2022` | x86 default SIMD, forced scalar |
 | `windows-aarch64` | `windows-11-arm` | Pulp/NEON, forced scalar |
 
-GitHub currently labels `windows-11-arm` as public preview. It remains a
-blocking release lane: no Windows ARM64 wheel is published unless that native
-runner builds, installs, and executes it successfully.
+`windows-11-arm` is configured as a blocking release lane: no Windows ARM64
+wheel is published unless that native runner builds, installs, and executes it
+successfully.
 
 Literal 32-bit x86/i686 is not supported. Hosted CI proves CPU execution and
 typed GPU-unavailable recovery; it does not qualify Vulkan, Metal, or DX12
 computation without separate target-native GPU hardware.
+
+Ordinary release CI uses generated synthetic V1/V5o weights and compact
+fabricated V5o rows with frozen independent-CPU outputs. It does not import
+an external reference implementation, CUDA, private/full parquets, or full-cohort
+result streams. Trained-model checks use explicit repository model overlays.
 
 Fast SIMD reductions may differ in low floating-point bits across AVX2/FMA,
 Pulp/NEON, and scalar execution. The frozen public suite currently accepts an
@@ -113,12 +213,15 @@ Safetensors files; Torch `.pth`/`.pt` checkpoints are not supported by the
 distributed backend.
 
 Every successful matrix lane uploads only its exact tested wheel and sidecars.
-For a tag such as `v0.1.0`, the release job requires the Python package, Rust
-crate, wheel, and tag versions all to equal `0.1.0`; downloads all six job
+For the tag `v0.1.1`, the release job requires the Python package, Rust
+crate, wheel, and tag versions all to equal `0.1.1`; downloads all six job
 artifacts; rechecks their ABI, platform, architecture, hashes, sizes, targets,
 and common source commit; and writes aggregate `SHA256SUMS` and
 `RELEASE_PROVENANCE.json` files. It then creates a GitHub Release whose uploaded
-project assets contain only wheels and manifests. Standalone `.pyd`, `.so`,
+body comes from the reviewed `docs/RELEASE_NOTES.md`, not automatically generated
+commit or pull-request summaries. Local validation receipts and machine details
+must stay out of public documentation and release notes.
+Uploaded project assets contain only wheels and manifests. Standalone `.pyd`, `.so`,
 `.dll`, or `.dylib` files and the validation-only sdist are rejected from the
 release directory. GitHub may additionally display its automatic source-code
 archives; those are platform-generated links, not uploaded package artifacts.

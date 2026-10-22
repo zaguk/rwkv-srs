@@ -53,7 +53,7 @@ def test_fast_execution_modes_match_frozen_outputs(
         text=True,
     )
     actual = json.loads(result.stdout)
-    assert actual["native_api_version"] == 33
+    assert actual["native_api_version"] == 80
     assert actual["cpu_mode"] == "fast"
     assert actual["simd_status"]["disabled_by_env"] is disable_simd
     if disable_simd:

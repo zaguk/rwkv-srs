@@ -84,6 +84,7 @@ fn parse_process_review_records(
             rating: Some(rating),
             duration: Some(duration),
             state: Some(state),
+            exact: None,
         });
     }
     Ok(rows)

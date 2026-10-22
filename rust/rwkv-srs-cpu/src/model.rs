@@ -4,10 +4,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        OnceLock,
-    },
+    sync::{Arc, OnceLock},
 };
 
 use candle_core::{bail, DType, Device, Result, Shape, Tensor, D};
@@ -21,14 +18,16 @@ pub(crate) use self::bindings::{
     rwkv_rnn_forward_py, srs_review_py, time_mixer_forward_py,
 };
 use self::live_session::LivePredictionSessionState;
+use self::mutation::PendingMutationTransaction;
 pub(crate) use self::prediction_batch::NativePredictionBatch;
 pub(crate) use self::review_batch::NativeReviewBatch;
 use self::state::{
-    append_state_input, batched_module_state, existing_state,
-    native_module_states_from_review_output, push_batched_module_state, FlatNativeRnnModuleState,
-    FlatNativeRnnState, NativeRnnModuleState, ReviewIds, SrsReviewStateInput,
+    append_state_input, existing_state, native_module_states_from_review_output,
+    push_batched_module_state, FlatNativeRnnModuleState, FlatNativeRnnState, NativeRnnModuleState,
+    ReviewIds, SrsReviewStateInput,
 };
 use self::undo::RuntimeUndoFrame;
+pub(crate) use self::v5o_batch::NativeV5oReviewBatch;
 use self::validation::{
     validate_channel_mixer_shapes, validate_rnn_state_layers, validate_srs_review_state_modules,
     validate_time_mixer_shapes, validate_time_mixer_state_shapes,
@@ -37,14 +36,14 @@ use crate::cpu_config::*;
 use crate::model_weights::{
     load_srs_rwkv_rnn_weights, ChannelMixerNativeF32Weights, Features2CardWeights,
     LayerNormWeights, LinearBlockedInput8Dot12Weights, LinearF32Weights, LinearWeights,
-    ModelWeightsError, Rwkv7RnnChannelMixerWeights, Rwkv7RnnLayerWeights, Rwkv7RnnTimeMixerWeights,
-    Rwkv7RnnWeights, SrsRwkvRnnWeights, TimeMixerNativeF32Weights, WHeadWeights,
+    Rwkv7RnnChannelMixerWeights, Rwkv7RnnLayerWeights, Rwkv7RnnTimeMixerWeights, Rwkv7RnnWeights,
+    SrsRwkvRnnWeights, TimeMixerNativeF32Weights, WHeadWeights,
 };
 use crate::ops::{
     f32_tensor_data, group_norm_2d, l2_normalize_scaled_b1hk, layer_norm_last_dim,
     recycle_time_mixer_middle_scratch_output, single_timestep_b1c_profiled,
-    single_timestep_output_b1c_profiled, single_timestep_output_profiled, single_timestep_profiled,
-    time_decay_w_b1c, time_decay_w_scalar, time_lerp_parts_b1c,
+    single_timestep_output_b1c_profiled, single_timestep_profiled, time_decay_w_b1c,
+    time_decay_w_scalar, time_lerp_parts_b1c,
     time_mixer_middle_scratch_all_values_flat_state_profiled,
     time_mixer_middle_scratch_all_values_profiled, time_mixer_middle_scratch_profiled,
     time_mixer_middle_scratch_values_profiled, time_mixer_middle_scratch_wav_values_profiled,
@@ -53,20 +52,25 @@ use crate::ops::{
 use crate::profile::{ForwardProfile, ProfileTimer, StateInputProfile};
 use crate::state::FeatureState;
 use crate::tensor_io::Tensor2List;
+use crate::weights::{load_any_rwkv_srs_weights, ModelArtifactInfo, ModelVersion};
 
 #[cfg(target_arch = "x86")]
 use std::arch::x86 as x86_arch;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64 as x86_arch;
 
+mod binary_cpu;
 mod bindings;
 mod bulk;
 mod channel_mixer;
 mod checkpoint_bin;
 mod gpu;
+mod gpu_decay;
 mod gpu_process_scan;
+mod history_fingerprint;
 mod linear;
 mod live_session;
+mod mutation;
 mod output_heads;
 mod pipeline;
 mod prediction_batch;
@@ -77,6 +81,21 @@ mod state;
 mod state_builder;
 mod time_mixer;
 mod undo;
+pub(crate) use binary_cpu::{
+    evaluate_interleaved_binary_cpu, evaluate_interleaved_replay_cpu, selected_binary_cpu_kernel,
+    with_binary_serial_row_kernels as with_serial_binary_row_kernels, BinaryCpuPurpose,
+    InterleavedReplayInput,
+};
+mod binary_gpu;
+#[cfg(any(test, feature = "v5o-qualification"))]
+pub(crate) use binary_gpu::interleaved::InterleavedGpuBackbone;
+pub(crate) use binary_gpu::interleaved::V5oGpuPredictor;
+pub(crate) use gpu::PredictionMath;
+mod v5o_batch;
+mod v5o_gpu;
+pub(crate) use v5o_gpu::V5oGpuFailure;
+mod v5o_rebuild;
+mod v5o_runtime;
 mod validation;
 
 use self::channel_mixer::*;
@@ -138,7 +157,10 @@ impl PredictManyForwardMode {
 
 #[pyclass(unsendable)]
 pub struct NativeRnn {
-    weights: SrsRwkvRnnWeights,
+    state_precision: crate::state_precision::StatePrecision,
+    gpu_prediction_math: Option<gpu::PredictionMath>,
+    model_info: ModelArtifactInfo,
+    weights: NativeLearnedModel,
     card_states: BTreeMap<i64, NativeRnnModuleState>,
     note_states: BTreeMap<i64, NativeRnnModuleState>,
     deck_states: BTreeMap<i64, NativeRnnModuleState>,
@@ -147,11 +169,20 @@ pub struct NativeRnn {
     flat_cpu_state: FlatNativeRnnState,
     gpu: Option<gpu::GpuPredictor>,
     gpu_process_scan: Option<gpu_process_scan::GpuProcessScan>,
+    v5o_gpu: Option<binary_gpu::interleaved::V5oGpuPredictor>,
+    // Binary-model prediction mirrors the complete requested membership, as
+    // V1 mirrors its loaded scope.  A caller may impose an explicit total
+    // ceiling and may separately opt into the slower bounded-streaming
+    // overflow path.  Neither setting is checkpoint state.
+    binary_prediction_state_limit_bytes: Option<u64>,
+    allow_binary_prediction_state_streaming: bool,
 }
 
 #[pyclass(unsendable)]
 pub struct NativeRuntime {
     deterministic: FeatureState,
+    v5o_state: Option<crate::v5o::runtime::RuntimeState>,
+    v5o_seed: u64,
     rnn: NativeRnn,
     undo_stack: VecDeque<RuntimeUndoFrame>,
     undo_limit: usize,
@@ -161,17 +192,65 @@ pub struct NativeRuntime {
     live_session: Option<LivePredictionSessionState>,
     pending_live_session: Option<LivePredictionSessionState>,
     next_live_session_token: u64,
+    pending_mutation: Option<PendingMutationTransaction>,
+    next_mutation_token: u64,
+    // (token, aborted). Retain the last finalization so an adapter retry can
+    // disambiguate a signal delivered on the commit/abort return boundary.
+    last_mutation_finalization: Option<(u64, bool)>,
+}
+
+#[derive(Debug)]
+enum NativeLearnedModel {
+    V1(Arc<SrsRwkvRnnWeights>),
+
+    V5o(crate::v5o::V5oOracle),
+}
+
+impl NativeLearnedModel {
+    fn v1_weights(&self) -> Result<&SrsRwkvRnnWeights> {
+        match self {
+            Self::V1(weights) => Ok(weights),
+            Self::V5o(_) => {
+                bail!("this operation requires the V1 curve-and-rating model")
+            }
+        }
+    }
+
+    fn v1_weights_handle(&self) -> Result<Arc<SrsRwkvRnnWeights>> {
+        match self {
+            Self::V1(weights) => Ok(Arc::clone(weights)),
+            Self::V5o(_) => {
+                bail!("this operation requires the V1 curve-and-rating model")
+            }
+        }
+    }
 }
 
 impl NativeRnn {
-    fn from_checkpoint(checkpoint_path: PathBuf) -> std::result::Result<Self, ModelWeightsError> {
-        let weights = load_srs_rwkv_rnn_weights(checkpoint_path)?;
-        Ok(Self::from_weights(weights))
+    fn from_checkpoint(checkpoint_path: PathBuf) -> anyhow::Result<Self> {
+        let loaded = load_any_rwkv_srs_weights(checkpoint_path)?;
+        let model_info = loaded.artifact().clone();
+        let learned_model = match model_info.identity.model_version {
+            ModelVersion::V1 => NativeLearnedModel::V1(Arc::new(
+                SrsRwkvRnnWeights::from_loaded_weights(loaded.into_loaded_weights())?,
+            )),
+
+            ModelVersion::V5o => {
+                NativeLearnedModel::V5o(crate::v5o::V5oOracle::from_loaded_weights(loaded)?)
+            }
+        };
+        Ok(Self::from_learned_model(learned_model, model_info))
     }
 
-    fn from_weights(weights: SrsRwkvRnnWeights) -> Self {
+    fn from_learned_model(
+        learned_model: NativeLearnedModel,
+        model_info: ModelArtifactInfo,
+    ) -> Self {
         Self {
-            weights,
+            model_info,
+            state_precision: Default::default(),
+            gpu_prediction_math: None,
+            weights: learned_model,
             card_states: BTreeMap::new(),
             note_states: BTreeMap::new(),
             deck_states: BTreeMap::new(),
@@ -180,6 +259,40 @@ impl NativeRnn {
             flat_cpu_state: FlatNativeRnnState::default(),
             gpu: None,
             gpu_process_scan: None,
+            v5o_gpu: None,
+            binary_prediction_state_limit_bytes: None,
+            allow_binary_prediction_state_streaming: false,
+        }
+    }
+
+    fn configure_binary_prediction_state(
+        &mut self,
+        limit_bytes: Option<u64>,
+        allow_streaming: bool,
+    ) {
+        self.binary_prediction_state_limit_bytes = limit_bytes;
+        self.allow_binary_prediction_state_streaming = allow_streaming;
+    }
+
+    fn model_version(&self) -> ModelVersion {
+        self.model_info.identity.model_version
+    }
+
+    fn v1_weights(&self) -> Result<&SrsRwkvRnnWeights> {
+        self.weights.v1_weights()
+    }
+
+    fn v1_weights_handle(&self) -> Result<Arc<SrsRwkvRnnWeights>> {
+        self.weights.v1_weights_handle()
+    }
+
+    fn require_v1_model(&self, operation: &str) -> PyResult<()> {
+        if self.model_version() == ModelVersion::V1 {
+            Ok(())
+        } else {
+            Err(py_value_error(format!(
+                "{operation} is a V1-only surface and is unavailable for binary-model"
+            )))
         }
     }
 
@@ -276,12 +389,11 @@ impl NativeRnn {
         )
     }
 
-    fn batch_state_inputs(
-        &self,
+    fn batch_state_inventory<'a>(
+        &'a self,
         ids: &[ReviewIds],
-        allow_short_burst_broadcast: bool,
         mut profile: Option<&mut StateInputProfile>,
-    ) -> Result<SrsReviewStateInput> {
+    ) -> Result<[Vec<&'a NativeRnnModuleState>; SRS_REVIEW_STATE_MODULES]> {
         if ids.is_empty() {
             bail!("batch_state_inputs requires at least one review id tuple");
         }
@@ -316,9 +428,45 @@ impl NativeRnn {
             profile.lookup_ns += lookup_start.elapsed_ns();
         }
 
+        Ok([
+            card_states,
+            note_states,
+            deck_states,
+            preset_states,
+            global_states,
+        ])
+    }
+
+    fn batch_borrowed_state_inputs<'a>(
+        &'a self,
+        ids: &[ReviewIds],
+        allow_short_burst_broadcast: bool,
+        mut profile: Option<&mut StateInputProfile>,
+    ) -> Result<state::BorrowedPredictState<'a>> {
+        let modules = self.batch_state_inventory(ids, profile.as_deref_mut())?;
+        state::BorrowedPredictState::from_modules(modules, allow_short_burst_broadcast, profile)
+    }
+
+    fn direct_half_prediction_packing_enabled(&self) -> bool {
+        self.state_precision == crate::state_precision::StatePrecision::Fp16
+            && !crate::cpu_config::simd_disabled()
+            && std::env::var("RWKV_SRS_CPU_FAST_FP16_PACK").map_or(true, |value| value != "0")
+    }
+
+    fn batch_state_inputs(
+        &self,
+        ids: &[ReviewIds],
+        allow_short_burst_broadcast: bool,
+        mut profile: Option<&mut StateInputProfile>,
+        fast_prediction: bool,
+    ) -> Result<SrsReviewStateInput> {
+        let [card_states, note_states, deck_states, preset_states, global_states] =
+            self.batch_state_inventory(ids, profile.as_deref_mut())?;
+
         let mut time_x_shift_b1c_by_module = Vec::with_capacity(SRS_REVIEW_STATE_MODULES);
         let mut time_state_b1hkk_by_module = Vec::with_capacity(SRS_REVIEW_STATE_MODULES);
         let mut channel_state_b1c_by_module = Vec::with_capacity(SRS_REVIEW_STATE_MODULES);
+        let direct_half = fast_prediction && self.direct_half_prediction_packing_enabled();
         push_batched_module_state(
             &card_states,
             "card_states",
@@ -327,6 +475,7 @@ impl NativeRnn {
             &mut channel_state_b1c_by_module,
             allow_short_burst_broadcast,
             profile.as_deref_mut(),
+            direct_half,
         )?;
         push_batched_module_state(
             &note_states,
@@ -336,6 +485,7 @@ impl NativeRnn {
             &mut channel_state_b1c_by_module,
             allow_short_burst_broadcast,
             profile.as_deref_mut(),
+            direct_half,
         )?;
         push_batched_module_state(
             &deck_states,
@@ -345,6 +495,7 @@ impl NativeRnn {
             &mut channel_state_b1c_by_module,
             allow_short_burst_broadcast,
             profile.as_deref_mut(),
+            false,
         )?;
         push_batched_module_state(
             &preset_states,
@@ -354,6 +505,7 @@ impl NativeRnn {
             &mut channel_state_b1c_by_module,
             allow_short_burst_broadcast,
             profile.as_deref_mut(),
+            false,
         )?;
         push_batched_module_state(
             &global_states,
@@ -363,6 +515,7 @@ impl NativeRnn {
             &mut channel_state_b1c_by_module,
             allow_short_burst_broadcast,
             profile,
+            false,
         )?;
 
         Ok((
@@ -421,12 +574,31 @@ impl NativeRnn {
             }
             _ => bail!("invalid RWKV module index {module_index}"),
         };
-        batched_module_state(&states, name, allow_short_burst_broadcast, None)
+        let direct_half =
+            matches!(module_index, 0 | 2) && self.direct_half_prediction_packing_enabled();
+        state::batched_module_state_with_half_loading(
+            &states,
+            name,
+            allow_short_burst_broadcast,
+            None,
+            direct_half,
+        )
     }
 
     fn warm_predict_path(&mut self) -> Result<()> {
+        if self.model_version() != ModelVersion::V1 {
+            // Construction has already materialized and validated every binary-model
+            // tensor. Its Fast selector is runtime-dispatched and needs no
+            // process-global warm-up or profile claim.
+            return Ok(());
+        }
         self.materialize_flat_cpu_state()?;
-        let (_, feature_dim) = self.weights.features2card.input_linear.weight.dims2()?;
+        let (_, feature_dim) = self
+            .v1_weights()?
+            .features2card
+            .input_linear
+            .weight
+            .dims2()?;
         let features = Tensor::zeros((1usize, feature_dim), DType::F32, &Device::Cpu)?;
         let card_id = self.card_states.keys().next().copied().unwrap_or(i64::MIN);
         let note_id = self.note_states.keys().next().copied().unwrap_or(i64::MIN);
@@ -440,7 +612,7 @@ impl NativeRnn {
         let (time_x_shift_b1c_by_module, time_state_b1hkk_by_module, channel_state_b1c_by_module) =
             self.state_inputs(card_id, note_id, deck_id, preset_id);
         let _ = srs_review_forward(
-            &self.weights,
+            self.v1_weights()?,
             &features,
             Some(&time_x_shift_b1c_by_module),
             Some(&time_state_b1hkk_by_module),
@@ -469,8 +641,14 @@ impl NativeRnn {
         let global_state = states.pop().expect("review output has five states");
         let preset_state = states.pop().expect("review output has five states");
         let deck_state = states.pop().expect("review output has five states");
-        let note_state = states.pop().expect("review output has five states");
-        let card_state = states.pop().expect("review output has five states");
+        let note_state = states
+            .pop()
+            .expect("review output has five states")
+            .stored(self.state_precision)?;
+        let card_state = states
+            .pop()
+            .expect("review output has five states")
+            .stored(self.state_precision)?;
 
         self.flat_cpu_state.card_states.remove(&card_id);
         self.flat_cpu_state.note_states.remove(&note_id);
@@ -538,24 +716,59 @@ fn rwkv_layer_forward_profiled(
     ))
 }
 
+/// Shared read-only layer used by the mature scalar Oracle executor.
+///
+/// The caller owns the Oracle CPU-profile guard and per-stream carry. Exposing
+/// a layer (not a complete module) also supports interleaved model schedules.
+pub(crate) fn rwkv_layer_predict_forward_oracle(
+    weights: &Rwkv7RnnLayerWeights,
+    in_bc: &Tensor,
+    v0_bc: &Tensor,
+    time_state: Option<(&Tensor, &Tensor)>,
+    channel_state_b1c: Option<&Tensor>,
+) -> Result<(Tensor, Tensor)> {
+    rwkv_layer_predict_forward_profiled(weights, in_bc, v0_bc, time_state, channel_state_b1c, None)
+}
+
 fn rwkv_layer_predict_forward_profiled(
     weights: &Rwkv7RnnLayerWeights,
     in_bc: &Tensor,
     v0_bc: &Tensor,
     time_state: Option<(&Tensor, &Tensor)>,
     channel_state_b1c: Option<&Tensor>,
+    profile: Option<&mut ForwardProfile>,
+) -> Result<(Tensor, Tensor)> {
+    rwkv_layer_predict_forward_profiled_with_rows(
+        weights,
+        in_bc,
+        v0_bc,
+        time_state,
+        channel_state_b1c,
+        None,
+        profile,
+    )
+}
+
+fn rwkv_layer_predict_forward_profiled_with_rows(
+    weights: &Rwkv7RnnLayerWeights,
+    in_bc: &Tensor,
+    v0_bc: &Tensor,
+    time_state: Option<(&Tensor, &Tensor)>,
+    channel_state_b1c: Option<&Tensor>,
+    borrowed_state: Option<(&Tensor, &[&Tensor])>,
     mut profile: Option<&mut ForwardProfile>,
 ) -> Result<(Tensor, Tensor)> {
     let total_start = ProfileTimer::start(profile.is_some());
     profile_inc!(profile, layer.calls);
 
     let start = ProfileTimer::start(profile.is_some());
-    let (x_bc, next_v0_bc, _, _) = time_mixer_forward_profiled_options(
+    let (x_bc, next_v0_bc, _, _) = time_mixer_forward_profiled_options_with_rows(
         &weights.time_mixer,
         in_bc,
         v0_bc,
         time_state,
         false,
+        borrowed_state,
         profile.as_deref_mut(),
     )?;
     profile_add!(profile, layer.time_mixer_ns, start.elapsed_ns());
@@ -1178,18 +1391,48 @@ fn rwkv_rnn_predict_forward_profiled(
     time_x_shift_b1c_by_layer: Option<&[Tensor]>,
     time_state_b1hkk_by_layer: Option<&[Tensor]>,
     channel_state_b1c_by_layer: Option<&[Tensor]>,
+    profile: Option<&mut ForwardProfile>,
+) -> Result<Tensor> {
+    rwkv_rnn_predict_forward_profiled_with_rows(
+        weights,
+        in_bc,
+        time_x_shift_b1c_by_layer,
+        time_state_b1hkk_by_layer,
+        channel_state_b1c_by_layer,
+        None,
+        profile,
+    )
+}
+
+fn rwkv_rnn_predict_forward_profiled_with_rows(
+    weights: &Rwkv7RnnWeights,
+    in_bc: &Tensor,
+    time_x_shift_b1c_by_layer: Option<&[Tensor]>,
+    time_state_b1hkk_by_layer: Option<&[Tensor]>,
+    channel_state_b1c_by_layer: Option<&[Tensor]>,
+    borrowed_wkv: Option<&[Vec<&Tensor>]>,
     mut profile: Option<&mut ForwardProfile>,
 ) -> Result<Tensor> {
     let total_start = ProfileTimer::start(profile.is_some());
     profile_inc!(profile, rnn.calls);
 
     let start = ProfileTimer::start(profile.is_some());
-    validate_rnn_state_layers(
-        weights.blocks.len(),
-        time_x_shift_b1c_by_layer,
-        time_state_b1hkk_by_layer,
-        channel_state_b1c_by_layer,
-    )?;
+    if let Some(rows) = borrowed_wkv {
+        if time_state_b1hkk_by_layer.is_some()
+            || rows.len() != weights.blocks.len()
+            || time_x_shift_b1c_by_layer.map(|x| x.len()) != Some(weights.blocks.len())
+            || channel_state_b1c_by_layer.map(|x| x.len()) != Some(weights.blocks.len())
+        {
+            bail!("invalid borrowed RNN layer inventory");
+        }
+    } else {
+        validate_rnn_state_layers(
+            weights.blocks.len(),
+            time_x_shift_b1c_by_layer,
+            time_state_b1hkk_by_layer,
+            channel_state_b1c_by_layer,
+        )?;
+    }
     profile_add!(profile, rnn.validate_ns, start.elapsed_ns());
 
     let start = ProfileTimer::start(profile.is_some());
@@ -1199,23 +1442,33 @@ fn rwkv_rnn_predict_forward_profiled(
     profile_add!(profile, rnn.init_ns, start.elapsed_ns());
 
     for (layer_index, block) in weights.blocks.iter().enumerate() {
-        let time_state = match (time_x_shift_b1c_by_layer, time_state_b1hkk_by_layer) {
-            (Some(time_x_shift_b1c_by_layer), Some(time_state_b1hkk_by_layer)) => Some((
-                &time_x_shift_b1c_by_layer[layer_index],
-                &time_state_b1hkk_by_layer[layer_index],
-            )),
-            (None, None) => None,
-            _ => unreachable!("state layer validation checks all-or-none state groups"),
+        let time_state = if borrowed_wkv.is_some() {
+            None
+        } else {
+            match (time_x_shift_b1c_by_layer, time_state_b1hkk_by_layer) {
+                (Some(time_x_shift_b1c_by_layer), Some(time_state_b1hkk_by_layer)) => Some((
+                    &time_x_shift_b1c_by_layer[layer_index],
+                    &time_state_b1hkk_by_layer[layer_index],
+                )),
+                (None, None) => None,
+                _ => unreachable!("state layer validation checks all-or-none state groups"),
+            }
         };
         let channel_state_b1c = channel_state_b1c_by_layer.map(|states| &states[layer_index]);
 
         let start = ProfileTimer::start(profile.is_some());
-        let (next_x_bc, next_v0_bc) = rwkv_layer_predict_forward_profiled(
+        let (next_x_bc, next_v0_bc) = rwkv_layer_predict_forward_profiled_with_rows(
             block,
             &x_bc,
             &v0_bc,
             time_state,
             channel_state_b1c,
+            borrowed_wkv.map(|rows| {
+                (
+                    &time_x_shift_b1c_by_layer.expect("borrowed shifts validated")[layer_index],
+                    rows[layer_index].as_slice(),
+                )
+            }),
             profile.as_deref_mut(),
         )?;
         profile_add!(profile, rnn.layer_total_ns, start.elapsed_ns());

@@ -25,6 +25,10 @@ def _native_prediction_batch_type() -> Any:
 class PredictionBatch:
     """Immutable Rust-owned inputs for repeated high-throughput prediction.
 
+    This compact record is the frozen V1 transport. V5o callers use
+    :class:`~rwkv_srs.V5oReviewBatch`, whose separate versioned schema retains
+    exact timestamp context.
+
     ``PredictionBatch(reviews)`` normalizes ordinary mappings once. A caller
     that already owns columnar data can use :meth:`from_buffer` with this
     little-endian fixed-record layout::
@@ -60,7 +64,9 @@ class PredictionBatch:
         if not view.c_contiguous:
             raise ValueError("records must be C-contiguous.")
         try:
-            encoded = records if isinstance(records, bytes) else view.cast("B").tobytes()
+            encoded = (
+                records if isinstance(records, bytes) else view.cast("B").tobytes()
+            )
         except TypeError as exc:
             raise ValueError(
                 "records must be castable to a contiguous byte buffer."
@@ -79,12 +85,17 @@ class PredictionBatch:
 
     def __getitem__(self, index: slice) -> PredictionBatch:
         if not isinstance(index, slice):
-            raise TypeError("PredictionBatch supports slices, not individual row access.")
+            raise TypeError(
+                "PredictionBatch supports slices, not individual row access."
+            )
         start, end, step = index.indices(len(self))
         if step != 1:
             raise ValueError("PredictionBatch slices must use a step of 1.")
-        return self._from_native(self._native_batch.slice(start, end))
+        return self._from_native(self._native_batch.slice(start, max(start, end)))
 
     def __setattr__(self, name: str, value: Any) -> None:
         del name, value
+        raise AttributeError("PredictionBatch is immutable.")
+
+    def __delattr__(self, name: str) -> None:
         raise AttributeError("PredictionBatch is immutable.")

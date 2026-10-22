@@ -21,7 +21,9 @@ use super::bulk::{
     BulkWorkingModuleState,
 };
 use super::process_payload::parse_process_review_payload;
-use super::runtime::{rayon_pool, validate_num_threads, with_rayon_threads};
+use super::runtime::{
+    fast_process_direct_features_enabled, rayon_pool, validate_num_threads, with_rayon_threads,
+};
 use super::state::{
     native_module_state_from_parts, review_ids_from_prepared, NativeRnnModuleState, ReviewIds,
 };
@@ -31,7 +33,7 @@ use super::{
     rwkv_rnn_forward_flat_working_state_values_profiled, rwkv_rnn_forward_profiled, NativeRnn,
 };
 use crate::cpu_config::*;
-use crate::model_weights::{Features2CardWeights, Rwkv7RnnWeights};
+use crate::model_weights::{Features2CardWeights, Rwkv7RnnWeights, SrsRwkvRnnWeights};
 use crate::ops::f32_tensor_data;
 use crate::profile::ProfileTimer;
 use crate::state::{FeatureState, ReviewInput};
@@ -52,6 +54,7 @@ pub(super) struct StateBuildProfile {
     pub(super) state_conversion_worker_ns: u128,
     pub(super) state_commit_ns: u128,
     pub(super) process_rows: usize,
+    pub(super) direct_feature_rows: usize,
     pub(super) completed_rows: usize,
     pub(super) stage_compute_ns: [u128; STATE_BUILD_STAGE_COUNT],
     pub(super) stage_state_conversion_ns: [u128; STATE_BUILD_STAGE_COUNT],
@@ -76,6 +79,7 @@ impl StateBuildProfile {
         dict.set_item("state_commit_ns", self.state_commit_ns)?;
         dict.set_item("query_rows", 0usize)?;
         dict.set_item("process_rows", self.process_rows)?;
+        dict.set_item("direct_feature_rows", self.direct_feature_rows)?;
         dict.set_item("prediction_head_rows", 0usize)?;
         dict.set_item("curve_head_rows", 0usize)?;
         dict.set_item("completed_rows", self.completed_rows)?;
@@ -140,6 +144,34 @@ struct StateBuildStateOutput {
     global_state: Option<NativeRnnModuleState>,
 }
 
+/// Detached state-only successor retained until facade publication. The Fast
+/// wavefront already computes into private maps, so staging avoids copying the
+/// prior recurrent tensors merely to support rollback.
+pub(crate) struct StateBuildMutation {
+    deterministic_undo: Option<BatchDeterministicUndoFrame>,
+    states: Option<StateBuildStateOutput>,
+}
+
+impl StateBuildMutation {
+    pub(crate) fn commit(&mut self, rnn: &mut NativeRnn) {
+        let Some(states) = self.states.take() else {
+            return;
+        };
+        rnn.invalidate_gpu();
+        rnn.card_states.extend(states.card_states);
+        rnn.deck_states.extend(states.deck_states);
+        rnn.note_states.extend(states.note_states);
+        rnn.preset_states.extend(states.preset_states);
+        rnn.global_state = states.global_state;
+    }
+
+    pub(crate) fn abort(&mut self, deterministic: &mut FeatureState) {
+        if let Some(undo) = self.deterministic_undo.take() {
+            undo.restore(deterministic);
+        }
+    }
+}
+
 struct KeyedStageOutput {
     states: BTreeMap<i64, NativeRnnModuleState>,
     compute_ns: u128,
@@ -176,9 +208,11 @@ impl<'a> DeterministicStateBuildTransaction<'a> {
         }
     }
 
-    fn commit(mut self) {
+    fn into_undo(mut self) -> BatchDeterministicUndoFrame {
         self.committed = true;
-        self.undo = None;
+        self.undo
+            .take()
+            .expect("state-builder deterministic undo is present before publication")
     }
 }
 
@@ -200,6 +234,7 @@ pub(super) fn build_state_only_pipeline_with_state(
     num_threads: Option<usize>,
     mut profile: Option<&mut StateBuildProfile>,
 ) -> PyResult<usize> {
+    rnn.require_v1_model("Fast build_state_only pipeline")?;
     let total_start = ProfileTimer::start(profile.is_some());
     validate_num_threads(num_threads)?;
 
@@ -219,25 +254,26 @@ pub(super) fn build_state_only_pipeline_with_state(
     )
 }
 
-pub(super) fn build_state_only_inputs_pipeline_with_state(
+pub(super) fn build_state_only_inputs_pipeline_with_state_deferred(
     rnn: &mut NativeRnn,
     deterministic: &mut FeatureState,
     inputs: &[ReviewInput],
     num_threads: Option<usize>,
     mut profile: Option<&mut StateBuildProfile>,
-) -> PyResult<usize> {
+) -> PyResult<(usize, StateBuildMutation)> {
+    rnn.require_v1_model("Fast build_state_only pipeline")?;
     let total_start = ProfileTimer::start(profile.is_some());
     validate_num_threads(num_threads)?;
     if let Some(profile) = profile.as_deref_mut() {
         profile.process_rows += inputs.len();
     }
-    build_state_only_inputs_pipeline_with_state_impl(
+    build_state_only_inputs_pipeline_with_state_impl_deferred(
         rnn,
         deterministic,
         inputs,
         num_threads,
         profile,
-        total_start,
+        &total_start,
     )
 }
 
@@ -249,17 +285,49 @@ fn build_state_only_inputs_pipeline_with_state_impl(
     mut profile: Option<&mut StateBuildProfile>,
     total_start: ProfileTimer,
 ) -> PyResult<usize> {
+    let (count, mut mutation) = build_state_only_inputs_pipeline_with_state_impl_deferred(
+        rnn,
+        deterministic,
+        inputs,
+        num_threads,
+        profile.as_deref_mut(),
+        &total_start,
+    )?;
+    let commit_start = ProfileTimer::start(profile.is_some());
+    mutation.commit(rnn);
+    if let Some(profile) = profile {
+        profile.state_commit_ns += commit_start.elapsed_ns();
+        profile.total_ns = total_start.elapsed_ns();
+    }
+    Ok(count)
+}
+
+fn build_state_only_inputs_pipeline_with_state_impl_deferred(
+    rnn: &mut NativeRnn,
+    deterministic: &mut FeatureState,
+    inputs: &[ReviewInput],
+    num_threads: Option<usize>,
+    mut profile: Option<&mut StateBuildProfile>,
+    total_start: &ProfileTimer,
+) -> PyResult<(usize, StateBuildMutation)> {
     if inputs.is_empty() {
         if let Some(profile) = profile.as_deref_mut() {
             profile.total_ns = total_start.elapsed_ns();
         }
-        return Ok(0);
+        return Ok((
+            0,
+            StateBuildMutation {
+                deterministic_undo: Some(BatchDeterministicUndoFrame::capture(deterministic, &[])),
+                states: None,
+            },
+        ));
     }
     rnn.materialize_flat_cpu_state().map_err(py_value_error)?;
-    if rnn.weights.rwkv_modules.len() != STATE_BUILD_STAGE_COUNT {
+    let weights = rnn.v1_weights().map_err(py_value_error)?;
+    if weights.rwkv_modules.len() != STATE_BUILD_STAGE_COUNT {
         return Err(py_value_error(format!(
             "fast state builder expected {STATE_BUILD_STAGE_COUNT} RWKV modules, got {}",
-            rnn.weights.rwkv_modules.len()
+            weights.rwkv_modules.len()
         )));
     }
 
@@ -275,7 +343,7 @@ fn build_state_only_inputs_pipeline_with_state_impl(
 
     let worker_threads = state_builder_threads(num_threads);
     let rows = build_state_rows(
-        &rnn.weights.features2card,
+        &weights.features2card,
         &mut transaction,
         inputs,
         worker_threads,
@@ -283,7 +351,7 @@ fn build_state_only_inputs_pipeline_with_state_impl(
     )?;
 
     let pipeline_start = ProfileTimer::start(profile.is_some());
-    let execution = execute_state_pipeline(rnn, rows, num_threads, profile.is_some())?;
+    let execution = execute_state_pipeline(rnn, weights, rows, num_threads, profile.is_some())?;
     if let Some(profile) = profile.as_deref_mut() {
         profile.pipeline_ns += pipeline_start.elapsed_ns();
         profile.completed_rows = execution.completed_rows;
@@ -300,19 +368,17 @@ fn build_state_only_inputs_pipeline_with_state_impl(
         )));
     }
 
-    let commit_start = ProfileTimer::start(profile.is_some());
-    rnn.invalidate_gpu();
-    rnn.card_states.extend(execution.states.card_states);
-    rnn.deck_states.extend(execution.states.deck_states);
-    rnn.note_states.extend(execution.states.note_states);
-    rnn.preset_states.extend(execution.states.preset_states);
-    rnn.global_state = execution.states.global_state;
-    transaction.commit();
+    let deterministic_undo = transaction.into_undo();
     if let Some(profile) = profile {
-        profile.state_commit_ns += commit_start.elapsed_ns();
         profile.total_ns = total_start.elapsed_ns();
     }
-    Ok(inputs.len())
+    Ok((
+        inputs.len(),
+        StateBuildMutation {
+            deterministic_undo: Some(deterministic_undo),
+            states: Some(execution.states),
+        },
+    ))
 }
 
 fn build_state_rows(
@@ -322,8 +388,23 @@ fn build_state_rows(
     worker_threads: usize,
     profile: &mut Option<&mut StateBuildProfile>,
 ) -> PyResult<Vec<StateBuildRow>> {
+    let direct = fast_process_direct_features_enabled();
     let mut steps = Vec::with_capacity(inputs.len());
     for input in inputs {
+        if direct {
+            let start = ProfileTimer::start(profile.is_some());
+            let mut features = Vec::with_capacity(92);
+            let ids = transaction
+                .deterministic
+                .append_process_feature_only(input, &mut features)
+                .map_err(py_value_error)?;
+            if let Some(profile) = profile.as_deref_mut() {
+                profile.process_feature_ns += start.elapsed_ns();
+                profile.direct_feature_rows += 1;
+            }
+            steps.push((ids, features));
+            continue;
+        }
         let prepare_start = ProfileTimer::start(profile.is_some());
         let process_row = transaction
             .deterministic
@@ -399,6 +480,7 @@ fn features_to_card_values(
 
 fn execute_state_pipeline(
     rnn: &NativeRnn,
+    model_weights: &SrsRwkvRnnWeights,
     rows: Vec<StateBuildRow>,
     num_threads: Option<usize>,
     profile_enabled: bool,
@@ -413,7 +495,7 @@ fn execute_state_pipeline(
     let deck_states = clone_states_for_keys(&rnn.deck_states, rows.iter().map(|row| row.ids.2));
     let preset_states = clone_states_for_keys(&rnn.preset_states, rows.iter().map(|row| row.ids.3));
     let global_state = rnn.global_state.clone();
-    let weights = &rnn.weights.rwkv_modules;
+    let weights = &model_weights.rwkv_modules;
 
     let outcome: std::result::Result<PipelineExecutionOutput, String> = thread::scope(|scope| {
         let (card_tx, card_rx) = sync_channel::<StateBuildMessage>(channel_capacity);
@@ -434,6 +516,7 @@ fn execute_state_pipeline(
                 row_count,
                 card_pool,
                 profile_enabled,
+                rnn.state_precision,
             )
         });
         let deck_pool = Arc::clone(&pool);
@@ -447,6 +530,7 @@ fn execute_state_pipeline(
                 row_count,
                 deck_pool,
                 profile_enabled,
+                Default::default(),
             )
         });
         let note_pool = Arc::clone(&pool);
@@ -460,6 +544,7 @@ fn execute_state_pipeline(
                 row_count,
                 note_pool,
                 profile_enabled,
+                rnn.state_precision,
             )
         });
         let preset_pool = Arc::clone(&pool);
@@ -473,6 +558,7 @@ fn execute_state_pipeline(
                 row_count,
                 preset_pool,
                 profile_enabled,
+                Default::default(),
             )
         });
         let global_pool = Arc::clone(&pool);
@@ -556,6 +642,7 @@ fn run_keyed_stage(
     row_count: usize,
     pool: Arc<ThreadPool>,
     profile_enabled: bool,
+    precision: crate::state_precision::StatePrecision,
 ) -> Result<KeyedStageOutput, String> {
     let mut compute_ns = 0u128;
     let mut state_conversion_ns = 0u128;
@@ -594,7 +681,10 @@ fn run_keyed_stage(
                         entry.insert(working)
                     }
                 };
-                let next_state = process_stage_row(weights, state.as_ref(), &mut row)?;
+                let mut next_state = process_stage_row(weights, state.as_ref(), &mut row)?;
+                next_state
+                    .round_storage(precision)
+                    .map_err(|e| e.to_string())?;
                 *state = Some(next_state);
                 processed.push(row);
             }
@@ -640,7 +730,7 @@ fn run_keyed_stage(
                     kind.name()
                 )
             })?;
-        native_states.insert(key, native);
+        native_states.insert(key, native.stored(precision).map_err(|e| e.to_string())?);
     }
     state_conversion_ns += conversion_start.elapsed_ns();
     Ok(KeyedStageOutput {

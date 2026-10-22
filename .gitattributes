@@ -9,3 +9,7 @@ rust/rwkv-srs-cpu/Cargo.lock text eol=lf
 rust/rwkv-srs-cpu/vendor/** text eol=lf
 tests/release/fixtures/*.json text eol=lf
 tests/release/model_fixture.py text eol=lf
+
+# Repository model contracts pin these bytes on every checkout platform.
+tests/fixtures/models/**/*.json text eol=lf
+tests/fixtures/models/**/*.safetensors binary

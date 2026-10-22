@@ -23,7 +23,7 @@ use super::{
     TimeMixerFlatLayerState,
 };
 use crate::cpu_config::*;
-use crate::model_weights::Rwkv7RnnWeights;
+use crate::model_weights::{Rwkv7RnnWeights, SrsRwkvRnnWeights};
 use crate::ops::f32_tensor_data;
 use crate::profile::{ProfileTimer, RuntimeProfile};
 use crate::state::{FeatureState, ReviewInput};
@@ -252,19 +252,22 @@ impl BulkReplayChunk {
         })
     }
 
-    fn process_layered(
+    fn process_layered_deferred(
         self,
         rnn: &mut NativeRnn,
         deterministic: &mut FeatureState,
         return_curves: bool,
         num_threads: Option<usize>,
         profile: &mut Option<&mut RuntimeProfile>,
-    ) -> PyResult<NativeProcessManyPyOutput> {
+    ) -> PyResult<(NativeProcessManyPyOutput, BatchUndoFrame)> {
         if self.inputs.is_empty() {
             return Ok((
-                Vec::new(),
-                return_curves.then(Vec::new),
-                return_curves.then(Vec::new),
+                (
+                    Vec::new(),
+                    return_curves.then(Vec::new),
+                    return_curves.then(Vec::new),
+                ),
+                BatchUndoFrame::capture(rnn, deterministic, &[]),
             ));
         }
 
@@ -291,7 +294,7 @@ impl BulkReplayChunk {
             )
         })();
         match result {
-            Ok(output) => Ok(output),
+            Ok(output) => Ok((output, undo)),
             Err(error) => {
                 undo.restore(rnn, deterministic);
                 Err(error)
@@ -380,6 +383,7 @@ pub(super) fn process_reviews_bulk_reference_with_state(
     num_threads: Option<usize>,
     mut profile: Option<&mut RuntimeProfile>,
 ) -> PyResult<NativeProcessManyPyOutput> {
+    rnn.require_v1_model("V1 bulk process_many")?;
     validate_num_threads(num_threads)?;
     rnn.materialize_flat_cpu_state().map_err(py_value_error)?;
     let chunk = BulkReplayChunk::from_payload(payload, &mut profile)?;
@@ -392,12 +396,32 @@ pub(super) fn process_reviews_bulk_layered_with_state(
     payload: &[u8],
     return_curves: bool,
     num_threads: Option<usize>,
-    mut profile: Option<&mut RuntimeProfile>,
+    profile: Option<&mut RuntimeProfile>,
 ) -> PyResult<NativeProcessManyPyOutput> {
+    process_reviews_bulk_layered_with_state_deferred(
+        rnn,
+        deterministic,
+        payload,
+        return_curves,
+        num_threads,
+        profile,
+    )
+    .map(|(output, _undo)| output)
+}
+
+pub(super) fn process_reviews_bulk_layered_with_state_deferred(
+    rnn: &mut NativeRnn,
+    deterministic: &mut FeatureState,
+    payload: &[u8],
+    return_curves: bool,
+    num_threads: Option<usize>,
+    mut profile: Option<&mut RuntimeProfile>,
+) -> PyResult<(NativeProcessManyPyOutput, BatchUndoFrame)> {
+    rnn.require_v1_model("V1 bulk process_many")?;
     validate_num_threads(num_threads)?;
     rnn.materialize_flat_cpu_state().map_err(py_value_error)?;
     let chunk = BulkReplayChunk::from_payload(payload, &mut profile)?;
-    chunk.process_layered(rnn, deterministic, return_curves, num_threads, &mut profile)
+    chunk.process_layered_deferred(rnn, deterministic, return_curves, num_threads, &mut profile)
 }
 
 fn process_bulk_layered_prepass(
@@ -408,16 +432,20 @@ fn process_bulk_layered_prepass(
     num_threads: Option<usize>,
     profile: &mut Option<&mut RuntimeProfile>,
 ) -> PyResult<NativeProcessManyPyOutput> {
+    // Layered replay mutates recurrent maps between modules, so keep one
+    // inexpensive shared handle instead of repeatedly inspecting the model
+    // variant inside the row/module loops.
+    let model_weights = rnn.v1_weights_handle().map_err(py_value_error)?;
     let row_count = prepass.ids.len();
     let mut query_rows = BulkModuleRows::Tensor(features_to_card_rows(
-        rnn,
+        &model_weights,
         prepass.predict_features,
         BulkLane::Predict,
         "predict_features",
         profile,
     )?);
     let mut process_rows = BulkModuleRows::Tensor(features_to_card_rows(
-        rnn,
+        &model_weights,
         prepass.process_features,
         BulkLane::Process,
         "process_features",
@@ -428,7 +456,7 @@ fn process_bulk_layered_prepass(
         let module_plan = stream_plan
             .module(kind)
             .expect("stream plan contains every bulk module kind");
-        let weights = &rnn.weights.rwkv_modules[weights_index];
+        let weights = &model_weights.rwkv_modules[weights_index];
         let query_input = BulkModuleInput::from_rows(&query_rows)?;
         let process_input = BulkModuleInput::from_rows(&process_rows)?;
         let output = execute_bulk_module_pair(
@@ -448,7 +476,7 @@ fn process_bulk_layered_prepass(
 
     let query_x = query_rows.into_tensor("final", "query_outputs")?;
     let prediction_probabilities =
-        bulk_prediction_probabilities(rnn, &query_x, profile).map_err(py_value_error)?;
+        bulk_prediction_probabilities(&model_weights, &query_x, profile).map_err(py_value_error)?;
     if prediction_probabilities.len() != row_count {
         return Err(py_value_error(format!(
             "bulk layered predict returned {} probabilities for {row_count} rows",
@@ -458,7 +486,8 @@ fn process_bulk_layered_prepass(
 
     let (curve_ahead_logits, curve_w) = if return_curves {
         let process_x = process_rows.into_tensor("final", "process_outputs")?;
-        let (ahead, w) = bulk_curve_outputs(rnn, &process_x, profile).map_err(py_value_error)?;
+        let (ahead, w) =
+            bulk_curve_outputs(&model_weights, &process_x, profile).map_err(py_value_error)?;
         (Some(ahead), Some(w))
     } else {
         (None, None)
@@ -560,6 +589,27 @@ pub(super) struct BulkWorkingModuleState {
     pub(super) channel_flat_state_by_layer: Option<Vec<ChannelMixerFlatLayerState>>,
 }
 
+impl BulkWorkingModuleState {
+    pub(super) fn round_storage(
+        &mut self,
+        precision: crate::state_precision::StatePrecision,
+    ) -> CandleResult<()> {
+        for layer in &mut self.time_state_by_layer {
+            precision.round(&mut layer.x_shift_values)?;
+            precision.round(&mut layer.state_values)?;
+        }
+        if let Some(layers) = &mut self.channel_flat_state_by_layer {
+            for layer in layers {
+                precision.round(&mut layer.state_values)?;
+            }
+        }
+        if let Some(layers) = &mut self.channel_state_b1c_by_layer {
+            *layers = precision.store_layers(layers)?;
+        }
+        Ok(())
+    }
+}
+
 struct BulkPersistentFrontierCandidate {
     stream_index: usize,
     key: i64,
@@ -580,7 +630,7 @@ enum BulkLane {
 }
 
 fn features_to_card_rows(
-    rnn: &NativeRnn,
+    weights: &SrsRwkvRnnWeights,
     features: Vec<Vec<f32>>,
     lane: BulkLane,
     tensor_name: &str,
@@ -604,14 +654,14 @@ fn features_to_card_rows(
         let start = ProfileTimer::start(profile.is_some());
         let output = match lane {
             BulkLane::Predict => features2card_forward_profiled(
-                &rnn.weights.features2card,
+                &weights.features2card,
                 &feature_tensor,
                 &mut profile
                     .as_deref_mut()
                     .map(|profile| &mut profile.predict_forward),
             ),
             BulkLane::Process => features2card_forward_profiled(
-                &rnn.weights.features2card,
+                &weights.features2card,
                 &feature_tensor,
                 &mut profile
                     .as_deref_mut()
@@ -3165,13 +3215,13 @@ fn record_bulk_fast_path_time(profile: &mut Option<&mut RuntimeProfile>, elapsed
 }
 
 pub(super) fn bulk_prediction_probabilities(
-    rnn: &NativeRnn,
+    weights: &SrsRwkvRnnWeights,
     query_x: &Tensor,
     profile: &mut Option<&mut RuntimeProfile>,
 ) -> CandleResult<Vec<f64>> {
     if bulk_prediction_head_batch_enabled() {
         if let Some(probabilities) =
-            bulk_prediction_probabilities_batched_row_exact(rnn, query_x, profile)?
+            bulk_prediction_probabilities_batched_row_exact(weights, query_x, profile)?
         {
             return Ok(probabilities);
         }
@@ -3182,7 +3232,7 @@ pub(super) fn bulk_prediction_probabilities(
     for row_index in 0..rows {
         let row = query_x.narrow(0, row_index, 1)?;
         let start = ProfileTimer::start(profile.is_some());
-        let x = layer_norm(&row, &rnn.weights.prehead_norm)?;
+        let x = layer_norm(&row, &weights.prehead_norm)?;
         if let Some(profile) = profile.as_deref_mut() {
             profile.predict_forward.prehead_norm_ns += start.elapsed_ns();
         }
@@ -3190,7 +3240,7 @@ pub(super) fn bulk_prediction_probabilities(
         let start = ProfileTimer::start(profile.is_some());
         let x_p = linear_profiled(
             &x,
-            &rnn.weights.head_p,
+            &weights.head_p,
             &mut profile
                 .as_deref_mut()
                 .map(|profile| &mut profile.predict_forward),
@@ -3198,7 +3248,7 @@ pub(super) fn bulk_prediction_probabilities(
         .relu()?;
         let logits = linear_profiled(
             &x_p,
-            &rnn.weights.p_linear,
+            &weights.p_linear,
             &mut profile
                 .as_deref_mut()
                 .map(|profile| &mut profile.predict_forward),
@@ -3221,7 +3271,7 @@ pub(super) fn bulk_prediction_probabilities(
 }
 
 fn bulk_prediction_probabilities_batched_row_exact(
-    rnn: &NativeRnn,
+    weights: &SrsRwkvRnnWeights,
     query_x: &Tensor,
     profile: &mut Option<&mut RuntimeProfile>,
 ) -> CandleResult<Option<Vec<f64>>> {
@@ -3231,7 +3281,7 @@ fn bulk_prediction_probabilities_batched_row_exact(
     }
 
     let start = ProfileTimer::start(profile.is_some());
-    let x = layer_norm(query_x, &rnn.weights.prehead_norm)?;
+    let x = layer_norm(query_x, &weights.prehead_norm)?;
     if let Some(profile) = profile.as_deref_mut() {
         profile.predict_forward.prehead_norm_ns += start.elapsed_ns();
     }
@@ -3241,13 +3291,13 @@ fn bulk_prediction_probabilities_batched_row_exact(
         .as_deref_mut()
         .map(|profile| &mut profile.predict_forward);
     let Some(x_p) =
-        linear_profiled_rowwise_native_exact(&x, &rnn.weights.head_p, &mut forward_profile)?
+        linear_profiled_rowwise_native_exact(&x, &weights.head_p, &mut forward_profile)?
     else {
         return Ok(None);
     };
     let x_p = x_p.relu()?;
     let Some(logits) =
-        linear_profiled_rowwise_native_exact(&x_p, &rnn.weights.p_linear, &mut forward_profile)?
+        linear_profiled_rowwise_native_exact(&x_p, &weights.p_linear, &mut forward_profile)?
     else {
         return Ok(None);
     };
@@ -3271,12 +3321,12 @@ fn bulk_prediction_probabilities_batched_row_exact(
 }
 
 pub(super) fn bulk_curve_outputs(
-    rnn: &NativeRnn,
+    weights: &SrsRwkvRnnWeights,
     process_x: &Tensor,
     profile: &mut Option<&mut RuntimeProfile>,
 ) -> CandleResult<(Vec<Tensor2List>, Vec<Tensor2List>)> {
     if bulk_curve_heads_batch_enabled() {
-        if let Some(outputs) = bulk_curve_outputs_batched_row_exact(rnn, process_x, profile)? {
+        if let Some(outputs) = bulk_curve_outputs_batched_row_exact(weights, process_x, profile)? {
             return Ok(outputs);
         }
     }
@@ -3287,14 +3337,14 @@ pub(super) fn bulk_curve_outputs(
     for row_index in 0..rows {
         let row = process_x.narrow(0, row_index, 1)?;
         let start = ProfileTimer::start(profile.is_some());
-        let x = layer_norm(&row, &rnn.weights.prehead_norm)?;
+        let x = layer_norm(&row, &weights.prehead_norm)?;
         if let Some(profile) = profile.as_deref_mut() {
             profile.process_forward.prehead_norm_ns += start.elapsed_ns();
         }
 
         let start = ProfileTimer::start(profile.is_some());
         let x_w = w_head_forward_profiled(
-            &rnn.weights.head_w,
+            &weights.head_w,
             &x,
             &mut profile
                 .as_deref_mut()
@@ -3302,7 +3352,7 @@ pub(super) fn bulk_curve_outputs(
         )?;
         let out_w_logits = linear_profiled(
             &x_w,
-            &rnn.weights.w_linear,
+            &weights.w_linear,
             &mut profile
                 .as_deref_mut()
                 .map(|profile| &mut profile.process_forward),
@@ -3310,14 +3360,14 @@ pub(super) fn bulk_curve_outputs(
         let out_w = nn_ops::softmax(&out_w_logits, D::Minus1)?;
         let ahead_hidden = linear_profiled(
             &x,
-            &rnn.weights.head_ahead_logits,
+            &weights.head_ahead_logits,
             &mut profile
                 .as_deref_mut()
                 .map(|profile| &mut profile.process_forward),
         )?;
         let ahead = linear_profiled(
             &ahead_hidden.relu()?,
-            &rnn.weights.ahead_linear,
+            &weights.ahead_linear,
             &mut profile
                 .as_deref_mut()
                 .map(|profile| &mut profile.process_forward),
@@ -3345,7 +3395,7 @@ pub(super) fn bulk_curve_outputs(
 }
 
 fn bulk_curve_outputs_batched_row_exact(
-    rnn: &NativeRnn,
+    weights: &SrsRwkvRnnWeights,
     process_x: &Tensor,
     profile: &mut Option<&mut RuntimeProfile>,
 ) -> CandleResult<Option<(Vec<Tensor2List>, Vec<Tensor2List>)>> {
@@ -3355,7 +3405,7 @@ fn bulk_curve_outputs_batched_row_exact(
     }
 
     let start = ProfileTimer::start(profile.is_some());
-    let x = layer_norm(process_x, &rnn.weights.prehead_norm)?;
+    let x = layer_norm(process_x, &weights.prehead_norm)?;
     if let Some(profile) = profile.as_deref_mut() {
         profile.process_forward.prehead_norm_ns += start.elapsed_ns();
     }
@@ -3366,40 +3416,37 @@ fn bulk_curve_outputs_batched_row_exact(
         .map(|profile| &mut profile.process_forward);
     let Some(x_w_hidden) = linear_profiled_rowwise_native_exact(
         &x,
-        &rnn.weights.head_w.input_linear,
+        &weights.head_w.input_linear,
         &mut forward_profile,
     )?
     else {
         return Ok(None);
     };
     let x_w_hidden = x_w_hidden.relu()?;
-    let x_w = layer_norm(&x_w_hidden, &rnn.weights.head_w.norm)?;
+    let x_w = layer_norm(&x_w_hidden, &weights.head_w.norm)?;
     let Some(x_w) = linear_profiled_rowwise_native_exact(
         &x_w,
-        &rnn.weights.head_w.output_linear,
+        &weights.head_w.output_linear,
         &mut forward_profile,
     )?
     else {
         return Ok(None);
     };
     let Some(out_w_logits) =
-        linear_profiled_rowwise_native_exact(&x_w, &rnn.weights.w_linear, &mut forward_profile)?
+        linear_profiled_rowwise_native_exact(&x_w, &weights.w_linear, &mut forward_profile)?
     else {
         return Ok(None);
     };
     let out_w = nn_ops::softmax(&out_w_logits, D::Minus1)?;
-    let Some(ahead_hidden) = linear_profiled_rowwise_native_exact(
-        &x,
-        &rnn.weights.head_ahead_logits,
-        &mut forward_profile,
-    )?
+    let Some(ahead_hidden) =
+        linear_profiled_rowwise_native_exact(&x, &weights.head_ahead_logits, &mut forward_profile)?
     else {
         return Ok(None);
     };
     let ahead_hidden = ahead_hidden.relu()?;
     let Some(ahead) = linear_profiled_rowwise_native_exact(
         &ahead_hidden,
-        &rnn.weights.ahead_linear,
+        &weights.ahead_linear,
         &mut forward_profile,
     )?
     else {

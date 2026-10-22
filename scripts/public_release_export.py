@@ -227,12 +227,17 @@ def _archive(
 
 def _file_record(root: Path, relative: str, mode: str) -> dict[str, Any]:
     path = root / relative
-    content = path.read_bytes()
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            size += len(chunk)
+            digest.update(chunk)
     return {
         "path": relative,
         "mode": mode,
-        "size": len(content),
-        "sha256": hashlib.sha256(content).hexdigest(),
+        "size": size,
+        "sha256": digest.hexdigest(),
     }
 
 

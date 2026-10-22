@@ -91,6 +91,8 @@ pub(crate) struct StateInputProfile {
     pub(crate) calls: usize,
     pub(crate) rows: usize,
     pub(crate) lookup_ns: u128,
+    pub(crate) borrowed_wkv_layers: usize,
+    pub(crate) borrowed_wkv_row_handles: usize,
     pub(crate) cat_ns: u128,
     pub(crate) cat_calls: usize,
     pub(crate) cat_input_tensors: usize,
@@ -246,6 +248,8 @@ pub(crate) struct SingleTimestepProfile {
     pub(crate) state_output_pulp_rows: usize,
     pub(crate) output_scalar_rows: usize,
     pub(crate) output_avx2_fma_rows: usize,
+    pub(crate) output_f16c_rows: usize,
+    pub(crate) output_f16c_algebraic_rows: usize,
     pub(crate) output_pulp_rows: usize,
     pub(crate) tensor_write_ns: u128,
 }
@@ -479,6 +483,8 @@ impl StateInputProfile {
         dict.set_item("calls", self.calls)?;
         dict.set_item("rows", self.rows)?;
         dict.set_item("lookup_ns", self.lookup_ns)?;
+        dict.set_item("borrowed_wkv_layers", self.borrowed_wkv_layers)?;
+        dict.set_item("borrowed_wkv_row_handles", self.borrowed_wkv_row_handles)?;
         dict.set_item("cat_ns", self.cat_ns)?;
         dict.set_item("cat_calls", self.cat_calls)?;
         dict.set_item("cat_input_tensors", self.cat_input_tensors)?;
@@ -686,6 +692,11 @@ impl SingleTimestepProfile {
         dict.set_item("state_output_pulp_rows", self.state_output_pulp_rows)?;
         dict.set_item("output_scalar_rows", self.output_scalar_rows)?;
         dict.set_item("output_avx2_fma_rows", self.output_avx2_fma_rows)?;
+        dict.set_item("output_f16c_rows", self.output_f16c_rows)?;
+        dict.set_item(
+            "output_f16c_algebraic_rows",
+            self.output_f16c_algebraic_rows,
+        )?;
         dict.set_item("output_pulp_rows", self.output_pulp_rows)?;
         dict.set_item("tensor_write_ns", self.tensor_write_ns)?;
         Ok(dict.unbind())

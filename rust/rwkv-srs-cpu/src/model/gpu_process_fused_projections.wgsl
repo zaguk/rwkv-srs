@@ -1,4 +1,12 @@
 const CHANNELS: u32 = 128u;
+const HALF_CARD_NOTE_STATE: bool = false;
+fn stored_state(value: f32) -> f32 {
+    let stream_index = model_metadata.layers[params.layer_index].module_index;
+    if (HALF_CARD_NOTE_STATE && (stream_index == 0u || stream_index == 2u)) {
+        return unpack2x16float(pack_fp16_storage(vec2<f32>(value, 0.0))).x;
+    }
+    return value;
+}
 const HEADS: u32 = 4u;
 const HEAD_SIZE: u32 = 32u;
 const STATE_LAYER_STRIDE: u32 = 4352u;
@@ -196,6 +204,8 @@ fn prepare_current_norm(
     workgroupBarrier();
     reduce_rows(lane);
     let mean = batch_reduction[slot * REDUCTION_LANES_PER_ROW] / f32(CHANNELS);
+    // Do not assume that a logical row fits one hardware wave.
+    workgroupBarrier();
 
     var variance_sum = 0.0;
     channel = reduction_lane;
@@ -271,6 +281,8 @@ fn prepare_shift_delta(
     workgroupBarrier();
     reduce_rows(lane);
     let mean = batch_reduction[slot * REDUCTION_LANES_PER_ROW] / f32(CHANNELS);
+    // Do not assume that a logical row fits one hardware wave.
+    workgroupBarrier();
 
     var variance_sum = 0.0;
     channel = reduction_lane;
@@ -303,6 +315,7 @@ fn prepare_shift_delta(
                     * inverse_std
                     * model_metadata.normalization_weights[weight_offset + channel]
                     + model_weights[bias_offset + channel];
+                shifted = stored_state(shifted);
             } else if ((row_info.flags & ROW_HAS_STATE) != 0u) {
                 let state_offset = select(0u, CHANNEL_STATE_OFFSET, channel_mixer);
                 shifted = recurrent_states[

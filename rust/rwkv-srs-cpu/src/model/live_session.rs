@@ -10,7 +10,37 @@ use super::gpu_process_scan::synchronize_gpu_process_state_with_state;
 use super::runtime::{predict_review_inputs_cpu, predict_review_inputs_gpu};
 use super::{py_value_error, NativeRnn};
 use crate::gpu::py_gpu_error;
-use crate::state::{FeatureState, MaybeId, ReviewInput};
+use crate::state::{ExactReviewContext, FeatureState, MaybeId, ReviewInput};
+use crate::weights::ModelVersion;
+
+mod v5o;
+
+/// Borrow model-owned feature state without copying history into the index.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LiveModelFeatures<'a> {
+    pub(crate) v5o: Option<&'a crate::v5o::runtime::RuntimeState>,
+}
+
+impl<'a> From<Option<&'a crate::v5o::runtime::RuntimeState>> for LiveModelFeatures<'a> {
+    fn from(v5o: Option<&'a crate::v5o::runtime::RuntimeState>) -> Self {
+        Self { v5o }
+    }
+}
+
+impl LiveModelFeatures<'_> {
+    fn validate_phase(self, model: ModelVersion, phase: Option<i64>) -> PyResult<()> {
+        if model == ModelVersion::V5o
+            && self
+                .v5o
+                .is_some_and(|state| Some(state.rollover_phase_ms()) != phase)
+        {
+            return Err(py_value_error(
+                "V5o Live rollover phase differs from committed runtime phase",
+            ));
+        }
+        Ok(())
+    }
+}
 
 // Optimized 20k-slot measurements put the merge/full-sort crossover at about
 // 95% updated membership (see the ignored benchmark at the end of this file).
@@ -19,6 +49,76 @@ const PARTIAL_REFRESH_REBUILD_DENOMINATOR: usize = 20;
 const UNDO_SLOT_UNRECORDED: u8 = 0;
 const UNDO_SLOT_REFRESH_DELTA: u8 = 1;
 const UNDO_SLOT_FULL_DELTA: u8 = 2;
+const ROLLOVER_PHASE_PERIOD_MS: i64 = 86_400_000;
+
+/// Model-specific exact target time for one live prediction operation.
+///
+/// V1's learned contract is expressed in floating-point seconds. V5o's
+/// causal contract is expressed in integer milliseconds; `seconds` is only a
+/// derived compatibility/diagnostic view for the generic candidate surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LiveTargetTimestamp {
+    seconds: f64,
+    milliseconds: Option<i64>,
+}
+
+impl LiveTargetTimestamp {
+    pub(crate) fn from_api(
+        model_version: ModelVersion,
+        seconds: Option<f64>,
+        milliseconds: Option<i64>,
+        initial: bool,
+    ) -> PyResult<Self> {
+        let seconds_field = if initial {
+            "initial_target_timestamp_seconds"
+        } else {
+            "target_timestamp_seconds"
+        };
+        let milliseconds_field = if initial {
+            "initial_target_timestamp_ms"
+        } else {
+            "target_timestamp_ms"
+        };
+        match model_version {
+            ModelVersion::V1 => {
+                if milliseconds.is_some() {
+                    return Err(py_value_error(format!(
+                        "V1 live prediction accepts {seconds_field}, not {milliseconds_field}"
+                    )));
+                }
+                let seconds = seconds.ok_or_else(|| {
+                    py_value_error(format!("V1 live prediction requires {seconds_field}"))
+                })?;
+                Ok(Self {
+                    seconds,
+                    milliseconds: None,
+                })
+            }
+            ModelVersion::V5o => {
+                let model = { "V5o" };
+                if seconds.is_some() {
+                    return Err(py_value_error(format!(
+                        "{model} live prediction accepts {milliseconds_field}, not {seconds_field}"
+                    )));
+                }
+                let milliseconds = milliseconds.ok_or_else(|| {
+                    py_value_error(format!(
+                        "{model} live prediction requires {milliseconds_field}"
+                    ))
+                })?;
+                Ok(Self {
+                    seconds: milliseconds as f64 / 1_000.0,
+                    milliseconds: Some(milliseconds),
+                })
+            }
+        }
+    }
+
+    fn milliseconds(self) -> i64 {
+        self.milliseconds
+            .expect("validated exact Live target has integer milliseconds")
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LiveOrder {
@@ -165,67 +265,145 @@ pub(crate) struct LiveCandidate {
     pub(crate) queried_elapsed_seconds: f64,
 }
 
+/// Exact context for V5o Live candidates.
+///
+/// This lives in a session-level optional parallel vector instead of inside
+/// `LiveCandidate`. V1 ranking consequently keeps its established compact
+/// candidate stride and does not pay a cache or allocation cost for fields it
+/// never reads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LiveExactCandidateContext {
+    // Only binary model needs creation in its compatibility query carrier. V5o looks
+    // up all metadata in its committed runtime and never reads that carrier.
+    // V5o identity-only seeds do not supply a historical review identifier.
+    // Do not expose the compatibility carrier's zero as an invented ID.
+    review_id_known: bool,
+    last_review_finish_ms: Option<i64>,
+    query_timestamp_ms: i64,
+    query_rollover_phase_ms: i64,
+}
+
 impl LiveCandidate {
     fn from_seed(
         seed: &LiveCandidateSeedNative,
-        target_timestamp_seconds: f64,
+        target_timestamp: LiveTargetTimestamp,
         target_day_offset: f64,
-    ) -> PyResult<Self> {
-        let elapsed_days = seed.row.elapsed_days;
-        let elapsed_seconds = seed.row.elapsed_seconds;
-        if !elapsed_days.is_finite() || !elapsed_seconds.is_finite() {
-            return Err(py_value_error(format!(
-                "candidate {} elapsed values must be finite",
-                seed.row.card_id
-            )));
-        }
-        let day_is_new = elapsed_days == -1.0;
-        let seconds_is_new = elapsed_seconds == -1.0;
-        if day_is_new != seconds_is_new {
-            return Err(py_value_error(format!(
-                "candidate {} must use the new-card sentinel for both elapsed_days and \
-                 elapsed_seconds",
-                seed.row.card_id
-            )));
-        }
-        if !day_is_new && (elapsed_days < 0.0 || elapsed_seconds < 0.0) {
-            return Err(py_value_error(format!(
-                "candidate {} elapsed values must be non-negative or exactly -1",
-                seed.row.card_id
-            )));
-        }
-        let (last_review_timestamp_seconds, last_review_day_offset) = if day_is_new {
-            (None, None)
-        } else {
-            let timestamp_anchor = target_timestamp_seconds - elapsed_seconds;
-            let day_anchor = target_day_offset - elapsed_days;
-            if !timestamp_anchor.is_finite() || !day_anchor.is_finite() {
-                return Err(py_value_error(format!(
-                    "candidate {} cannot derive finite last-review anchors from the initial target",
-                    seed.row.card_id
-                )));
-            }
-            (Some(timestamp_anchor), Some(day_anchor))
-        };
-        Ok(Self {
-            review_id: seed.row.review_id,
-            card_id: seed.row.card_id,
-            note_id: seed.row.note_id,
-            deck_id: seed.row.deck_id,
-            preset_id: seed.row.preset_id,
-            has_prior_review: !day_is_new,
-            new_elapsed_days: elapsed_days,
-            new_elapsed_seconds: elapsed_seconds,
+        model_version: ModelVersion,
+        target_rollover_phase_ms: Option<i64>,
+        features: LiveModelFeatures<'_>,
+    ) -> PyResult<(Self, Option<LiveExactCandidateContext>)> {
+        let (
+            elapsed_days,
+            elapsed_seconds,
+            has_prior_review,
             last_review_timestamp_seconds,
             last_review_day_offset,
-            query_timestamp_seconds: target_timestamp_seconds,
-            query_day_offset: target_day_offset,
-            queried_elapsed_days: elapsed_days,
-            queried_elapsed_seconds: elapsed_seconds,
-        })
+            exact,
+        ) = match model_version {
+            ModelVersion::V5o => {
+                return v5o::candidate_from_seed(
+                    seed,
+                    target_timestamp,
+                    target_rollover_phase_ms,
+                    features.v5o,
+                );
+            }
+            ModelVersion::V1 => {
+                if seed.row.exact.is_some() {
+                    return Err(py_value_error(format!(
+                        "V1 live candidate {} must not provide binary-model timestamp context",
+                        seed.row.card_id
+                    )));
+                }
+                let elapsed_days = seed.row.elapsed_days;
+                let elapsed_seconds = seed.row.elapsed_seconds;
+                if !elapsed_days.is_finite() || !elapsed_seconds.is_finite() {
+                    return Err(py_value_error(format!(
+                        "candidate {} elapsed values must be finite",
+                        seed.row.card_id
+                    )));
+                }
+                let day_is_new = elapsed_days == -1.0;
+                let seconds_is_new = elapsed_seconds == -1.0;
+                if day_is_new != seconds_is_new {
+                    return Err(py_value_error(format!(
+                        "candidate {} must use the new-card sentinel for both elapsed_days and \
+                         elapsed_seconds",
+                        seed.row.card_id
+                    )));
+                }
+                if !day_is_new && (elapsed_days < 0.0 || elapsed_seconds < 0.0) {
+                    return Err(py_value_error(format!(
+                        "candidate {} elapsed values must be non-negative or exactly -1",
+                        seed.row.card_id
+                    )));
+                }
+                let (last_timestamp, last_day) = if day_is_new {
+                    (None, None)
+                } else {
+                    let timestamp_anchor = target_timestamp.seconds - elapsed_seconds;
+                    let day_anchor = target_day_offset - elapsed_days;
+                    if !timestamp_anchor.is_finite() || !day_anchor.is_finite() {
+                        return Err(py_value_error(format!(
+                            "candidate {} cannot derive finite last-review anchors from the initial target",
+                            seed.row.card_id
+                        )));
+                    }
+                    (Some(timestamp_anchor), Some(day_anchor))
+                };
+                (
+                    elapsed_days,
+                    elapsed_seconds,
+                    !day_is_new,
+                    last_timestamp,
+                    last_day,
+                    None,
+                )
+            }
+        };
+        Ok((
+            Self {
+                review_id: seed.row.review_id,
+                card_id: seed.row.card_id,
+                note_id: seed.row.note_id,
+                deck_id: seed.row.deck_id,
+                preset_id: seed.row.preset_id,
+                has_prior_review,
+                new_elapsed_days: elapsed_days,
+                new_elapsed_seconds: elapsed_seconds,
+                last_review_timestamp_seconds,
+                last_review_day_offset,
+                query_timestamp_seconds: target_timestamp.seconds,
+                query_day_offset: target_day_offset,
+                queried_elapsed_days: elapsed_days,
+                queried_elapsed_seconds: elapsed_seconds,
+            },
+            exact,
+        ))
     }
 
     fn prediction_input(
+        &self,
+        exact: Option<&LiveExactCandidateContext>,
+        target_timestamp: LiveTargetTimestamp,
+        target_day_offset: f64,
+        target_rollover_phase_ms: Option<i64>,
+    ) -> PyResult<ReviewInput> {
+        match exact {
+            Some(exact) => self.prediction_input_exact(
+                exact,
+                target_timestamp.milliseconds(),
+                target_day_offset,
+                target_rollover_phase_ms,
+            ),
+            None => Ok(self.prediction_input_v1(target_timestamp.seconds, target_day_offset)),
+        }
+    }
+
+    /// Preserve the established allocation-free V1 hot-path body. In
+    /// particular, V1 refresh does not enter exact-millisecond validation or
+    /// construct any binary-model context.
+    fn prediction_input_v1(
         &self,
         target_timestamp_seconds: f64,
         target_day_offset: f64,
@@ -244,14 +422,55 @@ impl LiveCandidate {
         } else {
             (self.new_elapsed_days, self.new_elapsed_seconds)
         };
-        self.review_input(target_day_offset, elapsed_days, elapsed_seconds)
+        self.review_input(target_day_offset, elapsed_days, elapsed_seconds, None)
     }
 
-    fn initial_prediction_input(&self) -> ReviewInput {
+    fn prediction_input_exact(
+        &self,
+        exact: &LiveExactCandidateContext,
+        target_timestamp_ms: i64,
+        target_day_offset: f64,
+        target_rollover_phase_ms: Option<i64>,
+    ) -> PyResult<ReviewInput> {
+        let (elapsed_days, elapsed_seconds) = if self.has_prior_review {
+            let elapsed_ms = (i128::from(target_timestamp_ms)
+                - i128::from(exact.last_review_finish_ms.expect("reviewed V5o candidate")))
+            .max(0) as f64;
+            (
+                (target_day_offset
+                    - self
+                        .last_review_day_offset
+                        .expect("reviewed candidate has a day anchor"))
+                .max(0.0),
+                elapsed_ms / 1_000.0,
+            )
+        } else {
+            (self.new_elapsed_days, self.new_elapsed_seconds)
+        };
+        Ok(self.review_input(
+            target_day_offset,
+            elapsed_days,
+            elapsed_seconds,
+            Some(ExactReviewContext {
+                review_start_ms: target_timestamp_ms,
+                review_finish_ms: None,
+                rollover_phase_ms: target_rollover_phase_ms.ok_or_else(|| {
+                    py_value_error("binary-model live refresh requires rollover_phase_ms")
+                })?,
+            }),
+        ))
+    }
+
+    fn initial_prediction_input(&self, exact: Option<&LiveExactCandidateContext>) -> ReviewInput {
         self.review_input(
             self.query_day_offset,
             self.queried_elapsed_days,
             self.queried_elapsed_seconds,
+            exact.map(|exact| ExactReviewContext {
+                review_start_ms: exact.query_timestamp_ms,
+                review_finish_ms: None,
+                rollover_phase_ms: exact.query_rollover_phase_ms,
+            }),
         )
     }
 
@@ -260,6 +479,7 @@ impl LiveCandidate {
         target_day_offset: f64,
         elapsed_days: f64,
         elapsed_seconds: f64,
+        exact: Option<ExactReviewContext>,
     ) -> ReviewInput {
         ReviewInput {
             review_id: self.review_id,
@@ -273,6 +493,7 @@ impl LiveCandidate {
             rating: None,
             duration: None,
             state: None,
+            exact,
         }
     }
 
@@ -290,6 +511,7 @@ impl LiveCandidate {
 #[derive(Clone, Debug)]
 pub(crate) struct LiveCandidateValue {
     candidate: LiveCandidate,
+    exact: Option<LiveExactCandidateContext>,
     prediction: f64,
     normal_target: f64,
     intraday_target: f64,
@@ -305,6 +527,7 @@ struct LiveRefreshUndoValue {
     query_day_offset: f64,
     queried_elapsed_days: f64,
     queried_elapsed_seconds: f64,
+    exact_query: Option<(i64, i64)>,
     prediction: f64,
     status: CandidateStatus,
     eligible: bool,
@@ -315,8 +538,9 @@ pub(crate) struct LiveIndexUndoFrame {
     pub(crate) session_token: u64,
     previous_generation: u64,
     previous_retention_extra: f64,
-    previous_target_timestamp_seconds: f64,
+    previous_target_timestamp: LiveTargetTimestamp,
     previous_target_day_offset: f64,
+    previous_target_rollover_phase_ms: Option<i64>,
     candidate_deltas: Vec<(usize, Option<LiveCandidateValue>)>,
     refresh_deltas: Vec<(usize, LiveRefreshUndoValue)>,
     recorded_slots: Vec<u8>,
@@ -332,6 +556,7 @@ pub(crate) struct LiveIndexUndoFrame {
 #[derive(Debug)]
 struct LiveReconciliationUndoState {
     candidates: Vec<LiveCandidate>,
+    exact_contexts: Option<Vec<LiveExactCandidateContext>>,
     slot_by_card_id: HashMap<i64, usize>,
     predictions: Vec<f64>,
     normal_targets: Vec<f64>,
@@ -342,8 +567,9 @@ struct LiveReconciliationUndoState {
     eligibilities: Vec<bool>,
     ordered_slots: Vec<usize>,
     retention_extra: f64,
-    target_timestamp_seconds: f64,
+    target_timestamp: LiveTargetTimestamp,
     target_day_offset: f64,
+    target_rollover_phase_ms: Option<i64>,
 }
 
 impl LiveReconciliationUndoState {
@@ -354,6 +580,7 @@ impl LiveReconciliationUndoState {
     fn tracked_capacity_bytes(&self) -> usize {
         tracked_candidate_capacity_bytes(
             &self.candidates,
+            self.exact_contexts.as_ref(),
             &self.slot_by_card_id,
             &self.predictions,
             &self.normal_targets,
@@ -381,8 +608,9 @@ impl LiveIndexUndoFrame {
             session_token: state.token,
             previous_generation: state.generation,
             previous_retention_extra: state.retention_extra,
-            previous_target_timestamp_seconds: state.target_timestamp_seconds,
+            previous_target_timestamp: state.target_timestamp,
             previous_target_day_offset: state.target_day_offset,
+            previous_target_rollover_phase_ms: state.target_rollover_phase_ms,
             candidate_deltas,
             refresh_deltas: Vec::with_capacity(state.refresh_limit.min(state.candidates.len())),
             recorded_slots,
@@ -477,6 +705,14 @@ impl LiveRefreshUndoValue {
         value.candidate.query_day_offset = self.query_day_offset;
         value.candidate.queried_elapsed_days = self.queried_elapsed_days;
         value.candidate.queried_elapsed_seconds = self.queried_elapsed_seconds;
+        if let Some((query_timestamp_ms, query_rollover_phase_ms)) = self.exact_query {
+            let exact = value
+                .exact
+                .as_mut()
+                .expect("binary-model refresh delta restores a binary-model candidate");
+            exact.query_timestamp_ms = query_timestamp_ms;
+            exact.query_rollover_phase_ms = query_rollover_phase_ms;
+        }
         value.prediction = self.prediction;
         value.status = self.status;
         value.eligible = self.eligible;
@@ -558,6 +794,7 @@ pub(crate) struct LiveSelectionValue {
     pub(crate) card_id: i64,
     pub(crate) retrievability: f64,
     pub(crate) target_retrievability: f64,
+    pub(crate) randomly_selected: bool,
 }
 
 #[derive(Debug)]
@@ -573,7 +810,7 @@ pub(crate) struct LiveRefreshOutput {
 #[derive(Clone, Debug)]
 pub(crate) struct LiveCandidateSnapshot {
     pub(crate) card_id: i64,
-    pub(crate) review_id: i64,
+    pub(crate) review_id: Option<i64>,
     pub(crate) note_id: MaybeId,
     pub(crate) deck_id: MaybeId,
     pub(crate) preset_id: MaybeId,
@@ -587,8 +824,10 @@ pub(crate) struct LiveCandidateSnapshot {
     pub(crate) eligible: bool,
     pub(crate) has_prior_review: bool,
     pub(crate) last_review_timestamp_seconds: Option<f64>,
+    pub(crate) last_review_finish_ms: Option<i64>,
     pub(crate) last_review_day_offset: Option<f64>,
     pub(crate) query_timestamp_seconds: f64,
+    pub(crate) query_timestamp_ms: Option<i64>,
     pub(crate) query_day_offset: f64,
     pub(crate) elapsed_seconds: f64,
     pub(crate) elapsed_days: f64,
@@ -597,7 +836,9 @@ pub(crate) struct LiveCandidateSnapshot {
 #[derive(Clone, Debug)]
 pub(crate) struct LivePredictionSessionState {
     pub(crate) token: u64,
+    model_version: ModelVersion,
     candidates: Vec<LiveCandidate>,
+    exact_contexts: Option<Vec<LiveExactCandidateContext>>,
     slot_by_card_id: HashMap<i64, usize>,
     predictions: Vec<f64>,
     normal_targets: Vec<f64>,
@@ -610,8 +851,9 @@ pub(crate) struct LivePredictionSessionState {
     transport_slots: Vec<usize>,
     generation: u64,
     retention_extra: f64,
-    target_timestamp_seconds: f64,
+    target_timestamp: LiveTargetTimestamp,
     target_day_offset: f64,
+    target_rollover_phase_ms: Option<i64>,
     order: LiveOrder,
     mode: LivePredictionMode,
     batch_size: usize,
@@ -634,20 +876,26 @@ impl LivePredictionSessionState {
     pub(crate) fn new_unranked(
         token: u64,
         seeds: &[LiveCandidateSeedNative],
-        target_timestamp_seconds: f64,
+        model_version: ModelVersion,
+        target_timestamp: LiveTargetTimestamp,
         target_day_offset: f64,
+        target_rollover_phase_ms: Option<i64>,
         order: LiveOrder,
         mode: LivePredictionMode,
         batch_size: usize,
         refresh_limit: usize,
         num_threads: Option<usize>,
         profiling: bool,
+        features: LiveModelFeatures<'_>,
     ) -> PyResult<Self> {
+        features.validate_phase(model_version, target_rollover_phase_ms)?;
         let mut state = Self::new_empty(
             token,
             seeds.len(),
-            target_timestamp_seconds,
+            model_version,
+            target_timestamp,
             target_day_offset,
+            target_rollover_phase_ms,
             order,
             mode,
             batch_size,
@@ -656,7 +904,7 @@ impl LivePredictionSessionState {
             profiling,
         )?;
         for seed in seeds {
-            state.push_seed(seed, target_timestamp_seconds, target_day_offset)?;
+            state.push_seed(seed, target_timestamp, target_day_offset, features)?;
         }
         Ok(state)
     }
@@ -665,8 +913,10 @@ impl LivePredictionSessionState {
     fn new_empty(
         token: u64,
         candidate_capacity: usize,
-        target_timestamp_seconds: f64,
+        model_version: ModelVersion,
+        target_timestamp: LiveTargetTimestamp,
         target_day_offset: f64,
+        target_rollover_phase_ms: Option<i64>,
         order: LiveOrder,
         mode: LivePredictionMode,
         batch_size: usize,
@@ -674,7 +924,14 @@ impl LivePredictionSessionState {
         num_threads: Option<usize>,
         profiling: bool,
     ) -> PyResult<Self> {
-        validate_target_time(target_timestamp_seconds, target_day_offset)?;
+        validate_target_time(target_timestamp, target_day_offset)?;
+        validate_model_target(
+            model_version,
+            target_timestamp,
+            target_day_offset,
+            target_rollover_phase_ms,
+            true,
+        )?;
         if batch_size == 0 {
             return Err(py_value_error("batch_size must be at least 1"));
         }
@@ -685,7 +942,10 @@ impl LivePredictionSessionState {
         let refresh_capacity = refresh_limit.min(candidate_capacity);
         Ok(Self {
             token,
+            model_version,
             candidates: Vec::with_capacity(candidate_capacity),
+            exact_contexts: (model_version != ModelVersion::V1)
+                .then(|| Vec::with_capacity(candidate_capacity)),
             slot_by_card_id: HashMap::with_capacity(candidate_capacity),
             predictions: Vec::with_capacity(candidate_capacity),
             normal_targets: Vec::with_capacity(candidate_capacity),
@@ -698,8 +958,9 @@ impl LivePredictionSessionState {
             transport_slots: Vec::with_capacity(refresh_capacity),
             generation: 1,
             retention_extra: 0.0,
-            target_timestamp_seconds,
+            target_timestamp,
             target_day_offset,
+            target_rollover_phase_ms,
             order,
             mode,
             batch_size,
@@ -724,6 +985,7 @@ impl LivePredictionSessionState {
     fn into_reconciliation_undo_state(self) -> LiveReconciliationUndoState {
         LiveReconciliationUndoState {
             candidates: self.candidates,
+            exact_contexts: self.exact_contexts,
             slot_by_card_id: self.slot_by_card_id,
             predictions: self.predictions,
             normal_targets: self.normal_targets,
@@ -734,13 +996,15 @@ impl LivePredictionSessionState {
             eligibilities: self.eligibilities,
             ordered_slots: self.ordered_slots,
             retention_extra: self.retention_extra,
-            target_timestamp_seconds: self.target_timestamp_seconds,
+            target_timestamp: self.target_timestamp,
             target_day_offset: self.target_day_offset,
+            target_rollover_phase_ms: self.target_rollover_phase_ms,
         }
     }
 
     fn restore_reconciliation_undo_state(&mut self, previous: LiveReconciliationUndoState) {
         self.candidates = previous.candidates;
+        self.exact_contexts = previous.exact_contexts;
         self.slot_by_card_id = previous.slot_by_card_id;
         self.predictions = previous.predictions;
         self.normal_targets = previous.normal_targets;
@@ -751,8 +1015,9 @@ impl LivePredictionSessionState {
         self.eligibilities = previous.eligibilities;
         self.ordered_slots = previous.ordered_slots;
         self.retention_extra = previous.retention_extra;
-        self.target_timestamp_seconds = previous.target_timestamp_seconds;
+        self.target_timestamp = previous.target_timestamp;
         self.target_day_offset = previous.target_day_offset;
+        self.target_rollover_phase_ms = previous.target_rollover_phase_ms;
 
         // Keep the active session's reusable allocations, but discard every
         // slot-indexed scratch value from the replaced universe.
@@ -782,13 +1047,21 @@ impl LivePredictionSessionState {
     fn push_seed(
         &mut self,
         seed: &LiveCandidateSeedNative,
-        target_timestamp_seconds: f64,
+        target_timestamp: LiveTargetTimestamp,
         target_day_offset: f64,
+        features: LiveModelFeatures<'_>,
     ) -> PyResult<usize> {
-        let candidate =
-            LiveCandidate::from_seed(seed, target_timestamp_seconds, target_day_offset)?;
+        let (candidate, exact) = LiveCandidate::from_seed(
+            seed,
+            target_timestamp,
+            target_day_offset,
+            self.model_version,
+            self.target_rollover_phase_ms,
+            features,
+        )?;
         self.push_value(LiveCandidateValue {
             candidate,
+            exact,
             prediction: f64::NAN,
             normal_target: seed.target_retrievability,
             intraday_target: seed.intraday_target_retrievability,
@@ -803,20 +1076,28 @@ impl LivePredictionSessionState {
         &mut self,
         source: &Self,
         source_slot: usize,
-        target_timestamp_seconds: f64,
+        target_timestamp: LiveTargetTimestamp,
         target_day_offset: f64,
+        target_rollover_phase_ms: Option<i64>,
     ) -> PyResult<usize> {
         let mut value = source.value(source_slot);
-        let input = value
-            .candidate
-            .prediction_input(target_timestamp_seconds, target_day_offset);
+        let input = value.candidate.prediction_input(
+            value.exact.as_ref(),
+            target_timestamp,
+            target_day_offset,
+            target_rollover_phase_ms,
+        )?;
         if let Some(error) = live_prediction_input_error(&input) {
             return Err(error);
         }
-        value.candidate.query_timestamp_seconds = target_timestamp_seconds;
+        value.candidate.query_timestamp_seconds = target_timestamp.seconds;
         value.candidate.query_day_offset = target_day_offset;
         value.candidate.queried_elapsed_days = input.elapsed_days;
         value.candidate.queried_elapsed_seconds = input.elapsed_seconds;
+        if let (Some(value_exact), Some(input_exact)) = (value.exact.as_mut(), input.exact) {
+            value_exact.query_timestamp_ms = input_exact.review_start_ms;
+            value_exact.query_rollover_phase_ms = input_exact.rollover_phase_ms;
+        }
         value.prediction = f64::NAN;
         value.status = CandidateStatus::PendingRefresh;
         value.eligible = false;
@@ -837,6 +1118,11 @@ impl LivePredictionSessionState {
             }
         }
         self.candidates.push(value.candidate);
+        match (&mut self.exact_contexts, value.exact) {
+            (Some(contexts), Some(exact)) => contexts.push(exact),
+            (None, None) => {}
+            _ => unreachable!("live candidate context matches session model version"),
+        }
         self.predictions.push(value.prediction);
         self.normal_targets.push(value.normal_target);
         self.intraday_targets.push(value.intraday_target);
@@ -859,6 +1145,7 @@ impl LivePredictionSessionState {
     pub(crate) fn tracked_candidate_capacity_bytes(&self) -> usize {
         tracked_candidate_capacity_bytes(
             &self.candidates,
+            self.exact_contexts.as_ref(),
             &self.slot_by_card_id,
             &self.predictions,
             &self.normal_targets,
@@ -884,9 +1171,20 @@ impl LivePredictionSessionState {
         self.mode
     }
 
-    pub(crate) fn set_mode(&mut self, mode: LivePredictionMode) -> u64 {
+    pub(crate) fn set_mode(&mut self, mode: LivePredictionMode) -> PyResult<u64> {
         self.mode = mode;
-        self.advance_generation()
+        Ok(self.advance_generation())
+    }
+
+    /// Switch prediction executors as part of one transactional GPU fallback.
+    ///
+    /// The enclosing refresh/reconciliation is the caller-visible mutation and
+    /// advances generation only after its prediction and index commit succeed.
+    /// A failed CPU retry restores the previous mode through this same helper,
+    /// so neither half of the internal recovery attempt may advance generation.
+    pub(crate) fn set_mode_for_fallback(&mut self, mode: LivePredictionMode) -> PyResult<()> {
+        self.mode = mode;
+        Ok(())
     }
 
     pub(crate) fn batch_size(&self) -> usize {
@@ -921,17 +1219,35 @@ impl LivePredictionSessionState {
         input: &ReviewInput,
         requeue_after_prediction: bool,
     ) {
+        let answer_timestamp_seconds = match self.model_version {
+            ModelVersion::V1 => self.candidates[slot]
+                .answer_timestamp_seconds(self.target_timestamp.seconds, input.elapsed_seconds),
+            ModelVersion::V5o => {
+                input
+                    .exact
+                    .and_then(|context| context.review_finish_ms)
+                    .expect("validated exact answer has an integer finish timestamp")
+                    as f64
+                    / 1_000.0
+            }
+        };
         let candidate = &mut self.candidates[slot];
         candidate.review_id = input.review_id;
         candidate.note_id = input.note_id;
         candidate.deck_id = input.deck_id;
         candidate.preset_id = input.preset_id;
-        candidate.last_review_timestamp_seconds = Some(
-            candidate
-                .answer_timestamp_seconds(self.target_timestamp_seconds, input.elapsed_seconds),
-        );
+        candidate.last_review_timestamp_seconds = Some(answer_timestamp_seconds);
         candidate.last_review_day_offset = Some(input.day_offset);
         candidate.has_prior_review = true;
+        if let Some(context) = input.exact {
+            let exact = &mut self
+                .exact_contexts
+                .as_mut()
+                .expect("validated exact answer belongs to an exact-clock session")[slot];
+
+            exact.review_id_known = true;
+            exact.last_review_finish_ms = context.review_finish_ms;
+        }
 
         self.predictions[slot] = f64::NAN;
         self.eligibilities[slot] = false;
@@ -949,9 +1265,25 @@ impl LivePredictionSessionState {
         self.update_order_after_refresh(&[slot], false);
     }
 
-    pub(crate) fn validate_answer_update(&self, slot: usize, input: &ReviewInput) -> PyResult<()> {
+    /// Validate the compatibility timestamp reconstructed only by V1 Live.
+    ///
+    /// V5o deliberately does not enter this helper. Its ranking cache may have
+    /// been evaluated before the card was presented, while its completed-row
+    /// processor uses the answer's exact question-start timestamp and applies
+    /// the ordinary transactional V5o state validation.
+    pub(crate) fn validate_v1_answer_update(
+        &self,
+        slot: usize,
+        input: &ReviewInput,
+    ) -> PyResult<()> {
+        debug_assert_eq!(self.model_version, ModelVersion::V1);
+        if input.exact.is_some() {
+            return Err(py_value_error(
+                "V1 live answer must not provide binary-model context",
+            ));
+        }
         let timestamp = self.candidates[slot]
-            .answer_timestamp_seconds(self.target_timestamp_seconds, input.elapsed_seconds);
+            .answer_timestamp_seconds(self.target_timestamp.seconds, input.elapsed_seconds);
         if !timestamp.is_finite() || !input.day_offset.is_finite() {
             return Err(py_value_error(format!(
                 "answer for candidate {} cannot derive finite last-review anchors",
@@ -974,8 +1306,9 @@ impl LivePredictionSessionState {
         let retention_changed =
             self.retention_extra.to_bits() != frame.previous_retention_extra.to_bits();
         self.retention_extra = frame.previous_retention_extra;
-        self.target_timestamp_seconds = frame.previous_target_timestamp_seconds;
+        self.target_timestamp = frame.previous_target_timestamp;
         self.target_day_offset = frame.previous_target_day_offset;
+        self.target_rollover_phase_ms = frame.previous_target_rollover_phase_ms;
         let mut restored_slots = std::mem::take(&mut self.commit_slots_scratch);
         restored_slots.clear();
         restored_slots.reserve(frame.candidate_deltas.len() + frame.refresh_deltas.len());
@@ -1013,6 +1346,19 @@ impl LivePredictionSessionState {
         self.commit_slots_scratch = restored_slots;
         self.last_membership_slots.clear();
         self.last_transport_slots.clear();
+        Ok(())
+    }
+
+    /// Roll back an answer which never crossed the public publication point.
+    ///
+    /// A user-requested undo deliberately advances the generation so cached
+    /// selections become stale.  A failed result delivery is different: the
+    /// answer was never published, so restore the exact prior generation after
+    /// reusing the ordinary structural restoration logic.
+    pub(crate) fn rollback_unpublished(&mut self, frame: LiveIndexUndoFrame) -> PyResult<()> {
+        let previous_generation = frame.previous_generation;
+        self.restore_undo(frame)?;
+        self.generation = previous_generation;
         Ok(())
     }
 
@@ -1064,6 +1410,7 @@ impl LivePredictionSessionState {
     pub(crate) fn upsert_candidates(
         &mut self,
         seeds: &[LiveCandidateSeedNative],
+        features: LiveModelFeatures<'_>,
         mut undo: Option<&mut LiveIndexUndoFrame>,
     ) -> PyResult<u64> {
         let mut seen = HashSet::with_capacity(seeds.len());
@@ -1075,14 +1422,18 @@ impl LivePredictionSessionState {
                 )));
             }
         }
+        let target_rollover_phase_ms = self.target_rollover_phase_ms;
         let values = seeds
             .iter()
             .map(|seed| {
                 candidate_value_from_seed(
                     seed,
-                    self.target_timestamp_seconds,
+                    self.target_timestamp,
                     self.target_day_offset,
+                    self.model_version,
+                    target_rollover_phase_ms,
                     self.retention_extra,
+                    features,
                 )
             })
             .collect::<PyResult<Vec<_>>>()?;
@@ -1103,6 +1454,11 @@ impl LivePredictionSessionState {
                 }
                 self.slot_by_card_id.insert(card_id, slot);
                 self.candidates.push(value.candidate);
+                match (&mut self.exact_contexts, value.exact) {
+                    (Some(contexts), Some(exact)) => contexts.push(exact),
+                    (None, None) => {}
+                    _ => unreachable!("live candidate context matches session model version"),
+                }
                 self.predictions.push(value.prediction);
                 self.normal_targets.push(value.normal_target);
                 self.intraday_targets.push(value.intraday_target);
@@ -1113,6 +1469,7 @@ impl LivePredictionSessionState {
                 self.update_marks.push(0);
             }
         }
+        self.target_rollover_phase_ms = target_rollover_phase_ms;
         self.generation = self.generation.wrapping_add(1);
         self.rebuild_order();
         Ok(self.generation)
@@ -1206,6 +1563,7 @@ impl LivePredictionSessionState {
     fn value(&self, slot: usize) -> LiveCandidateValue {
         LiveCandidateValue {
             candidate: self.candidates[slot].clone(),
+            exact: self.exact_contexts.as_ref().map(|contexts| contexts[slot]),
             prediction: self.predictions[slot],
             normal_target: self.normal_targets[slot],
             intraday_target: self.intraday_targets[slot],
@@ -1223,6 +1581,10 @@ impl LivePredictionSessionState {
             query_day_offset: candidate.query_day_offset,
             queried_elapsed_days: candidate.queried_elapsed_days,
             queried_elapsed_seconds: candidate.queried_elapsed_seconds,
+            exact_query: self.exact_contexts.as_ref().map(|contexts| {
+                let context = contexts[slot];
+                (context.query_timestamp_ms, context.query_rollover_phase_ms)
+            }),
             prediction: self.predictions[slot],
             status: self.statuses[slot],
             eligible: self.eligibilities[slot],
@@ -1235,6 +1597,14 @@ impl LivePredictionSessionState {
         candidate.query_day_offset = value.query_day_offset;
         candidate.queried_elapsed_days = value.queried_elapsed_days;
         candidate.queried_elapsed_seconds = value.queried_elapsed_seconds;
+        if let Some((query_timestamp_ms, query_rollover_phase_ms)) = value.exact_query {
+            let context = &mut self
+                .exact_contexts
+                .as_mut()
+                .expect("binary-model refresh delta restores a binary-model session")[slot];
+            context.query_timestamp_ms = query_timestamp_ms;
+            context.query_rollover_phase_ms = query_rollover_phase_ms;
+        }
         self.predictions[slot] = value.prediction;
         self.statuses[slot] = value.status;
         self.eligibilities[slot] = value.eligible;
@@ -1248,6 +1618,11 @@ impl LivePredictionSessionState {
             self.slot_by_card_id.insert(value.candidate.card_id, slot);
         }
         self.candidates[slot] = value.candidate;
+        match (&mut self.exact_contexts, value.exact) {
+            (Some(contexts), Some(exact)) => contexts[slot] = exact,
+            (None, None) => {}
+            _ => unreachable!("live candidate context matches session model version"),
+        }
         self.predictions[slot] = value.prediction;
         self.normal_targets[slot] = value.normal_target;
         self.intraday_targets[slot] = value.intraday_target;
@@ -1259,9 +1634,12 @@ impl LivePredictionSessionState {
 
     fn snapshot_slot(&self, slot: usize) -> LiveCandidateSnapshot {
         let candidate = &self.candidates[slot];
+        let exact = self.exact_contexts.as_ref().map(|contexts| contexts[slot]);
         LiveCandidateSnapshot {
             card_id: candidate.card_id,
-            review_id: candidate.review_id,
+            review_id: exact
+                .map_or(true, |context| context.review_id_known)
+                .then_some(candidate.review_id),
             note_id: candidate.note_id,
             deck_id: candidate.deck_id,
             preset_id: candidate.preset_id,
@@ -1275,8 +1653,10 @@ impl LivePredictionSessionState {
             eligible: self.eligibilities[slot],
             has_prior_review: candidate.has_prior_review,
             last_review_timestamp_seconds: candidate.last_review_timestamp_seconds,
+            last_review_finish_ms: exact.and_then(|context| context.last_review_finish_ms),
             last_review_day_offset: candidate.last_review_day_offset,
             query_timestamp_seconds: candidate.query_timestamp_seconds,
+            query_timestamp_ms: exact.map(|context| context.query_timestamp_ms),
             query_day_offset: candidate.query_day_offset,
             elapsed_seconds: candidate.queried_elapsed_seconds,
             elapsed_days: candidate.queried_elapsed_days,
@@ -1611,6 +1991,98 @@ impl LivePredictionSessionState {
         }
     }
 
+    /// Stateless exploration keyed by session seed and review position. Reading
+    /// a look-ahead buffer again (including after undo) does not consume RNG state.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mixed_selection_output(
+        &mut self,
+        select_limit: usize,
+        excluded_card_ids: &[i64],
+        priority_card_ids: &[i64],
+        probability: f64,
+        seed: u64,
+        selection_index: u64,
+    ) -> PyResult<LiveRefreshOutput> {
+        if !probability.is_finite() || !(0.0..=1.0).contains(&probability) {
+            return Err(py_value_error(
+                "random_card_probability must be between 0 and 1",
+            ));
+        }
+        let mut output = self.current_selection_output(select_limit, excluded_card_ids);
+        if probability == 0.0 || select_limit == 0 {
+            return Ok(output);
+        }
+        let excluded: HashSet<i64> = excluded_card_ids.iter().copied().collect();
+        let available = |slot: usize| {
+            self.statuses[slot].is_included()
+                && self.statuses[slot].prediction_is_usable()
+                && self.predictions[slot].is_finite()
+                && !excluded.contains(&self.candidates[slot].card_id)
+        };
+        let mut priority: Vec<usize> = priority_card_ids
+            .iter()
+            .filter_map(|id| self.slot_by_card_id.get(id).copied())
+            .filter(|&slot| available(slot) && self.eligibilities[slot])
+            .collect();
+        priority.sort_unstable_by(|&a, &b| {
+            self.predictions[a]
+                .total_cmp(&self.predictions[b])
+                .then(self.candidates[a].card_id.cmp(&self.candidates[b].card_id))
+        });
+        priority.dedup();
+        let priority_set: HashSet<usize> = priority.iter().copied().collect();
+        let mut normal = priority;
+        normal.extend(
+            self.ordered_slots
+                .iter()
+                .copied()
+                .filter(|&slot| {
+                    available(slot) && self.eligibilities[slot] && !priority_set.contains(&slot)
+                })
+                .take(select_limit),
+        );
+        let mut normal = normal.into_iter();
+        // Use current operation day and committed last-review anchors, never a
+        // stale prediction's elapsed-day cache. New cards are outside this pool.
+        let mut pool: Vec<usize> = (0..self.candidates.len())
+            .filter(|&slot| {
+                available(slot)
+                    && self.candidates[slot].has_prior_review
+                    && self.candidates[slot]
+                        .last_review_day_offset
+                        .is_some_and(|last| self.target_day_offset - last >= 1.0)
+            })
+            .collect();
+        let mut chosen = HashSet::new();
+        output.selected.clear();
+        for offset in 0..select_limit.min(self.candidates.len()) {
+            let mut rng = SelectionRng(
+                seed ^ selection_index
+                    .wrapping_add(offset as u64)
+                    .wrapping_mul(0xd1342543de82ef95),
+            );
+            let random = (rng.next() >> 11) as f64 / ((1u64 << 53) as f64) < probability;
+            let (slot, randomly_selected) = if random && !pool.is_empty() {
+                (pool.remove(rng.index(pool.len())), true)
+            } else if let Some(slot) = normal.find(|slot| !chosen.contains(slot)) {
+                if let Ok(index) = pool.binary_search(&slot) {
+                    pool.remove(index);
+                }
+                (slot, false)
+            } else {
+                break;
+            };
+            chosen.insert(slot);
+            output.selected.push(LiveSelectionValue {
+                card_id: self.candidates[slot].card_id,
+                retrievability: self.predictions[slot],
+                target_retrievability: self.applicable_target(slot),
+                randomly_selected,
+            });
+        }
+        Ok(output)
+    }
+
     fn final_selection_by(
         &self,
         select_limit: usize,
@@ -1634,6 +2106,7 @@ impl LivePredictionSessionState {
                         card_id,
                         retrievability: self.predictions[slot],
                         target_retrievability: self.applicable_target(slot),
+                        randomly_selected: false,
                     });
                 }
             } else if let Some(boundary) = self.next_boundary(slot) {
@@ -1666,9 +2139,34 @@ impl LivePredictionSessionState {
     }
 }
 
+// SplitMix64, isolated from model RNG. Rejection keeps sampling uniform even
+// when the pool size does not divide 2^64.
+struct SelectionRng(u64);
+impl SelectionRng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+
+    fn index(&mut self, len: usize) -> usize {
+        let n = len as u64;
+        let threshold = n.wrapping_neg() % n;
+        loop {
+            let value = self.next();
+            if value >= threshold {
+                return (value % n) as usize;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tracked_candidate_capacity_bytes(
     candidates: &Vec<LiveCandidate>,
+    exact_contexts: Option<&Vec<LiveExactCandidateContext>>,
     slot_by_card_id: &HashMap<i64, usize>,
     predictions: &Vec<f64>,
     normal_targets: &Vec<f64>,
@@ -1683,6 +2181,11 @@ fn tracked_candidate_capacity_bytes(
         candidates
             .capacity()
             .saturating_mul(std::mem::size_of::<LiveCandidate>()),
+        exact_contexts.map_or(0, |contexts| {
+            contexts
+                .capacity()
+                .saturating_mul(std::mem::size_of::<LiveExactCandidateContext>())
+        }),
         predictions
             .capacity()
             .saturating_mul(std::mem::size_of::<f64>()),
@@ -1721,16 +2224,30 @@ pub(crate) fn refresh_live_session(
     state: &mut LivePredictionSessionState,
     rnn: &mut NativeRnn,
     deterministic: &mut FeatureState,
-    target_timestamp_seconds: f64,
+    features: LiveModelFeatures<'_>,
+    target_timestamp: LiveTargetTimestamp,
     target_day_offset: f64,
+    rollover_phase_ms: Option<i64>,
     select_limit: usize,
     excluded_card_ids: &[i64],
     excluded_refresh_card_ids: &[i64],
     retention_extra: f64,
     undo: Option<&mut LiveIndexUndoFrame>,
 ) -> PyResult<LiveRefreshOutput> {
-    validate_target_time(target_timestamp_seconds, target_day_offset)?;
+    features.validate_phase(state.model_version, rollover_phase_ms)?;
+    validate_target_time(target_timestamp, target_day_offset)?;
+    validate_model_target(
+        state.model_version,
+        target_timestamp,
+        target_day_offset,
+        rollover_phase_ms,
+        true,
+    )?;
     validate_retention_extra(retention_extra)?;
+    let target_rollover_phase_ms = match state.model_version {
+        ModelVersion::V1 => None,
+        ModelVersion::V5o => rollover_phase_ms,
+    };
 
     let membership_start = Instant::now();
     state.select_refresh_membership(excluded_refresh_card_ids);
@@ -1739,9 +2256,28 @@ pub(crate) fn refresh_live_session(
     let input_start = Instant::now();
     let mut inputs = std::mem::take(&mut state.input_scratch);
     inputs.clear();
-    inputs.extend(state.transport_slots.iter().map(|&slot| {
-        state.candidates[slot].prediction_input(target_timestamp_seconds, target_day_offset)
-    }));
+    if let Some(contexts) = state.exact_contexts.as_ref() {
+        let target_timestamp_ms = target_timestamp.milliseconds();
+        for &slot in &state.transport_slots {
+            match state.candidates[slot].prediction_input_exact(
+                &contexts[slot],
+                target_timestamp_ms,
+                target_day_offset,
+                target_rollover_phase_ms,
+            ) {
+                Ok(input) => inputs.push(input),
+                Err(error) => {
+                    inputs.clear();
+                    state.input_scratch = inputs;
+                    return Err(error);
+                }
+            }
+        }
+    } else {
+        inputs.extend(state.transport_slots.iter().map(|&slot| {
+            state.candidates[slot].prediction_input_v1(target_timestamp.seconds, target_day_offset)
+        }));
+    }
     if let Some(error) = inputs.iter().find_map(live_prediction_input_error) {
         state.input_scratch = inputs;
         return Err(error);
@@ -1752,30 +2288,16 @@ pub(crate) fn refresh_live_session(
     let input_ns = input_start.elapsed().as_nanos();
 
     let prediction_start = Instant::now();
-    let prediction_result = match state.mode {
-        LivePredictionMode::Oracle | LivePredictionMode::Fast => predict_review_inputs_cpu(
-            rnn,
-            deterministic,
-            &inputs,
-            state.batch_size,
-            state.num_threads,
-            state.mode == LivePredictionMode::Fast,
-            None,
-        ),
-        LivePredictionMode::Gpu => {
-            synchronize_gpu_process_state_with_state(rnn).map_err(py_gpu_error)?;
-            rnn.release_gpu_process_cache();
-            predict_review_inputs_gpu(
-                rnn,
-                deterministic,
-                None,
-                &inputs,
-                state.batch_size,
-                state.num_threads,
-                0,
-            )
-        }
-    };
+    let prediction_result = predict_live_inputs(
+        state.model_version,
+        state.mode,
+        state.batch_size,
+        state.num_threads,
+        rnn,
+        deterministic,
+        features,
+        &inputs,
+    );
     let predictions = match prediction_result {
         Ok(predictions) => predictions,
         Err(error) => {
@@ -1803,17 +2325,28 @@ pub(crate) fn refresh_live_session(
         }
     }
     state.retention_extra = retention_extra;
-    state.target_timestamp_seconds = target_timestamp_seconds;
+    state.target_timestamp = target_timestamp;
     state.target_day_offset = target_day_offset;
+    state.target_rollover_phase_ms = target_rollover_phase_ms;
     for ((&slot, &prediction), input) in state.transport_slots.iter().zip(&predictions).zip(&inputs)
     {
         let candidate = &mut state.candidates[slot];
-        candidate.query_timestamp_seconds = target_timestamp_seconds;
+        candidate.query_timestamp_seconds = target_timestamp.seconds;
         candidate.query_day_offset = target_day_offset;
         candidate.queried_elapsed_days = input.elapsed_days;
         candidate.queried_elapsed_seconds = input.elapsed_seconds;
+        if let Some(input_exact) = input.exact {
+            let context = &mut state
+                .exact_contexts
+                .as_mut()
+                .expect("binary-model prediction input belongs to a binary-model session")[slot];
+            context.query_timestamp_ms = input_exact.review_start_ms;
+            context.query_rollover_phase_ms = input_exact.rollover_phase_ms;
+        }
         state.predictions[slot] = prediction;
         state.statuses[slot] = state.statuses[slot].refreshed();
+    }
+    for &slot in &state.transport_slots {
         state.eligibilities[slot] = state.calculate_eligibility(slot);
     }
     inputs.clear();
@@ -1877,12 +2410,21 @@ pub(crate) fn initialize_live_session_predictions(
     state: &mut LivePredictionSessionState,
     rnn: &mut NativeRnn,
     deterministic: &mut FeatureState,
+    features: LiveModelFeatures<'_>,
 ) -> PyResult<LiveRefreshProfile> {
     let input_start = Instant::now();
     let inputs = state
         .candidates
         .iter()
-        .map(LiveCandidate::initial_prediction_input)
+        .enumerate()
+        .map(|(slot, candidate)| {
+            candidate.initial_prediction_input(
+                state
+                    .exact_contexts
+                    .as_ref()
+                    .map(|contexts| &contexts[slot]),
+            )
+        })
         .collect::<Vec<_>>();
     if let Some(error) = inputs.iter().find_map(live_prediction_input_error) {
         return Err(error);
@@ -1890,30 +2432,16 @@ pub(crate) fn initialize_live_session_predictions(
     let input_construction_ns = input_start.elapsed().as_nanos();
     // Seeds have already passed selective-scope validation in the binding.
     let prediction_start = Instant::now();
-    let predictions = match state.mode {
-        LivePredictionMode::Oracle | LivePredictionMode::Fast => predict_review_inputs_cpu(
-            rnn,
-            deterministic,
-            &inputs,
-            state.batch_size,
-            state.num_threads,
-            state.mode == LivePredictionMode::Fast,
-            None,
-        )?,
-        LivePredictionMode::Gpu => {
-            synchronize_gpu_process_state_with_state(rnn).map_err(py_gpu_error)?;
-            rnn.release_gpu_process_cache();
-            predict_review_inputs_gpu(
-                rnn,
-                deterministic,
-                None,
-                &inputs,
-                state.batch_size,
-                state.num_threads,
-                0,
-            )?
-        }
-    };
+    let predictions = predict_live_inputs(
+        state.model_version,
+        state.mode,
+        state.batch_size,
+        state.num_threads,
+        rnn,
+        deterministic,
+        features,
+        &inputs,
+    )?;
     let prediction_ns = prediction_start.elapsed().as_nanos();
     if predictions.len() != state.candidates.len() {
         return Err(py_value_error(format!(
@@ -1949,26 +2477,32 @@ fn predicted_replacement_from_state(
     seeds: &[LiveCandidateSeedNative],
     rnn: &mut NativeRnn,
     deterministic: &mut FeatureState,
-    target_timestamp_seconds: f64,
+    features: LiveModelFeatures<'_>,
+    target_timestamp: LiveTargetTimestamp,
     target_day_offset: f64,
+    target_rollover_phase_ms: Option<i64>,
     retention_extra: f64,
 ) -> PyResult<(LivePredictionSessionState, LiveRefreshProfile)> {
     let construction_start = Instant::now();
     let mut replacement = LivePredictionSessionState::new_unranked(
         state.token,
         seeds,
-        target_timestamp_seconds,
+        state.model_version,
+        target_timestamp,
         target_day_offset,
+        target_rollover_phase_ms,
         state.order,
         state.mode,
         state.batch_size,
         state.refresh_limit,
         state.num_threads,
         state.profile.enabled,
+        features,
     )?;
     replacement.retention_extra = retention_extra;
     let candidate_construction_ns = construction_start.elapsed().as_nanos();
-    let mut profile = initialize_live_session_predictions(&mut replacement, rnn, deterministic)?;
+    let mut profile =
+        initialize_live_session_predictions(&mut replacement, rnn, deterministic, features)?;
     profile.input_construction_ns += candidate_construction_ns;
     Ok((replacement, profile))
 }
@@ -1980,16 +2514,21 @@ fn predicted_membership_replacement_from_state(
     changed_candidates: &[LiveCandidateSeedNative],
     rnn: &mut NativeRnn,
     deterministic: &mut FeatureState,
-    target_timestamp_seconds: f64,
+    features: LiveModelFeatures<'_>,
+    target_timestamp: LiveTargetTimestamp,
     target_day_offset: f64,
+    target_rollover_phase_ms: Option<i64>,
     retention_extra: f64,
 ) -> PyResult<(LivePredictionSessionState, LiveRefreshProfile)> {
+    features.validate_phase(state.model_version, target_rollover_phase_ms)?;
     let construction_start = Instant::now();
     let mut replacement = LivePredictionSessionState::new_empty(
         state.token,
         card_ids.len(),
-        target_timestamp_seconds,
+        state.model_version,
+        target_timestamp,
         target_day_offset,
+        target_rollover_phase_ms,
         state.order,
         state.mode,
         state.batch_size,
@@ -2013,7 +2552,7 @@ fn predicted_membership_replacement_from_state(
     }
     for (index, &card_id) in card_ids.iter().enumerate() {
         if let Some((_changed_index, seed)) = changed_by_card_id.remove(&card_id) {
-            replacement.push_seed(seed, target_timestamp_seconds, target_day_offset)?;
+            replacement.push_seed(seed, target_timestamp, target_day_offset, features)?;
             continue;
         }
         let source_slot = state
@@ -2032,8 +2571,9 @@ fn predicted_membership_replacement_from_state(
         replacement.push_reused_candidate(
             state,
             source_slot,
-            target_timestamp_seconds,
+            target_timestamp,
             target_day_offset,
+            target_rollover_phase_ms,
         )?;
     }
     if let Some((card_id, (index, _seed))) = changed_by_card_id
@@ -2044,9 +2584,9 @@ fn predicted_membership_replacement_from_state(
             "changed_candidates[{index}].row.card_id={card_id} is not present in card_ids."
         )));
     }
-
     let candidate_construction_ns = construction_start.elapsed().as_nanos();
-    let mut profile = initialize_live_session_predictions(&mut replacement, rnn, deterministic)?;
+    let mut profile =
+        initialize_live_session_predictions(&mut replacement, rnn, deterministic, features)?;
     profile.input_construction_ns += candidate_construction_ns;
     Ok((replacement, profile))
 }
@@ -2056,14 +2596,17 @@ pub(crate) fn replace_live_session_candidates(
     seeds: &[LiveCandidateSeedNative],
     rnn: &mut NativeRnn,
     deterministic: &mut FeatureState,
+    features: LiveModelFeatures<'_>,
 ) -> PyResult<u64> {
     let (mut replacement, _profile) = predicted_replacement_from_state(
         state,
         seeds,
         rnn,
         deterministic,
-        state.target_timestamp_seconds,
+        features,
+        state.target_timestamp,
         state.target_day_offset,
+        state.target_rollover_phase_ms,
         state.retention_extra,
     )?;
     replacement.generation = state.generation.wrapping_add(1);
@@ -2079,8 +2622,10 @@ pub(crate) fn reconcile_live_session_candidates(
     seeds: &[LiveCandidateSeedNative],
     rnn: &mut NativeRnn,
     deterministic: &mut FeatureState,
-    target_timestamp_seconds: f64,
+    features: LiveModelFeatures<'_>,
+    target_timestamp: LiveTargetTimestamp,
     target_day_offset: f64,
+    rollover_phase_ms: Option<i64>,
     select_limit: usize,
     excluded_card_ids: &[i64],
     retention_extra: f64,
@@ -2090,15 +2635,27 @@ pub(crate) fn reconcile_live_session_candidates(
     // active session. A validation or inference failure therefore leaves the
     // candidate universe, generation, and paired undo frames unchanged.
     let replacement_result = (|| {
-        validate_target_time(target_timestamp_seconds, target_day_offset)?;
+        validate_target_time(target_timestamp, target_day_offset)?;
+        validate_model_target(
+            state.model_version,
+            target_timestamp,
+            target_day_offset,
+            rollover_phase_ms,
+            true,
+        )?;
         validate_retention_extra(retention_extra)?;
         predicted_replacement_from_state(
             state,
             seeds,
             rnn,
             deterministic,
-            target_timestamp_seconds,
+            features,
+            target_timestamp,
             target_day_offset,
+            match state.model_version {
+                ModelVersion::V1 => None,
+                ModelVersion::V5o => rollover_phase_ms,
+            },
             retention_extra,
         )
     })();
@@ -2118,8 +2675,10 @@ pub(crate) fn reconcile_live_session_membership(
     changed_candidates: &[LiveCandidateSeedNative],
     rnn: &mut NativeRnn,
     deterministic: &mut FeatureState,
-    target_timestamp_seconds: f64,
+    features: LiveModelFeatures<'_>,
+    target_timestamp: LiveTargetTimestamp,
     target_day_offset: f64,
+    rollover_phase_ms: Option<i64>,
     select_limit: usize,
     excluded_card_ids: &[i64],
     retention_extra: f64,
@@ -2128,7 +2687,14 @@ pub(crate) fn reconcile_live_session_membership(
     // Existing candidates retain their exact last-review anchors. Only
     // explicitly changed/new candidates are rebuilt from Python-supplied rows.
     let replacement_result = (|| {
-        validate_target_time(target_timestamp_seconds, target_day_offset)?;
+        validate_target_time(target_timestamp, target_day_offset)?;
+        validate_model_target(
+            state.model_version,
+            target_timestamp,
+            target_day_offset,
+            rollover_phase_ms,
+            true,
+        )?;
         validate_retention_extra(retention_extra)?;
         predicted_membership_replacement_from_state(
             state,
@@ -2136,8 +2702,13 @@ pub(crate) fn reconcile_live_session_membership(
             changed_candidates,
             rnn,
             deterministic,
-            target_timestamp_seconds,
+            features,
+            target_timestamp,
             target_day_offset,
+            match state.model_version {
+                ModelVersion::V1 => None,
+                ModelVersion::V5o => rollover_phase_ms,
+            },
             retention_extra,
         )
     })();
@@ -2185,15 +2756,26 @@ fn commit_reconciled_live_session_replacement(
 
 fn candidate_value_from_seed(
     seed: &LiveCandidateSeedNative,
-    target_timestamp_seconds: f64,
+    target_timestamp: LiveTargetTimestamp,
     target_day_offset: f64,
+    model_version: ModelVersion,
+    target_rollover_phase_ms: Option<i64>,
     _retention_extra: f64,
+    features: LiveModelFeatures<'_>,
 ) -> PyResult<LiveCandidateValue> {
-    let candidate = LiveCandidate::from_seed(seed, target_timestamp_seconds, target_day_offset)?;
+    let (candidate, exact) = LiveCandidate::from_seed(
+        seed,
+        target_timestamp,
+        target_day_offset,
+        model_version,
+        target_rollover_phase_ms,
+        features,
+    )?;
     let prediction = f64::NAN;
     let eligible = false;
     Ok(LiveCandidateValue {
         candidate,
+        exact,
         prediction,
         normal_target: seed.target_retrievability,
         intraday_target: seed.intraday_target_retrievability,
@@ -2365,8 +2947,69 @@ fn compare_key_to_rank_entry(
         })
 }
 
-fn validate_target_time(timestamp_seconds: f64, day_offset: f64) -> PyResult<()> {
-    if !timestamp_seconds.is_finite() {
+fn predict_live_inputs(
+    model_version: ModelVersion,
+    mode: LivePredictionMode,
+    batch_size: usize,
+    num_threads: Option<usize>,
+    rnn: &mut NativeRnn,
+    deterministic: &mut FeatureState,
+    features: LiveModelFeatures<'_>,
+    inputs: &[ReviewInput],
+) -> PyResult<Vec<f64>> {
+    match model_version {
+        ModelVersion::V5o => v5o::predict(rnn, features.v5o, inputs, batch_size, num_threads, mode),
+        ModelVersion::V1 => match mode {
+            LivePredictionMode::Oracle | LivePredictionMode::Fast => predict_review_inputs_cpu(
+                rnn,
+                deterministic,
+                inputs,
+                batch_size,
+                num_threads,
+                mode == LivePredictionMode::Fast,
+                None,
+            ),
+            LivePredictionMode::Gpu => {
+                synchronize_gpu_process_state_with_state(rnn).map_err(py_gpu_error)?;
+                rnn.release_gpu_process_cache();
+                predict_review_inputs_gpu(
+                    rnn,
+                    deterministic,
+                    None,
+                    inputs,
+                    batch_size,
+                    num_threads,
+                    0,
+                )
+            }
+        },
+    }
+}
+
+fn validate_model_target(
+    model_version: ModelVersion,
+    timestamp: LiveTargetTimestamp,
+    day_offset: f64,
+    rollover_phase_ms: Option<i64>,
+    _require_rollover_phase: bool,
+) -> PyResult<()> {
+    if model_version == ModelVersion::V1 {
+        return Ok(());
+    }
+    let phase =
+        rollover_phase_ms.ok_or_else(|| py_value_error("V5o Live requires rollover_phase_ms"))?;
+    if !(0..ROLLOVER_PHASE_PERIOD_MS).contains(&phase)
+        || day_offset != v5o::day(timestamp.milliseconds(), phase) as f64
+    {
+        return Err(py_value_error(
+            "V5o Live day must be derived from the exact target and canonical rollover phase",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_target_time(timestamp: LiveTargetTimestamp, day_offset: f64) -> PyResult<()> {
+    if !timestamp.seconds.is_finite() {
         return Err(py_value_error("target_timestamp_seconds must be finite"));
     }
     if !day_offset.is_finite() {
@@ -2415,6 +3058,13 @@ fn next_up(value: f64) -> f64 {
 mod tests {
     use super::*;
 
+    fn v1_target(seconds: f64) -> LiveTargetTimestamp {
+        LiveTargetTimestamp {
+            seconds,
+            milliseconds: None,
+        }
+    }
+
     fn seed(
         card_id: i64,
         elapsed_days: f64,
@@ -2439,6 +3089,7 @@ mod tests {
                 rating: None,
                 duration: None,
                 state: None,
+                exact: None,
             },
             target_retrievability: normal,
             intraday_target_retrievability: intraday,
@@ -2455,14 +3106,17 @@ mod tests {
         LivePredictionSessionState::new_unranked(
             1,
             seeds,
-            1_000_000.0,
+            ModelVersion::V1,
+            v1_target(1_000_000.0),
             10.0,
+            None,
             order,
             LivePredictionMode::Oracle,
             8,
             refresh_limit,
             Some(1),
             false,
+            LiveModelFeatures::default(),
         )
         .unwrap()
     }
@@ -2502,6 +3156,103 @@ mod tests {
         let mut descending = state(&seeds, LiveOrder::RetrievabilityDescending, 5);
         activate(&mut descending, &predictions);
         assert_eq!(ordered_cards(&descending), vec![10, 9, 11, 12, 13]);
+    }
+
+    #[test]
+    fn mixed_selection_bypasses_only_retention_and_keeps_zero_exact() {
+        let seeds: Vec<_> = (1..=8).map(|id| seed(id, 2.0, 0.7, 0.7, 0)).collect();
+        let mut live = state(&seeds, LiveOrder::RetrievabilityAscending, 8);
+        activate(&mut live, &[0.95, 0.96, 0.1, 0.97, 0.2, f64::NAN, 0.3, 0.4]);
+        live.candidates[2].last_review_day_offset = Some(live.target_day_offset);
+        live.candidates[4].has_prior_review = false;
+        live.statuses[6] = CandidateStatus::Excluded;
+        live.statuses[7] = CandidateStatus::PendingRefresh;
+        live.recompute_all_eligibilities();
+        let ordinary = live.current_selection_output(8, &[4]);
+        let zero = live
+            .mixed_selection_output(8, &[4], &[], 0.0, 1, 0)
+            .unwrap();
+        assert_eq!(format!("{:?}", ordinary), format!("{:?}", zero));
+        let all = live
+            .mixed_selection_output(2, &[4], &[], 1.0, 1, 0)
+            .unwrap();
+        let ids: HashSet<_> = all.selected.iter().map(|v| v.card_id).collect();
+        assert_eq!(ids, HashSet::from([1, 2]));
+        assert!(all.selected.iter().all(|v| v.randomly_selected));
+        // Stale cached elapsed days must not determine today's pool.
+        live.target_day_offset += 1.0;
+        let next_day = live
+            .mixed_selection_output(3, &[4], &[], 1.0, 1, 0)
+            .unwrap();
+        assert!(next_day.selected.iter().any(|v| v.card_id == 3));
+        for invalid in [-0.1, 1.1, f64::NAN] {
+            assert!(live
+                .mixed_selection_output(2, &[], &[], invalid, 1, 0)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn mixed_selection_is_uniform_and_repeated_reads_do_not_reroll() {
+        let seeds: Vec<_> = (1..=10).map(|id| seed(id, 2.0, 0.7, 0.7, 0)).collect();
+        let mut live = state(&seeds, LiveOrder::RetrievabilityAscending, 10);
+        activate(&mut live, &[0.1; 10]);
+        let mut draws = [0usize; 10];
+        let mut random_count = 0;
+        for index in 0..10_000 {
+            let output = live
+                .mixed_selection_output(1, &[], &[], 0.2, 5489, index)
+                .unwrap();
+            let value = &output.selected[0];
+            if value.randomly_selected {
+                random_count += 1;
+                draws[value.card_id as usize - 1] += 1;
+            } else {
+                assert_eq!(value.card_id, 1);
+            }
+        }
+        assert!((1800..2200).contains(&random_count), "{random_count}");
+        assert!(draws.iter().all(|&n| (140..260).contains(&n)), "{draws:?}");
+        let a = live
+            .mixed_selection_output(2, &[], &[], 1.0, 5489, 42)
+            .unwrap();
+        let b = live
+            .mixed_selection_output(2, &[], &[], 1.0, 5489, 42)
+            .unwrap();
+        assert_eq!(format!("{:?}", a), format!("{:?}", b));
+        assert_ne!(a.selected[0].card_id, a.selected[1].card_id);
+        let continuation = live
+            .mixed_selection_output(1, &[a.selected[0].card_id], &[], 1.0, 5489, 43)
+            .unwrap();
+        assert_eq!(a.selected[1].card_id, continuation.selected[0].card_id);
+        assert!(live
+            .mixed_selection_output(0, &[], &[], 1.0, 1, 0)
+            .unwrap()
+            .selected
+            .is_empty());
+    }
+
+    #[test]
+    fn mixed_selection_keeps_hot_priority_on_normal_draws_and_handles_empty_pool() {
+        let seeds = [seed(1, 0.0, 0.7, 0.7, 0), seed(2, 0.0, 0.7, 0.7, 0)];
+        let mut live = state(&seeds, LiveOrder::RetrievabilityAscending, 2);
+        activate(&mut live, &[0.1, 0.2]);
+        let output = live
+            .mixed_selection_output(2, &[], &[2], 1.0, 1, 0)
+            .unwrap();
+        assert_eq!(
+            output
+                .selected
+                .iter()
+                .map(|v| v.card_id)
+                .collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+        assert!(output.selected.iter().all(|v| !v.randomly_selected));
+        let empty = live
+            .mixed_selection_output(2, &[1, 2], &[2], 1.0, 1, 0)
+            .unwrap();
+        assert!(empty.selected.is_empty());
     }
 
     #[test]
@@ -2698,8 +3449,16 @@ mod tests {
     #[test]
     fn initial_prediction_input_preserves_seed_elapsed_values_exactly() {
         let seed = seed(1, 0.1, 0.9, 0.9, 0);
-        let candidate = LiveCandidate::from_seed(&seed, 10_000_000_000_000_000.0, 10.0).unwrap();
-        let input = candidate.initial_prediction_input();
+        let (candidate, exact) = LiveCandidate::from_seed(
+            &seed,
+            v1_target(10_000_000_000_000_000.0),
+            10.0,
+            ModelVersion::V1,
+            None,
+            LiveModelFeatures::default(),
+        )
+        .unwrap();
+        let input = candidate.initial_prediction_input(exact.as_ref());
         assert_eq!(
             input.elapsed_days.to_bits(),
             seed.row.elapsed_days.to_bits()
@@ -2717,13 +3476,15 @@ mod tests {
         let source = state(&source_seeds, LiveOrder::RetrievabilityAscending, 2);
         let source_anchor = source.candidates[0].last_review_timestamp_seconds;
         let source_day_anchor = source.candidates[0].last_review_day_offset;
-        let target_timestamp = 1_000_123.25;
+        let target_timestamp = v1_target(1_000_123.25);
         let target_day = 10.5;
         let mut replacement = LivePredictionSessionState::new_empty(
             1,
             2,
+            ModelVersion::V1,
             target_timestamp,
             target_day,
+            None,
             LiveOrder::RetrievabilityAscending,
             LivePredictionMode::Oracle,
             8,
@@ -2734,7 +3495,7 @@ mod tests {
         .unwrap();
 
         replacement
-            .push_reused_candidate(&source, 0, target_timestamp, target_day)
+            .push_reused_candidate(&source, 0, target_timestamp, target_day, None)
             .unwrap();
         assert_eq!(
             replacement.candidates[0].last_review_timestamp_seconds,
@@ -2749,7 +3510,7 @@ mod tests {
         assert_eq!(replacement.tie_breakers, vec![11]);
 
         let error = replacement
-            .push_reused_candidate(&source, 0, target_timestamp, target_day)
+            .push_reused_candidate(&source, 0, target_timestamp, target_day, None)
             .unwrap_err();
         assert!(error
             .to_string()
@@ -2766,7 +3527,7 @@ mod tests {
         let mut previous = state(&old_seeds, LiveOrder::RetrievabilityAscending, 4);
         activate(&mut previous, &[0.6, 0.5, 0.4, 0.3, 0.2, 0.1]);
         previous.retention_extra = 0.03;
-        previous.target_timestamp_seconds = 1_000_030.0;
+        previous.target_timestamp = v1_target(1_000_030.0);
         previous.target_day_offset = 10.5;
         let previous_order = ordered_cards(&previous);
         let snapshot = previous.into_reconciliation_undo_state();
@@ -2789,7 +3550,7 @@ mod tests {
         assert_eq!(current.generation, 77);
         assert_eq!(current.profile.reconcile_calls, 5);
         assert_eq!(current.retention_extra, 0.03);
-        assert_eq!(current.target_timestamp_seconds, 1_000_030.0);
+        assert_eq!(current.target_timestamp, v1_target(1_000_030.0));
         assert_eq!(current.target_day_offset, 10.5);
         assert!(current.transport_slots.is_empty());
         assert!(current.selected_scratch.is_empty());

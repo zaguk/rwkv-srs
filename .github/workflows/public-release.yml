@@ -89,7 +89,10 @@ jobs:
       - name: Install public build tools
         run: python -m pip install "${{ matrix.build_tools }}"
 
-      - name: Build once, install twice, and validate
+      # The release suite overlays repository V1/V5o models after the
+      # generic wheel is installed. It never needs the external reference implementation,
+      # private/full parquets, CUDA, or GPU hardware.
+      - name: Build once, install twice, and validate V1 plus V5o
         run: >-
           python scripts/validate_public_release.py
           --artifact-kind ${{ matrix.kind }}
@@ -131,9 +134,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Check all native targets at the declared MSRV
-        run: >-
-          cargo check --locked --all-targets
-          --manifest-path rust/rwkv-srs-cpu/Cargo.toml
+        run: cargo check --locked --all-targets --manifest-path rust/rwkv-srs-cpu/Cargo.toml
 
   release-assets:
     name: Verify exact tested release assets
@@ -229,5 +230,5 @@ jobs:
             release-assets/SHA256SUMS \
             release-assets/RELEASE_PROVENANCE.json \
             --verify-tag \
-            --generate-notes \
+            --notes-file docs/RELEASE_NOTES.md \
             --title "RWKV-SRS $GITHUB_REF_NAME"

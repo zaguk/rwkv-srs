@@ -30,6 +30,56 @@ pub(super) fn srs_review_predict_forward_profiled(
     time_x_shift_b1c_by_module: Option<&[Vec<Tensor>]>,
     time_state_b1hkk_by_module: Option<&[Vec<Tensor>]>,
     channel_state_b1c_by_module: Option<&[Vec<Tensor>]>,
+    profile: Option<&mut ForwardProfile>,
+) -> Result<Tensor> {
+    // Reuse V5o's Candle-ordered fused normalization only for scalar Oracle
+    // observations. Fast and multi-row prediction keep their
+    // existing kernels, and the scope cannot leak into state-producing work.
+    let centered_norm = card_features.dim(0)? == 1
+        && !native_centered_layer_norm_enabled()
+        && !std::env::var("RWKV_SRS_V1_ORACLE_SCALAR_CENTERED_NORM").is_ok_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no"
+            )
+        });
+    crate::ops::with_centered_layer_norm(centered_norm, || {
+        srs_review_predict_forward_profiled_inner(
+            weights,
+            card_features,
+            time_x_shift_b1c_by_module,
+            time_state_b1hkk_by_module,
+            channel_state_b1c_by_module,
+            None,
+            profile,
+        )
+    })
+}
+
+pub(super) fn srs_review_predict_forward_borrowed_profiled(
+    weights: &SrsRwkvRnnWeights,
+    card_features: &Tensor,
+    state: &state::BorrowedPredictState<'_>,
+    profile: Option<&mut ForwardProfile>,
+) -> Result<Tensor> {
+    srs_review_predict_forward_profiled_inner(
+        weights,
+        card_features,
+        Some(&state.time_shift),
+        None,
+        Some(&state.channel_shift),
+        Some(&state.wkv_rows),
+        profile,
+    )
+}
+
+fn srs_review_predict_forward_profiled_inner(
+    weights: &SrsRwkvRnnWeights,
+    card_features: &Tensor,
+    time_x_shift_b1c_by_module: Option<&[Vec<Tensor>]>,
+    time_state_b1hkk_by_module: Option<&[Vec<Tensor>]>,
+    channel_state_b1c_by_module: Option<&[Vec<Tensor>]>,
+    borrowed_wkv: Option<&[Vec<Vec<&Tensor>>]>,
     mut profile: Option<&mut ForwardProfile>,
 ) -> Result<Tensor> {
     let total_start = ProfileTimer::start(profile.is_some());
@@ -38,12 +88,23 @@ pub(super) fn srs_review_predict_forward_profiled(
     }
 
     let start = ProfileTimer::start(profile.is_some());
-    validate_srs_review_state_modules(
-        weights.rwkv_modules.len(),
-        time_x_shift_b1c_by_module,
-        time_state_b1hkk_by_module,
-        channel_state_b1c_by_module,
-    )?;
+    if let Some(rows) = borrowed_wkv {
+        let modules = weights.rwkv_modules.len();
+        if time_state_b1hkk_by_module.is_some()
+            || rows.len() != modules
+            || time_x_shift_b1c_by_module.map(|x| x.len()) != Some(modules)
+            || channel_state_b1c_by_module.map(|x| x.len()) != Some(modules)
+        {
+            bail!("invalid borrowed review module inventory");
+        }
+    } else {
+        validate_srs_review_state_modules(
+            weights.rwkv_modules.len(),
+            time_x_shift_b1c_by_module,
+            time_state_b1hkk_by_module,
+            channel_state_b1c_by_module,
+        )?;
+    }
     if weights.rwkv_modules.len() != SRS_REVIEW_STATE_MODULES {
         bail!(
             "srs_review expected {SRS_REVIEW_STATE_MODULES} RWKV modules, got {}",
@@ -62,12 +123,13 @@ pub(super) fn srs_review_predict_forward_profiled(
     }
 
     let start = ProfileTimer::start(profile.is_some());
-    let card_encoding = rwkv_rnn_predict_forward_profiled(
+    let card_encoding = rwkv_rnn_predict_forward_profiled_with_rows(
         &weights.rwkv_modules[0],
         &card_rwkv_input,
         module_state(time_x_shift_b1c_by_module, CARD_STATE_INDEX),
         module_state(time_state_b1hkk_by_module, CARD_STATE_INDEX),
         module_state(channel_state_b1c_by_module, CARD_STATE_INDEX),
+        borrowed_wkv.map(|rows| rows[CARD_STATE_INDEX].as_slice()),
         profile.as_deref_mut(),
     )?;
     if let Some(profile) = profile.as_deref_mut() {
@@ -75,12 +137,13 @@ pub(super) fn srs_review_predict_forward_profiled(
     }
 
     let start = ProfileTimer::start(profile.is_some());
-    let deck_encoding = rwkv_rnn_predict_forward_profiled(
+    let deck_encoding = rwkv_rnn_predict_forward_profiled_with_rows(
         &weights.rwkv_modules[1],
         &card_encoding,
         module_state(time_x_shift_b1c_by_module, DECK_STATE_INDEX),
         module_state(time_state_b1hkk_by_module, DECK_STATE_INDEX),
         module_state(channel_state_b1c_by_module, DECK_STATE_INDEX),
+        borrowed_wkv.map(|rows| rows[DECK_STATE_INDEX].as_slice()),
         profile.as_deref_mut(),
     )?;
     if let Some(profile) = profile.as_deref_mut() {
@@ -88,12 +151,13 @@ pub(super) fn srs_review_predict_forward_profiled(
     }
 
     let start = ProfileTimer::start(profile.is_some());
-    let note_encoding = rwkv_rnn_predict_forward_profiled(
+    let note_encoding = rwkv_rnn_predict_forward_profiled_with_rows(
         &weights.rwkv_modules[2],
         &deck_encoding,
         module_state(time_x_shift_b1c_by_module, NOTE_STATE_INDEX),
         module_state(time_state_b1hkk_by_module, NOTE_STATE_INDEX),
         module_state(channel_state_b1c_by_module, NOTE_STATE_INDEX),
+        borrowed_wkv.map(|rows| rows[NOTE_STATE_INDEX].as_slice()),
         profile.as_deref_mut(),
     )?;
     if let Some(profile) = profile.as_deref_mut() {
@@ -101,12 +165,13 @@ pub(super) fn srs_review_predict_forward_profiled(
     }
 
     let start = ProfileTimer::start(profile.is_some());
-    let preset_encoding = rwkv_rnn_predict_forward_profiled(
+    let preset_encoding = rwkv_rnn_predict_forward_profiled_with_rows(
         &weights.rwkv_modules[3],
         &note_encoding,
         module_state(time_x_shift_b1c_by_module, PRESET_STATE_INDEX),
         module_state(time_state_b1hkk_by_module, PRESET_STATE_INDEX),
         module_state(channel_state_b1c_by_module, PRESET_STATE_INDEX),
+        borrowed_wkv.map(|rows| rows[PRESET_STATE_INDEX].as_slice()),
         profile.as_deref_mut(),
     )?;
     if let Some(profile) = profile.as_deref_mut() {
@@ -114,12 +179,13 @@ pub(super) fn srs_review_predict_forward_profiled(
     }
 
     let start = ProfileTimer::start(profile.is_some());
-    let global_encoding = rwkv_rnn_predict_forward_profiled(
+    let global_encoding = rwkv_rnn_predict_forward_profiled_with_rows(
         &weights.rwkv_modules[4],
         &preset_encoding,
         module_state(time_x_shift_b1c_by_module, GLOBAL_STATE_INDEX),
         module_state(time_state_b1hkk_by_module, GLOBAL_STATE_INDEX),
         module_state(channel_state_b1c_by_module, GLOBAL_STATE_INDEX),
+        borrowed_wkv.map(|rows| rows[GLOBAL_STATE_INDEX].as_slice()),
         profile.as_deref_mut(),
     )?;
     if let Some(profile) = profile.as_deref_mut() {

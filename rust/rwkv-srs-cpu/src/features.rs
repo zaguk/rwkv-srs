@@ -118,6 +118,62 @@ pub fn day_offset_encoding(day_offset: f64, day_offset_first: f64) -> Vec<f32> {
     encoded
 }
 
+/// Append the exact existing encoding without allocating an intermediate Vec.
+#[inline]
+pub(crate) fn append_day_offset_encoding(
+    encoded: &mut Vec<f32>,
+    day_offset: f64,
+    day_offset_first: f64,
+) {
+    // Keep the original allocating implementation above as the experiment's
+    // unchanged control. One bounded append avoids per-value Vec growth checks.
+    let mut values = [0.0_f32; DAY_OFFSET_ENCODE_PERIODS.len() * 4];
+    for (index, period) in DAY_OFFSET_ENCODE_PERIODS.into_iter().enumerate() {
+        let f = 2.0 * std::f64::consts::PI / period;
+        let day_offset_mod = py_mod(day_offset, period);
+        values[index * 4] = (f * day_offset_mod).sin() as f32;
+        values[index * 4 + 1] = (f * day_offset_mod).cos() as f32;
+
+        let day_offset_first_mod = py_mod(day_offset_first, period);
+        values[index * 4 + 2] = (f * day_offset_first_mod).sin() as f32;
+        values[index * 4 + 3] = (f * day_offset_first_mod).cos() as f32;
+    }
+    encoded.extend_from_slice(&values);
+}
+
+/// Current-day half of the unchanged positional encoding. A prediction chunk
+/// with one target day can calculate these values once, without retaining them
+/// in canonical state or across calls.
+pub(crate) type CurrentDayOffsetEncoding = [f32; DAY_OFFSET_ENCODE_PERIODS.len() * 2];
+
+pub(crate) fn current_day_offset_encoding(day_offset: f64) -> CurrentDayOffsetEncoding {
+    let mut encoded = [0.0; DAY_OFFSET_ENCODE_PERIODS.len() * 2];
+    for (index, period) in DAY_OFFSET_ENCODE_PERIODS.into_iter().enumerate() {
+        let f = 2.0 * std::f64::consts::PI / period;
+        let day_offset_mod = py_mod(day_offset, period);
+        encoded[index * 2] = (f * day_offset_mod).sin() as f32;
+        encoded[index * 2 + 1] = (f * day_offset_mod).cos() as f32;
+    }
+    encoded
+}
+
+pub(crate) fn append_day_offset_encoding_with_current(
+    encoded: &mut Vec<f32>,
+    current: &CurrentDayOffsetEncoding,
+    day_offset_first: f64,
+) {
+    let mut values = [0.0; DAY_OFFSET_ENCODE_PERIODS.len() * 4];
+    for (index, period) in DAY_OFFSET_ENCODE_PERIODS.into_iter().enumerate() {
+        let f = 2.0 * std::f64::consts::PI / period;
+        values[index * 4] = current[index * 2];
+        values[index * 4 + 1] = current[index * 2 + 1];
+        let first_mod = py_mod(day_offset_first, period);
+        values[index * 4 + 2] = (f * first_mod).sin() as f32;
+        values[index * 4 + 3] = (f * first_mod).cos() as f32;
+    }
+    encoded.extend_from_slice(&values);
+}
+
 fn elapsed_log_or_zero(x: f64) -> f64 {
     if x == -1.0 {
         0.0
@@ -215,5 +271,62 @@ mod tests {
         assert!((encoded[1] - (-0.5)).abs() < 1e-6);
         assert!((encoded[2] - (-0.8660254)).abs() < 1e-6);
         assert!((encoded[3] - (-0.5)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn appended_day_encoding_preserves_bits_prefix_and_capacity() {
+        let days = [
+            -1e20, -36500.0, -3.25, -0.0, 0.0, 1.0, 7.5, 365.0, 36500.0, 1e20,
+        ];
+        for day in days {
+            for first in days {
+                // Independent spelling of the original allocating formula.
+                let mut expected = Vec::new();
+                for period in DAY_OFFSET_ENCODE_PERIODS {
+                    let f = 2.0 * std::f64::consts::PI / period;
+                    let current = ((day % period) + period) % period;
+                    let initial = ((first % period) + period) % period;
+                    expected.extend([
+                        (f * current).sin() as f32,
+                        (f * current).cos() as f32,
+                        (f * initial).sin() as f32,
+                        (f * initial).cos() as f32,
+                    ]);
+                }
+                let mut appended = Vec::with_capacity(64);
+                appended.extend([17.0, -0.0]);
+                let pointer = appended.as_ptr();
+                let capacity = appended.capacity();
+                append_day_offset_encoding(&mut appended, day, first);
+                assert_eq!(appended.len(), 30);
+                assert_eq!(appended[0], 17.0);
+                assert_eq!(appended[1].to_bits(), (-0.0_f32).to_bits());
+                assert_eq!(appended.as_ptr(), pointer);
+                assert_eq!(appended.capacity(), capacity);
+                assert_eq!(
+                    appended[2..]
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+                assert_eq!(day_offset_encoding(day, first), expected);
+                let current = current_day_offset_encoding(day);
+                appended.truncate(2);
+                append_day_offset_encoding_with_current(&mut appended, &current, first);
+                assert_eq!(appended.as_ptr(), pointer);
+                assert_eq!(appended.capacity(), capacity);
+                assert_eq!(appended.len(), 30);
+                assert_eq!(appended[0], 17.0);
+                assert_eq!(appended[1].to_bits(), (-0.0_f32).to_bits());
+                assert_eq!(
+                    appended[2..]
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+            }
+        }
     }
 }

@@ -187,7 +187,9 @@ def _package_archive_contents(
             if not member.isfile() or not member.name.startswith(prefix):
                 continue
             relative = member.name[len(prefix) :]
-            if "/" in relative or not relative.upper().startswith(LICENSE_PREFIXES):
+            if ("/" in relative) or not Path(relative).name.upper().startswith(
+                LICENSE_PREFIXES
+            ):
                 continue
             if relative in seen_names:
                 raise NoticeError(
@@ -347,7 +349,8 @@ other locked packages are retained in the license archive where applicable.
 
 `THIRD_PARTY_LICENSES.txt` contains every unique root-level license and notice
 file shipped in the locked crates.io source archives and explicitly patched
-vendored sources. Exact duplicate texts are stored once and mapped back to
+vendored sources.
+Exact duplicate texts are stored once and mapped back to
 every package member that supplied them.
 """
     return document.encode("utf-8")

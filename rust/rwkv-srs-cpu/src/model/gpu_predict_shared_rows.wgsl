@@ -8,7 +8,7 @@
 const SHARED_ROWS: u32 = 2u;
 const SHARED_LANES: u32 = 128u;
 
-fn shared_scratch_value(buffer: u32, slot: u32, index: u32) -> f32 {
+fn shared_scratch_value(buffer: u32, slot: u32, index: u32) -> Math {
     let row_small_base = slot * SMALL_STRIDE;
     let row_large_base = slot * LARGE_STRIDE;
     let row_extra_base = slot * EXTRA_STRIDE;
@@ -28,7 +28,7 @@ fn shared_scratch_value(buffer: u32, slot: u32, index: u32) -> f32 {
     }
 }
 
-fn shared_set_scratch_value(buffer: u32, slot: u32, index: u32, value: f32) {
+fn shared_set_scratch_value(buffer: u32, slot: u32, index: u32, value: Math) {
     let row_small_base = slot * SMALL_STRIDE;
     let row_large_base = slot * LARGE_STRIDE;
     let row_extra_base = slot * EXTRA_STRIDE;
@@ -44,79 +44,34 @@ fn shared_set_scratch_value(buffer: u32, slot: u32, index: u32, value: f32) {
         case BUF_A: { tmp1[row_large_base + A_OFFSET + index] = value; }
         case BUF_G: { extra[row_extra_base + G_OFFSET + index] = value; }
         case BUF_K_DEFORMED: { norm_values[row_small_base + index] = value; }
+        case BUF_X_RESIDUAL: { x[row_small_base + index] += value; }
+        case BUF_TMP0_SILU: { tmp0[row_large_base + index] = value * sigmoid(value); }
+        case BUF_X_SILU: { x[row_small_base + index] = value * sigmoid(value); }
+        case BUF_K_SCALE_SIGMOID: {
+            extra[row_extra_base + AUX_OFFSET + index] = sigmoid(value);
+        }
+        case BUF_V_SCALE_SIGMOID: {
+            extra[row_extra_base + AUX_OFFSET + HEADS + index] = sigmoid(value);
+        }
+        case BUF_TMP1_SIGMOID: { tmp1[row_large_base + index] = sigmoid(value); }
+        case BUF_A_SIGMOID: { tmp1[row_large_base + A_OFFSET + index] = sigmoid(value); }
+        case BUF_TMP0_SIGMOID: { tmp0[row_large_base + index] = sigmoid(value); }
+        case BUF_TMP0_TANH: { tmp0[row_large_base + index] = tanh(value); }
+        case BUF_D_DECAY: {
+            let decay_value = -value;
+            let softplus = max(decay_value, 0.0) + log(1.0 + exp(-abs(decay_value)));
+            tmp1[row_large_base + D_OFFSET + index] = exp(-exp(-0.5 - softplus));
+        }
+        case BUF_TMP1_RELU_SQUARED: {
+            let activated = max(value, 0.0);
+            tmp1[row_large_base + index] = activated * activated;
+        }
+        case BUF_TMP0_RELU: { tmp0[row_large_base + index] = max(value, 0.0); }
         default: { extra[row_extra_base + OUT_OFFSET + index] = value; }
     }
 }
 
 /*__SHARED_LINEAR_FUNCTIONS__*/
-
-fn shared_silu_in_place(values: u32, count: u32, lane: u32) {
-    var index = lane;
-    loop {
-        if (index >= count) { break; }
-        let value0 = shared_scratch_value(values, 0u, index);
-        let value1 = shared_scratch_value(values, 1u, index);
-        shared_set_scratch_value(values, 0u, index, value0 * sigmoid(value0));
-        shared_set_scratch_value(values, 1u, index, value1 * sigmoid(value1));
-        index += SHARED_LANES;
-    }
-    workgroupBarrier();
-}
-
-fn shared_sigmoid_in_place(values: u32, count: u32, lane: u32) {
-    var index = lane;
-    loop {
-        if (index >= count) { break; }
-        shared_set_scratch_value(
-            values,
-            0u,
-            index,
-            sigmoid(shared_scratch_value(values, 0u, index)),
-        );
-        shared_set_scratch_value(
-            values,
-            1u,
-            index,
-            sigmoid(shared_scratch_value(values, 1u, index)),
-        );
-        index += SHARED_LANES;
-    }
-    workgroupBarrier();
-}
-
-fn shared_tanh_in_place(values: u32, count: u32, lane: u32) {
-    var index = lane;
-    loop {
-        if (index >= count) { break; }
-        shared_set_scratch_value(
-            values,
-            0u,
-            index,
-            tanh(shared_scratch_value(values, 0u, index)),
-        );
-        shared_set_scratch_value(
-            values,
-            1u,
-            index,
-            tanh(shared_scratch_value(values, 1u, index)),
-        );
-        index += SHARED_LANES;
-    }
-    workgroupBarrier();
-}
-
-fn shared_relu_in_place(values: u32, count: u32, square: bool, lane: u32) {
-    var index = lane;
-    loop {
-        if (index >= count) { break; }
-        let value0 = max(shared_scratch_value(values, 0u, index), 0.0);
-        let value1 = max(shared_scratch_value(values, 1u, index), 0.0);
-        shared_set_scratch_value(values, 0u, index, select(value0, value0 * value0, square));
-        shared_set_scratch_value(values, 1u, index, select(value1, value1 * value1, square));
-        index += SHARED_LANES;
-    }
-    workgroupBarrier();
-}
 
 fn shared_layer_norm(
     input: u32,
@@ -129,7 +84,7 @@ fn shared_layer_norm(
     let slot = lane / REDUCTION_LANES;
     let reduction_lane = lane % REDUCTION_LANES;
     let row_extra_base = slot * EXTRA_STRIDE;
-    var sum = 0.0;
+    var sum: Math = 0.0;
     var index = reduction_lane;
     loop {
         if (index >= count) { break; }
@@ -148,14 +103,22 @@ fn shared_layer_norm(
         workgroupBarrier();
         stride >>= 1u;
     }
-    let mean = extra[row_extra_base + AUX_OFFSET] / f32(count);
+    let mean = extra[row_extra_base + AUX_OFFSET] / Math(count);
+    // A row's reduction may span multiple hardware waves. Finish every
+    // read of its mean before reusing the shared reduction slots.
+    workgroupBarrier();
 
-    var variance_sum = 0.0;
+    var variance_sum: Math = 0.0;
     index = reduction_lane;
     loop {
         if (index >= count) { break; }
         let centered = shared_scratch_value(input, slot, index) - mean;
-        variance_sum += centered * centered;
+        if (FULL_F16_MATH) {
+            let scaled = centered * inverseSqrt(Math(count));
+            variance_sum += scaled * scaled;
+        } else {
+            variance_sum += centered * centered;
+        }
         index += REDUCTION_LANES;
     }
     extra[row_extra_base + AUX_OFFSET + reduction_lane] = variance_sum;
@@ -171,7 +134,7 @@ fn shared_layer_norm(
         stride >>= 1u;
     }
     let inverse_std = inverseSqrt(
-        extra[row_extra_base + AUX_OFFSET] / f32(count) + 0.00001
+        select(extra[row_extra_base + AUX_OFFSET] / Math(count), extra[row_extra_base + AUX_OFFSET], FULL_F16_MATH) + 0.00001
     );
     index = reduction_lane;
     loop {
@@ -182,38 +145,14 @@ fn shared_layer_norm(
             index,
             (shared_scratch_value(input, slot, index) - mean) * inverse_std
                 * normalization_weight(weight_offset + index)
-                + f32(model_weights[bias_offset + index]),
+                + Math(model_weights[bias_offset + index]),
         );
         index += REDUCTION_LANES;
     }
     workgroupBarrier();
 }
 
-fn shared_copy_values(input: u32, output: u32, count: u32, lane: u32) {
-    var index = lane;
-    loop {
-        if (index >= count) { break; }
-        shared_set_scratch_value(output, 0u, index, shared_scratch_value(input, 0u, index));
-        shared_set_scratch_value(output, 1u, index, shared_scratch_value(input, 1u, index));
-        index += SHARED_LANES;
-    }
-    workgroupBarrier();
-}
-
-fn shared_clear_v0(lane: u32) {
-    var index = lane;
-    loop {
-        if (index >= CHANNELS) { break; }
-        extra[V0_OFFSET + index] = 0.0;
-        extra[EXTRA_STRIDE + V0_OFFSET + index] = 0.0;
-        index += SHARED_LANES;
-    }
-    workgroupBarrier();
-}
-
-fn shared_lerp_part(
-    output: u32,
-    part: u32,
+fn shared_lerp_time(
     layer_info: LayerMeta,
     module_index: u32,
     slot0: u32,
@@ -228,55 +167,69 @@ fn shared_lerp_part(
         let current0 = norm_values[channel];
         var shifted0 = current0;
         if (slot0 != INVALID_SLOT) {
-            shifted0 = f32(state_value(
+            shifted0 = Math(state_value(
                 module_index,
                 slot0 * entity_stride + local_layer * STATE_LAYER_STRIDE + channel,
             ));
         }
-        shared_set_scratch_value(
-            output,
-            0u,
-            channel,
-            current0 + (shifted0 - current0)
-                * f32(model_weights[layer_info.lerp + part * CHANNELS + channel]),
-        );
+        let delta0 = shifted0 - current0;
+        tmp0[channel] = current0 + delta0
+            * Math(model_weights[layer_info.lerp + channel]);
+        tmp1[channel] = current0 + delta0
+            * Math(model_weights[layer_info.lerp + CHANNELS + channel]);
+        tmp0[V_OFFSET + channel] = current0 + delta0
+            * Math(model_weights[layer_info.lerp + 2u * CHANNELS + channel]);
+        tmp1[D_OFFSET + channel] = current0 + delta0
+            * Math(model_weights[layer_info.lerp + 3u * CHANNELS + channel]);
+        tmp1[A_OFFSET + channel] = current0 + delta0
+            * Math(model_weights[layer_info.lerp + 4u * CHANNELS + channel]);
+        extra[G_OFFSET + channel] = current0 + delta0
+            * Math(model_weights[layer_info.lerp + 5u * CHANNELS + channel]);
+        norm_values[channel] = current0 + delta0
+            * Math(model_weights[layer_info.lerp + 6u * CHANNELS + channel]);
+        extra[OUT_OFFSET + channel] = current0 + delta0
+            * Math(model_weights[layer_info.lerp + 7u * CHANNELS + channel]);
 
         let current1 = norm_values[SMALL_STRIDE + channel];
         var shifted1 = current1;
         if (slot1 != INVALID_SLOT) {
-            shifted1 = f32(state_value(
+            shifted1 = Math(state_value(
                 module_index,
                 slot1 * entity_stride + local_layer * STATE_LAYER_STRIDE + channel,
             ));
         }
-        shared_set_scratch_value(
-            output,
-            1u,
-            channel,
-            current1 + (shifted1 - current1)
-                * f32(model_weights[layer_info.lerp + part * CHANNELS + channel]),
-        );
+        let delta1 = shifted1 - current1;
+        tmp0[LARGE_STRIDE + channel] = current1 + delta1
+            * Math(model_weights[layer_info.lerp + channel]);
+        tmp1[LARGE_STRIDE + channel] = current1 + delta1
+            * Math(model_weights[layer_info.lerp + CHANNELS + channel]);
+        tmp0[LARGE_STRIDE + V_OFFSET + channel] = current1 + delta1
+            * Math(model_weights[layer_info.lerp + 2u * CHANNELS + channel]);
+        tmp1[LARGE_STRIDE + D_OFFSET + channel] = current1 + delta1
+            * Math(model_weights[layer_info.lerp + 3u * CHANNELS + channel]);
+        tmp1[LARGE_STRIDE + A_OFFSET + channel] = current1 + delta1
+            * Math(model_weights[layer_info.lerp + 4u * CHANNELS + channel]);
+        extra[EXTRA_STRIDE + G_OFFSET + channel] = current1 + delta1
+            * Math(model_weights[layer_info.lerp + 5u * CHANNELS + channel]);
+        norm_values[SMALL_STRIDE + channel] = current1 + delta1
+            * Math(model_weights[layer_info.lerp + 6u * CHANNELS + channel]);
+        extra[EXTRA_STRIDE + OUT_OFFSET + channel] = current1 + delta1
+            * Math(model_weights[layer_info.lerp + 7u * CHANNELS + channel]);
         channel += SHARED_LANES;
     }
     workgroupBarrier();
 }
 
-fn shared_store_scales(scale_offset: u32, lane: u32) {
-    if (lane < HEADS) {
-        extra[AUX_OFFSET + scale_offset + lane] = tmp1[lane];
-        extra[EXTRA_STRIDE + AUX_OFFSET + scale_offset + lane] =
-            tmp1[LARGE_STRIDE + lane];
-    }
-    workgroupBarrier();
-}
-
-fn shared_copy_v_to_v0(lane: u32) {
+fn shared_store_v_and_v0(lane: u32) {
     var channel = lane;
     loop {
         if (channel >= CHANNELS) { break; }
-        extra[V0_OFFSET + channel] = tmp0[V_OFFSET + channel];
-        extra[EXTRA_STRIDE + V0_OFFSET + channel] =
-            tmp0[LARGE_STRIDE + V_OFFSET + channel];
+        let value0 = tmp0[channel];
+        tmp0[V_OFFSET + channel] = value0;
+        extra[V0_OFFSET + channel] = value0;
+        let value1 = tmp0[LARGE_STRIDE + channel];
+        tmp0[LARGE_STRIDE + V_OFFSET + channel] = value1;
+        extra[EXTRA_STRIDE + V0_OFFSET + channel] = value1;
         channel += SHARED_LANES;
     }
     workgroupBarrier();
@@ -298,24 +251,6 @@ fn shared_combine_v(lane: u32) {
     workgroupBarrier();
 }
 
-fn shared_finish_decay(lane: u32) {
-    var channel = lane;
-    loop {
-        if (channel >= CHANNELS) { break; }
-        let absolute0 = D_OFFSET + channel;
-        let value0 = -tmp1[absolute0];
-        let softplus0 = max(value0, 0.0) + log(1.0 + exp(-abs(value0)));
-        tmp1[absolute0] = exp(-exp(-0.5 - softplus0));
-
-        let absolute1 = LARGE_STRIDE + D_OFFSET + channel;
-        let value1 = -tmp1[absolute1];
-        let softplus1 = max(value1, 0.0) + log(1.0 + exp(-abs(value1)));
-        tmp1[absolute1] = exp(-exp(-0.5 - softplus1));
-        channel += SHARED_LANES;
-    }
-    workgroupBarrier();
-}
-
 fn shared_normalize_kv(lane: u32) {
     if (lane < SHARED_ROWS * HEADS) {
         let slot = lane / HEADS;
@@ -324,8 +259,8 @@ fn shared_normalize_kv(lane: u32) {
         let row_small_base = slot * SMALL_STRIDE;
         let row_extra_base = slot * EXTRA_STRIDE;
         let base = head * HEAD_SIZE;
-        var k_sum = 0.0;
-        var v_sum = 0.0;
+        var k_sum: Math = 0.0;
+        var v_sum: Math = 0.0;
         var index = 0u;
         loop {
             if (index >= HEAD_SIZE) { break; }
@@ -371,7 +306,7 @@ fn shared_recurrent_output(
         let row_large_base = slot * LARGE_STRIDE;
         let row_extra_base = slot * EXTRA_STRIDE;
         let base = head * HEAD_SIZE;
-        var key_readout = 0.0;
+        var key_readout: Math = 0.0;
         var index = 0u;
         loop {
             if (index >= HEAD_SIZE) { break; }
@@ -399,8 +334,39 @@ fn shared_recurrent_output(
             let head = channel / HEAD_SIZE;
             let row = channel % HEAD_SIZE;
             let vector_base = head * HEAD_SIZE;
-            var output = 0.0;
-            var column = 0u;
+            var output: Math = 0.0;
+            if (HALF_READOUT_FOUR) {
+                var partials = vec4<Math>(0.0);
+                var column4 = 0u;
+                loop {
+                    if (column4 >= HEAD_SIZE) { break; }
+                    let c = vector_base + column4;
+                    let d = row_large_base + D_OFFSET + c;
+                    let r = row_large_base + R_OFFSET + c;
+                    let k = row_small_base + c;
+                    let query4 = vec4<Math>(tmp1[d], tmp1[d + 1u], tmp1[d + 2u], tmp1[d + 3u])
+                        * vec4<Math>(tmp0[r], tmp0[r + 1u], tmp0[r + 2u], tmp0[r + 3u])
+                        - extra[row_extra_base + AUX_OFFSET + head]
+                            * vec4<Math>(norm_values[k], norm_values[k + 1u], norm_values[k + 2u], norm_values[k + 3u]);
+                    if (state_slot != INVALID_SLOT) {
+                        let offset = state_slot * entity_stride
+                            + local_layer * STATE_LAYER_STRIDE + TIME_STATE_OFFSET
+                            + head * HEAD_SIZE * HEAD_SIZE + row * HEAD_SIZE + column4;
+                        let state4 = vec4<Math>(
+                            Math(state_value(module_index, offset)),
+                            Math(state_value(module_index, offset + 1u)),
+                            Math(state_value(module_index, offset + 2u)),
+                            Math(state_value(module_index, offset + 3u)),
+                        );
+                        partials += state4 * query4;
+                    }
+                    column4 += 4u;
+                }
+                output = (partials.x + partials.y) + (partials.z + partials.w);
+            }
+            // Constant folding removes the unused loop in either policy. Keep
+            // the legacy loop text intact for the V5o shared-template adapter.
+            var column = select(0u, HEAD_SIZE, HALF_READOUT_FOUR);
             loop {
                 if (column >= HEAD_SIZE) { break; }
                 let vector_channel = vector_base + column;
@@ -416,7 +382,7 @@ fn shared_recurrent_output(
                         + head * HEAD_SIZE * HEAD_SIZE
                         + row * HEAD_SIZE
                         + column;
-                    output += f32(state_value(module_index, state_offset)) * query;
+                    output += Math(state_value(module_index, state_offset)) * query;
                 }
                 column += 1u;
             }
@@ -430,14 +396,17 @@ fn shared_recurrent_output(
     workgroupBarrier();
 }
 
+/*__HALF_HEAD_HELPERS__*/
+
 fn shared_group_norm_and_bonus(layer_info: LayerMeta, lane: u32) {
+    /*__HALF_HEAD_CALL__*/
     if (lane < SHARED_ROWS * HEADS) {
         let slot = lane / HEADS;
         let head = lane % HEADS;
         let row_large_base = slot * LARGE_STRIDE;
         let row_extra_base = slot * EXTRA_STRIDE;
         let base = head * HEAD_SIZE;
-        var sum = 0.0;
+        var sum: Math = 0.0;
         var index = 0u;
         loop {
             if (index >= HEAD_SIZE) { break; }
@@ -445,16 +414,21 @@ fn shared_group_norm_and_bonus(layer_info: LayerMeta, lane: u32) {
             index += 1u;
         }
         let mean = sum / 32.0;
-        var variance = 0.0;
+        var variance: Math = 0.0;
         index = 0u;
         loop {
             if (index >= HEAD_SIZE) { break; }
             let centered = extra[row_extra_base + OUT_OFFSET + base + index] - mean;
-            variance += centered * centered;
+            if (FULL_F16_MATH && /*__STABLE_HALF_GROUP_NORM__*/) {
+                let scaled = centered * inverseSqrt(Math(HEAD_SIZE));
+                variance += scaled * scaled;
+            } else {
+                variance += centered * centered;
+            }
             index += 1u;
         }
-        let inverse_std = inverseSqrt(variance / 32.0 + 0.00064);
-        var bonus = 0.0;
+        let inverse_std = inverseSqrt(select(variance / 32.0, variance, FULL_F16_MATH && /*__STABLE_HALF_GROUP_NORM__*/) + 0.00064);
+        var bonus: Math = 0.0;
         index = 0u;
         loop {
             if (index >= HEAD_SIZE) { break; }
@@ -462,10 +436,10 @@ fn shared_group_norm_and_bonus(layer_info: LayerMeta, lane: u32) {
             let out_index = row_extra_base + OUT_OFFSET + absolute_channel;
             extra[out_index] = (extra[out_index] - mean) * inverse_std
                 * normalization_weight(layer_info.gn_w + absolute_channel)
-                + f32(model_weights[layer_info.gn_b + absolute_channel]);
+                + Math(model_weights[layer_info.gn_b + absolute_channel]);
             bonus += bounded_product3(
                 tmp0[row_large_base + R_OFFSET + absolute_channel],
-                f32(model_weights[layer_info.bonus + absolute_channel]),
+                Math(model_weights[layer_info.bonus + absolute_channel]),
                 tmp0[row_large_base + K_OFFSET + absolute_channel],
             );
             index += 1u;
@@ -495,17 +469,6 @@ fn shared_group_norm_and_bonus(layer_info: LayerMeta, lane: u32) {
     workgroupBarrier();
 }
 
-fn shared_add_time_residual(lane: u32) {
-    var channel = lane;
-    loop {
-        if (channel >= CHANNELS) { break; }
-        x[channel] += tmp0[channel];
-        x[SMALL_STRIDE + channel] += tmp0[LARGE_STRIDE + channel];
-        channel += SHARED_LANES;
-    }
-    workgroupBarrier();
-}
-
 fn shared_channel_lerp(
     layer_info: LayerMeta,
     module_index: u32,
@@ -521,37 +484,26 @@ fn shared_channel_lerp(
         let current0 = norm_values[channel];
         var shifted0 = current0;
         if (slot0 != INVALID_SLOT) {
-            shifted0 = f32(state_value(
+            shifted0 = Math(state_value(
                 module_index,
                 slot0 * entity_stride + local_layer * STATE_LAYER_STRIDE
                     + CHANNEL_STATE_OFFSET + channel,
             ));
         }
         tmp0[channel] = current0 + (shifted0 - current0)
-            * f32(model_weights[layer_info.clerp + channel]);
+            * Math(model_weights[layer_info.clerp + channel]);
 
         let current1 = norm_values[SMALL_STRIDE + channel];
         var shifted1 = current1;
         if (slot1 != INVALID_SLOT) {
-            shifted1 = f32(state_value(
+            shifted1 = Math(state_value(
                 module_index,
                 slot1 * entity_stride + local_layer * STATE_LAYER_STRIDE
                     + CHANNEL_STATE_OFFSET + channel,
             ));
         }
         tmp0[LARGE_STRIDE + channel] = current1 + (shifted1 - current1)
-            * f32(model_weights[layer_info.clerp + channel]);
-        channel += SHARED_LANES;
-    }
-    workgroupBarrier();
-}
-
-fn shared_add_channel_residual(lane: u32) {
-    var channel = lane;
-    loop {
-        if (channel >= CHANNELS) { break; }
-        x[channel] += extra[OUT_OFFSET + channel];
-        x[SMALL_STRIDE + channel] += extra[EXTRA_STRIDE + OUT_OFFSET + channel];
+            * Math(model_weights[layer_info.clerp + channel]);
         channel += SHARED_LANES;
     }
     workgroupBarrier();
@@ -575,54 +527,35 @@ fn run_shared_layer(
         lane,
     );
 
-    shared_lerp_part(BUF_TMP0, 0u, layer_info, module_index, slot0, slot1, entity_stride, local_layer, lane);
+    shared_lerp_time(layer_info, module_index, slot0, slot1, entity_stride, local_layer, lane);
     shared_linear_tmp0(BUF_R, CHANNELS, CHANNELS, layer_info.wr, INVALID_SLOT, lane);
-    shared_lerp_part(BUF_TMP0, 1u, layer_info, module_index, slot0, slot1, entity_stride, local_layer, lane);
-    shared_linear_tmp0(BUF_K, CHANNELS, CHANNELS, layer_info.wk, INVALID_SLOT, lane);
-    shared_lerp_part(BUF_V, 2u, layer_info, module_index, slot0, slot1, entity_stride, local_layer, lane);
-    shared_lerp_part(BUF_D, 3u, layer_info, module_index, slot0, slot1, entity_stride, local_layer, lane);
-    shared_lerp_part(BUF_A, 4u, layer_info, module_index, slot0, slot1, entity_stride, local_layer, lane);
-    shared_lerp_part(BUF_G, 5u, layer_info, module_index, slot0, slot1, entity_stride, local_layer, lane);
-    shared_lerp_part(BUF_TMP0, 6u, layer_info, module_index, slot0, slot1, entity_stride, local_layer, lane);
-    shared_linear_tmp0(BUF_TMP1, CHANNELS, HEADS, layer_info.ks_w, layer_info.ks_b, lane);
-    shared_sigmoid_in_place(BUF_TMP1, HEADS, lane);
-    shared_store_scales(0u, lane);
-    shared_lerp_part(BUF_TMP0, 7u, layer_info, module_index, slot0, slot1, entity_stride, local_layer, lane);
-    shared_linear_tmp0(BUF_TMP1, CHANNELS, HEADS, layer_info.vs_w, layer_info.vs_b, lane);
-    shared_sigmoid_in_place(BUF_TMP1, HEADS, lane);
-    shared_store_scales(HEADS, lane);
+    shared_linear_tmp1(BUF_K, CHANNELS, CHANNELS, layer_info.wk, INVALID_SLOT, lane);
+    shared_linear_norm(BUF_K_SCALE_SIGMOID, CHANNELS, HEADS, layer_info.ks_w, layer_info.ks_b, lane);
+    shared_linear_out(BUF_V_SCALE_SIGMOID, CHANNELS, HEADS, layer_info.vs_w, layer_info.vs_b, lane);
 
     if (local_layer == 0u) {
         shared_linear_v(BUF_TMP0, CHANNELS, CHANNELS, layer_info.wv, INVALID_SLOT, lane);
-        shared_copy_values(BUF_TMP0, BUF_V, CHANNELS, lane);
-        shared_copy_v_to_v0(lane);
+        shared_store_v_and_v0(lane);
     } else {
         shared_linear_v(BUF_TMP0, CHANNELS, 8u, layer_info.vl_a, INVALID_SLOT, lane);
-        shared_linear_tmp0(BUF_TMP1, 8u, CHANNELS, layer_info.vl_b, layer_info.vl_bias, lane);
-        shared_sigmoid_in_place(BUF_TMP1, CHANNELS, lane);
+        shared_linear_tmp0(BUF_TMP1_SIGMOID, 8u, CHANNELS, layer_info.vl_b, layer_info.vl_bias, lane);
         shared_linear_v(BUF_OUT, CHANNELS, CHANNELS, layer_info.wv, INVALID_SLOT, lane);
         shared_combine_v(lane);
     }
 
     shared_linear_a(BUF_TMP0, CHANNELS, 16u, layer_info.al_a, INVALID_SLOT, lane);
-    shared_linear_tmp0(BUF_TMP1, 16u, CHANNELS, layer_info.al_b, layer_info.al_bias, lane);
-    shared_sigmoid_in_place(BUF_TMP1, CHANNELS, lane);
-    shared_copy_values(BUF_TMP1, BUF_A, CHANNELS, lane);
+    shared_linear_tmp0(BUF_A_SIGMOID, 16u, CHANNELS, layer_info.al_b, layer_info.al_bias, lane);
 
-    shared_linear_g(BUF_TMP0, CHANNELS, 16u, layer_info.gl_a, INVALID_SLOT, lane);
-    shared_sigmoid_in_place(BUF_TMP0, 16u, lane);
+    shared_linear_g(BUF_TMP0_SIGMOID, CHANNELS, 16u, layer_info.gl_a, INVALID_SLOT, lane);
     shared_linear_tmp0(BUF_G, 16u, CHANNELS, layer_info.gl_b, INVALID_SLOT, lane);
 
-    shared_linear_d(BUF_TMP0, CHANNELS, 16u, layer_info.dl_a, INVALID_SLOT, lane);
-    shared_tanh_in_place(BUF_TMP0, 16u, lane);
-    shared_linear_tmp0(BUF_D, 16u, CHANNELS, layer_info.dl_b, layer_info.dl_bias, lane);
-    shared_finish_decay(lane);
+    shared_linear_d(BUF_TMP0_TANH, CHANNELS, 16u, layer_info.dl_a, INVALID_SLOT, lane);
+    shared_linear_tmp0(BUF_D_DECAY, 16u, CHANNELS, layer_info.dl_b, layer_info.dl_bias, lane);
 
     shared_normalize_kv(lane);
     shared_recurrent_output(module_index, slot0, slot1, entity_stride, local_layer, lane);
     shared_group_norm_and_bonus(layer_info, lane);
-    shared_linear_out(BUF_TMP0, CHANNELS, CHANNELS, layer_info.wo, INVALID_SLOT, lane);
-    shared_add_time_residual(lane);
+    shared_linear_out(BUF_X_RESIDUAL, CHANNELS, CHANNELS, layer_info.wo, INVALID_SLOT, lane);
 
     shared_layer_norm(
         BUF_X,
@@ -633,34 +566,32 @@ fn run_shared_layer(
         lane,
     );
     shared_channel_lerp(layer_info, module_index, slot0, slot1, entity_stride, local_layer, lane);
-    shared_linear_tmp0(BUF_TMP1, CHANNELS, layer_info.channel_dim, layer_info.cwk, INVALID_SLOT, lane);
-    shared_relu_in_place(BUF_TMP1, layer_info.channel_dim, true, lane);
-    shared_linear_tmp1(BUF_OUT, layer_info.channel_dim, CHANNELS, layer_info.cwv, INVALID_SLOT, lane);
-    shared_add_channel_residual(lane);
+    shared_linear_tmp0(BUF_TMP1_RELU_SQUARED, CHANNELS, layer_info.channel_dim, layer_info.cwk, INVALID_SLOT, lane);
+    shared_linear_tmp1(BUF_X_RESIDUAL, layer_info.channel_dim, CHANNELS, layer_info.cwv, INVALID_SLOT, lane);
 }
 
 @compute @workgroup_size(128)
 fn predict_shared_rows(
     @builtin(workgroup_id) workgroup: vec3<u32>,
     @builtin(local_invocation_id) local: vec3<u32>,
+    /*__HALF_HEAD_ARGUMENTS__*/
 ) {
     let lane = local.x;
+    /*__HALF_HEAD_INDEX__*/
     let row0 = workgroup.x * SHARED_ROWS;
     let row1 = row0 + 1u;
     var index = lane;
     loop {
         if (index >= 92u) { break; }
-        x[index] = f32(feature_rows[row0 * 92u + index]);
-        x[SMALL_STRIDE + index] = f32(feature_rows[row1 * 92u + index]);
+        x[index] = Math(feature_rows[row0 * 92u + index]);
+        x[SMALL_STRIDE + index] = Math(feature_rows[row1 * 92u + index]);
         index += SHARED_LANES;
     }
     workgroupBarrier();
 
-    shared_linear_x(BUF_TMP0, 92u, 512u, /*__FEATURES_INPUT_W__*/u, /*__FEATURES_INPUT_B__*/u, lane);
-    shared_silu_in_place(BUF_TMP0, 512u, lane);
+    shared_linear_x(BUF_TMP0_SILU, 92u, 512u, /*__FEATURES_INPUT_W__*/u, /*__FEATURES_INPUT_B__*/u, lane);
     shared_layer_norm(BUF_TMP0, BUF_TMP1, 512u, /*__FEATURES_NORM_W__*/u, /*__FEATURES_NORM_B__*/u, lane);
-    shared_linear_tmp1(BUF_X, 512u, CHANNELS, /*__FEATURES_OUTPUT_W__*/u, /*__FEATURES_OUTPUT_B__*/u, lane);
-    shared_silu_in_place(BUF_X, CHANNELS, lane);
+    shared_linear_tmp1(BUF_X_SILU, 512u, CHANNELS, /*__FEATURES_OUTPUT_W__*/u, /*__FEATURES_OUTPUT_B__*/u, lane);
 
     let row0_slot0 = query_slots[row0 * 5u];
     let row0_slot1 = query_slots[row0 * 5u + 1u];
@@ -677,9 +608,6 @@ fn predict_shared_rows(
     loop {
         if (layer_index >= 16u) { break; }
         let layer_info = model_metadata.layers[layer_index];
-        if (layer_info.local_layer == 0u) {
-            shared_clear_v0(lane);
-        }
         var state_slot0 = row0_slot4;
         var state_slot1 = row1_slot4;
         switch layer_info.module_index {
@@ -714,8 +642,7 @@ fn predict_shared_rows(
     }
 
     shared_layer_norm(BUF_X, BUF_NORM, CHANNELS, /*__PREHEAD_W__*/u, /*__PREHEAD_B__*/u, lane);
-    shared_linear_norm(BUF_TMP0, CHANNELS, 512u, /*__HEAD_P_W__*/u, /*__HEAD_P_B__*/u, lane);
-    shared_relu_in_place(BUF_TMP0, 512u, false, lane);
+    shared_linear_norm(BUF_TMP0_RELU, CHANNELS, 512u, /*__HEAD_P_W__*/u, /*__HEAD_P_B__*/u, lane);
     shared_linear_tmp0(BUF_TMP1, 512u, 4u, /*__P_LINEAR_W__*/u, /*__P_LINEAR_B__*/u, lane);
     if (lane == 0u) {
         var slot = 0u;
@@ -730,7 +657,7 @@ fn predict_shared_rows(
             let exp1 = exp(tmp1[row_large_base + 1u] - maximum);
             let exp2 = exp(tmp1[row_large_base + 2u] - maximum);
             let exp3 = exp(tmp1[row_large_base + 3u] - maximum);
-            probabilities[row0 + slot] = 1.0 - exp0 / (exp0 + exp1 + exp2 + exp3);
+            probabilities[row0 + slot] = f32(1.0 - exp0 / (exp0 + exp1 + exp2 + exp3));
             slot += 1u;
         }
     }

@@ -1,0 +1,2174 @@
+{
+  "encoded": [
+    {
+      "index": 0,
+      "name": "query_scaled_elapsed_days",
+      "row_family": "query",
+      "stored_index": 0
+    },
+    {
+      "index": 1,
+      "name": "query_scaled_sum_elapsed_days_since_first_review",
+      "row_family": "query",
+      "stored_index": 1
+    },
+    {
+      "index": 2,
+      "name": "query_scaled_exact_finish_to_start_seconds",
+      "row_family": "query",
+      "stored_index": 2
+    },
+    {
+      "index": 3,
+      "name": "query_exact_finish_to_start_seconds_sin",
+      "row_family": "query",
+      "stored_index": 3
+    },
+    {
+      "index": 4,
+      "name": "query_exact_finish_to_start_seconds_cos",
+      "row_family": "query",
+      "stored_index": 4
+    },
+    {
+      "index": 5,
+      "name": "query_scaled_exact_first_finish_to_current_start_seconds",
+      "row_family": "query",
+      "stored_index": 5
+    },
+    {
+      "index": 6,
+      "name": "query_exact_first_finish_to_current_start_seconds_sin",
+      "row_family": "query",
+      "stored_index": 6
+    },
+    {
+      "index": 7,
+      "name": "query_exact_first_finish_to_current_start_seconds_cos",
+      "row_family": "query",
+      "stored_index": 7
+    },
+    {
+      "index": 8,
+      "name": "scaled_duration",
+      "row_family": "see source",
+      "stored_index": 8
+    },
+    {
+      "index": 9,
+      "name": "rating_1",
+      "row_family": "see source",
+      "stored_index": 9
+    },
+    {
+      "index": 10,
+      "name": "rating_2",
+      "row_family": "see source",
+      "stored_index": 10
+    },
+    {
+      "index": 11,
+      "name": "rating_3",
+      "row_family": "see source",
+      "stored_index": 11
+    },
+    {
+      "index": 12,
+      "name": "rating_4",
+      "row_family": "see source",
+      "stored_index": 12
+    },
+    {
+      "index": 13,
+      "name": "note_id_is_nan",
+      "row_family": "see source",
+      "stored_index": 13
+    },
+    {
+      "index": 14,
+      "name": "deck_id_is_nan",
+      "row_family": "see source",
+      "stored_index": 14
+    },
+    {
+      "index": 15,
+      "name": "preset_id_is_nan",
+      "row_family": "see source",
+      "stored_index": 15
+    },
+    {
+      "index": 16,
+      "name": "query_day_offset_diff",
+      "row_family": "query",
+      "stored_index": 16
+    },
+    {
+      "index": 17,
+      "name": "query_day_of_week",
+      "row_family": "query",
+      "stored_index": 17
+    },
+    {
+      "index": 18,
+      "name": "diff_new_cards",
+      "row_family": "see source",
+      "stored_index": 18
+    },
+    {
+      "index": 19,
+      "name": "diff_reviews",
+      "row_family": "see source",
+      "stored_index": 19
+    },
+    {
+      "index": 20,
+      "name": "query_cum_new_cards_today",
+      "row_family": "query",
+      "stored_index": 20
+    },
+    {
+      "index": 21,
+      "name": "query_cum_reviews_today",
+      "row_family": "query",
+      "stored_index": 21
+    },
+    {
+      "index": 22,
+      "name": "is_query",
+      "row_family": "see source",
+      "stored_index": 23
+    },
+    {
+      "index": 23,
+      "name": "query_exact_card_gap_valid",
+      "row_family": "query",
+      "stored_index": 24
+    },
+    {
+      "index": 24,
+      "name": "query_exact_card_span_valid",
+      "row_family": "query",
+      "stored_index": 25
+    },
+    {
+      "index": 25,
+      "name": "scaled_query_note_gap_seconds_completed_5m",
+      "row_family": "see source",
+      "stored_index": 26
+    },
+    {
+      "index": 26,
+      "name": "scaled_query_deck_gap_seconds_completed_5m",
+      "row_family": "see source",
+      "stored_index": 27
+    },
+    {
+      "index": 27,
+      "name": "scaled_query_preset_gap_seconds_completed_5m",
+      "row_family": "see source",
+      "stored_index": 28
+    },
+    {
+      "index": 28,
+      "name": "scaled_query_user_gap_seconds_completed_5m",
+      "row_family": "see source",
+      "stored_index": 29
+    },
+    {
+      "index": 29,
+      "name": "scaled_query_activity_5_minutes_completed_5m_clock",
+      "row_family": "see source",
+      "stored_index": 30
+    },
+    {
+      "index": 30,
+      "name": "scaled_query_activity_30_minutes_completed_5m_clock",
+      "row_family": "see source",
+      "stored_index": 31
+    },
+    {
+      "index": 31,
+      "name": "scaled_query_activity_2_hours_completed_5m_clock",
+      "row_family": "see source",
+      "stored_index": 32
+    },
+    {
+      "index": 32,
+      "name": "query_anki_day_phase_completed_5m_sin",
+      "row_family": "see source",
+      "stored_index": 33
+    },
+    {
+      "index": 33,
+      "name": "query_anki_day_phase_completed_5m_cos",
+      "row_family": "see source",
+      "stored_index": 34
+    },
+    {
+      "index": 34,
+      "name": "scaled_answer_note_gap_seconds_exact",
+      "row_family": "see source",
+      "stored_index": 35
+    },
+    {
+      "index": 35,
+      "name": "scaled_answer_deck_gap_seconds_exact",
+      "row_family": "see source",
+      "stored_index": 36
+    },
+    {
+      "index": 36,
+      "name": "scaled_answer_preset_gap_seconds_exact",
+      "row_family": "see source",
+      "stored_index": 37
+    },
+    {
+      "index": 37,
+      "name": "scaled_answer_user_gap_seconds_exact",
+      "row_family": "see source",
+      "stored_index": 38
+    },
+    {
+      "index": 38,
+      "name": "scaled_answer_activity_5_minutes_exact",
+      "row_family": "see source",
+      "stored_index": 39
+    },
+    {
+      "index": 39,
+      "name": "scaled_answer_activity_30_minutes_exact",
+      "row_family": "see source",
+      "stored_index": 40
+    },
+    {
+      "index": 40,
+      "name": "scaled_answer_activity_2_hours_exact",
+      "row_family": "see source",
+      "stored_index": 41
+    },
+    {
+      "index": 41,
+      "name": "answer_anki_day_phase_exact_sin",
+      "row_family": "see source",
+      "stored_index": 42
+    },
+    {
+      "index": 42,
+      "name": "answer_anki_day_phase_exact_cos",
+      "row_family": "see source",
+      "stored_index": 43
+    },
+    {
+      "index": 43,
+      "name": "query_note_gap_valid",
+      "row_family": "query",
+      "stored_index": 44
+    },
+    {
+      "index": 44,
+      "name": "query_deck_gap_valid",
+      "row_family": "query",
+      "stored_index": 45
+    },
+    {
+      "index": 45,
+      "name": "query_preset_gap_valid",
+      "row_family": "query",
+      "stored_index": 46
+    },
+    {
+      "index": 46,
+      "name": "query_user_gap_valid",
+      "row_family": "query",
+      "stored_index": 47
+    },
+    {
+      "index": 47,
+      "name": "scaled_prestudy_delay_seconds",
+      "row_family": "see source",
+      "stored_index": 48
+    },
+    {
+      "index": 48,
+      "name": "prestudy_delay_valid",
+      "row_family": "see source",
+      "stored_index": 49
+    },
+    {
+      "index": 49,
+      "name": "duration_is_positive_whole_second",
+      "row_family": "see source",
+      "stored_index": 50
+    },
+    {
+      "index": 50,
+      "name": "preset_endpoint_match_fraction_5",
+      "row_family": "see source",
+      "stored_index": 51
+    },
+    {
+      "index": 51,
+      "name": "preset_endpoint_history_fill_5",
+      "row_family": "see source",
+      "stored_index": 52
+    },
+    {
+      "index": 52,
+      "name": "preset_endpoint_match_fraction_25",
+      "row_family": "see source",
+      "stored_index": 53
+    },
+    {
+      "index": 53,
+      "name": "preset_endpoint_history_fill_25",
+      "row_family": "see source",
+      "stored_index": 54
+    },
+    {
+      "index": 54,
+      "name": "log_prior_card_reviews",
+      "row_family": "see source",
+      "stored_index": 55
+    },
+    {
+      "index": 55,
+      "name": "previous_card_rating_1",
+      "row_family": "see source",
+      "stored_index": 57
+    },
+    {
+      "index": 56,
+      "name": "previous_card_rating_2",
+      "row_family": "see source",
+      "stored_index": 58
+    },
+    {
+      "index": 57,
+      "name": "previous_card_rating_3",
+      "row_family": "see source",
+      "stored_index": 59
+    },
+    {
+      "index": 58,
+      "name": "previous_card_rating_4",
+      "row_family": "see source",
+      "stored_index": 60
+    },
+    {
+      "index": 59,
+      "name": "log_prior_card_failures",
+      "row_family": "see source",
+      "stored_index": 61
+    },
+    {
+      "index": 60,
+      "name": "signed_log_card_outcome_streak",
+      "row_family": "see source",
+      "stored_index": 62
+    },
+    {
+      "index": 61,
+      "name": "log_sibling_reviews_since_previous_card",
+      "row_family": "see source",
+      "stored_index": 65
+    },
+    {
+      "index": 62,
+      "name": "latest_window_sibling_rating_1",
+      "row_family": "see source",
+      "stored_index": 67
+    },
+    {
+      "index": 63,
+      "name": "latest_window_sibling_rating_2",
+      "row_family": "see source",
+      "stored_index": 68
+    },
+    {
+      "index": 64,
+      "name": "latest_window_sibling_rating_3",
+      "row_family": "see source",
+      "stored_index": 69
+    },
+    {
+      "index": 65,
+      "name": "latest_window_sibling_rating_4",
+      "row_family": "see source",
+      "stored_index": 70
+    },
+    {
+      "index": 66,
+      "name": "query_coarse_failure_activity_5m",
+      "row_family": "see source",
+      "stored_index": 72
+    },
+    {
+      "index": 67,
+      "name": "query_coarse_failure_activity_30m",
+      "row_family": "see source",
+      "stored_index": 73
+    },
+    {
+      "index": 68,
+      "name": "query_coarse_failure_activity_2h",
+      "row_family": "see source",
+      "stored_index": 74
+    },
+    {
+      "index": 69,
+      "name": "query_coarse_new_card_activity_5m",
+      "row_family": "see source",
+      "stored_index": 75
+    },
+    {
+      "index": 70,
+      "name": "query_coarse_new_card_activity_30m",
+      "row_family": "see source",
+      "stored_index": 76
+    },
+    {
+      "index": 71,
+      "name": "query_coarse_new_card_activity_2h",
+      "row_family": "see source",
+      "stored_index": 77
+    },
+    {
+      "index": 72,
+      "name": "answer_exact_failure_activity_5m",
+      "row_family": "see source",
+      "stored_index": 78
+    },
+    {
+      "index": 73,
+      "name": "answer_exact_failure_activity_30m",
+      "row_family": "see source",
+      "stored_index": 79
+    },
+    {
+      "index": 74,
+      "name": "answer_exact_failure_activity_2h",
+      "row_family": "see source",
+      "stored_index": 80
+    },
+    {
+      "index": 75,
+      "name": "answer_exact_new_card_activity_5m",
+      "row_family": "see source",
+      "stored_index": 81
+    },
+    {
+      "index": 76,
+      "name": "answer_exact_new_card_activity_30m",
+      "row_family": "see source",
+      "stored_index": 82
+    },
+    {
+      "index": 77,
+      "name": "answer_exact_new_card_activity_2h",
+      "row_family": "see source",
+      "stored_index": 83
+    },
+    {
+      "index": 78,
+      "name": "answer_scaled_elapsed_days",
+      "row_family": "answer",
+      "stored_index": 0
+    },
+    {
+      "index": 79,
+      "name": "answer_scaled_sum_elapsed_days_since_first_review",
+      "row_family": "answer",
+      "stored_index": 1
+    },
+    {
+      "index": 80,
+      "name": "answer_scaled_exact_finish_to_start_seconds",
+      "row_family": "answer",
+      "stored_index": 2
+    },
+    {
+      "index": 81,
+      "name": "answer_exact_finish_to_start_seconds_sin",
+      "row_family": "answer",
+      "stored_index": 3
+    },
+    {
+      "index": 82,
+      "name": "answer_exact_finish_to_start_seconds_cos",
+      "row_family": "answer",
+      "stored_index": 4
+    },
+    {
+      "index": 83,
+      "name": "answer_scaled_exact_first_finish_to_current_start_seconds",
+      "row_family": "answer",
+      "stored_index": 5
+    },
+    {
+      "index": 84,
+      "name": "answer_exact_first_finish_to_current_start_seconds_sin",
+      "row_family": "answer",
+      "stored_index": 6
+    },
+    {
+      "index": 85,
+      "name": "answer_exact_first_finish_to_current_start_seconds_cos",
+      "row_family": "answer",
+      "stored_index": 7
+    },
+    {
+      "index": 86,
+      "name": "answer_day_offset_diff",
+      "row_family": "answer",
+      "stored_index": 16
+    },
+    {
+      "index": 87,
+      "name": "answer_day_of_week",
+      "row_family": "answer",
+      "stored_index": 17
+    },
+    {
+      "index": 88,
+      "name": "answer_cum_new_cards_today",
+      "row_family": "answer",
+      "stored_index": 20
+    },
+    {
+      "index": 89,
+      "name": "answer_cum_reviews_today",
+      "row_family": "answer",
+      "stored_index": 21
+    },
+    {
+      "index": 90,
+      "name": "answer_exact_card_gap_valid",
+      "row_family": "answer",
+      "stored_index": 24
+    },
+    {
+      "index": 91,
+      "name": "answer_exact_card_span_valid",
+      "row_family": "answer",
+      "stored_index": 25
+    },
+    {
+      "index": 92,
+      "name": "answer_note_gap_valid",
+      "row_family": "answer",
+      "stored_index": 44
+    },
+    {
+      "index": 93,
+      "name": "answer_deck_gap_valid",
+      "row_family": "answer",
+      "stored_index": 45
+    },
+    {
+      "index": 94,
+      "name": "answer_preset_gap_valid",
+      "row_family": "answer",
+      "stored_index": 46
+    },
+    {
+      "index": 95,
+      "name": "answer_user_gap_valid",
+      "row_family": "answer",
+      "stored_index": 47
+    },
+    {
+      "index": 96,
+      "name": "clear_initial_sibling_sequence",
+      "stored_index": 85
+    },
+    {
+      "index": 97,
+      "name": "sibling_count",
+      "stored_index": 86
+    },
+    {
+      "index": 98,
+      "name": "clear_initial_sibling_sequence_length",
+      "stored_index": 87
+    },
+    {
+      "index": 99,
+      "name": "last_sibling_clear_initial_sequence",
+      "stored_index": 89
+    },
+    {
+      "index": 100,
+      "name": "distinct_siblings_since_previous_card",
+      "stored_index": 90
+    },
+    {
+      "index": 101,
+      "name": "sibling_again_count_since_previous_card",
+      "stored_index": 91
+    },
+    {
+      "index": 102,
+      "name": "sibling_hard_count_since_previous_card",
+      "stored_index": 92
+    },
+    {
+      "index": 103,
+      "name": "card_recent_again_fraction",
+      "stored_index": 93
+    },
+    {
+      "index": 104,
+      "name": "card_recent_hard_fraction",
+      "stored_index": 94
+    },
+    {
+      "index": 105,
+      "name": "card_last_successful_interval",
+      "stored_index": 95
+    },
+    {
+      "index": 106,
+      "name": "card_last_successful_interval_available",
+      "stored_index": 96
+    },
+    {
+      "index": 107,
+      "name": "card_distinct_study_days",
+      "stored_index": 97
+    },
+    {
+      "index": 108,
+      "name": "card_typical_log_duration",
+      "stored_index": 98
+    },
+    {
+      "index": 109,
+      "name": "card_log_duration_trend",
+      "stored_index": 99
+    },
+    {
+      "index": 110,
+      "name": "card_pass_typical_log_duration",
+      "stored_index": 100
+    },
+    {
+      "index": 111,
+      "name": "card_pass_log_duration_trend",
+      "stored_index": 101
+    },
+    {
+      "index": 112,
+      "name": "card_pass_log_duration_dispersion",
+      "stored_index": 102
+    },
+    {
+      "index": 113,
+      "name": "card_duration_support",
+      "stored_index": 103
+    },
+    {
+      "index": 114,
+      "name": "card_pass_duration_support",
+      "stored_index": 104
+    },
+    {
+      "index": 115,
+      "name": "user_again_typical_log_duration",
+      "stored_index": 105
+    },
+    {
+      "index": 116,
+      "name": "user_pass_typical_log_duration",
+      "stored_index": 106
+    },
+    {
+      "index": 117,
+      "name": "user_again_minus_pass_log_duration",
+      "stored_index": 107
+    },
+    {
+      "index": 118,
+      "name": "user_card_pass_log_duration_minus_baseline",
+      "stored_index": 108
+    },
+    {
+      "index": 119,
+      "name": "user_zero_duration_fraction",
+      "stored_index": 109
+    },
+    {
+      "index": 120,
+      "name": "user_duration_60s_fraction",
+      "stored_index": 110
+    },
+    {
+      "index": 121,
+      "name": "user_whole_second_duration_fraction",
+      "stored_index": 111
+    },
+    {
+      "index": 122,
+      "name": "user_again_duration_support",
+      "stored_index": 112
+    },
+    {
+      "index": 123,
+      "name": "user_pass_duration_support",
+      "stored_index": 113
+    },
+    {
+      "index": 124,
+      "name": "user_recording_support",
+      "stored_index": 114
+    },
+    {
+      "index": 125,
+      "name": "user_recent_again_fraction",
+      "stored_index": 115
+    },
+    {
+      "index": 126,
+      "name": "user_recent_hard_fraction",
+      "stored_index": 116
+    },
+    {
+      "index": 127,
+      "name": "user_recent_good_fraction",
+      "stored_index": 117
+    },
+    {
+      "index": 128,
+      "name": "user_recent_easy_fraction",
+      "stored_index": 118
+    },
+    {
+      "index": 129,
+      "name": "user_recent_hard_fraction_among_passes",
+      "stored_index": 119
+    },
+    {
+      "index": 130,
+      "name": "user_rating_support",
+      "stored_index": 120
+    },
+    {
+      "index": 131,
+      "name": "user_pass_rating_support",
+      "stored_index": 121
+    },
+    {
+      "index": 132,
+      "name": "deck_again_typical_log_duration",
+      "stored_index": 122
+    },
+    {
+      "index": 133,
+      "name": "deck_pass_typical_log_duration",
+      "stored_index": 123
+    },
+    {
+      "index": 134,
+      "name": "deck_again_minus_pass_log_duration",
+      "stored_index": 124
+    },
+    {
+      "index": 135,
+      "name": "deck_card_pass_log_duration_minus_baseline",
+      "stored_index": 125
+    },
+    {
+      "index": 136,
+      "name": "deck_zero_duration_fraction",
+      "stored_index": 126
+    },
+    {
+      "index": 137,
+      "name": "deck_duration_60s_fraction",
+      "stored_index": 127
+    },
+    {
+      "index": 138,
+      "name": "deck_whole_second_duration_fraction",
+      "stored_index": 128
+    },
+    {
+      "index": 139,
+      "name": "deck_again_duration_support",
+      "stored_index": 129
+    },
+    {
+      "index": 140,
+      "name": "deck_pass_duration_support",
+      "stored_index": 130
+    },
+    {
+      "index": 141,
+      "name": "deck_recording_support",
+      "stored_index": 131
+    },
+    {
+      "index": 142,
+      "name": "deck_recent_again_fraction",
+      "stored_index": 132
+    },
+    {
+      "index": 143,
+      "name": "deck_recent_hard_fraction",
+      "stored_index": 133
+    },
+    {
+      "index": 144,
+      "name": "deck_recent_good_fraction",
+      "stored_index": 134
+    },
+    {
+      "index": 145,
+      "name": "deck_recent_easy_fraction",
+      "stored_index": 135
+    },
+    {
+      "index": 146,
+      "name": "deck_recent_hard_fraction_among_passes",
+      "stored_index": 136
+    },
+    {
+      "index": 147,
+      "name": "deck_rating_support",
+      "stored_index": 137
+    },
+    {
+      "index": 148,
+      "name": "deck_pass_rating_support",
+      "stored_index": 138
+    },
+    {
+      "index": 149,
+      "name": "query_card_reviews_today",
+      "stored_index": 139
+    },
+    {
+      "index": 150,
+      "name": "query_card_again_today",
+      "stored_index": 140
+    },
+    {
+      "index": 151,
+      "name": "query_card_hard_today",
+      "stored_index": 141
+    },
+    {
+      "index": 152,
+      "name": "query_card_time_since_last_again",
+      "stored_index": 142
+    },
+    {
+      "index": 153,
+      "name": "query_card_last_again_available",
+      "stored_index": 143
+    },
+    {
+      "index": 154,
+      "name": "answer_card_reviews_today",
+      "stored_index": 144
+    },
+    {
+      "index": 155,
+      "name": "answer_card_again_today",
+      "stored_index": 145
+    },
+    {
+      "index": 156,
+      "name": "answer_card_hard_today",
+      "stored_index": 146
+    },
+    {
+      "index": 157,
+      "name": "answer_card_time_since_last_again",
+      "stored_index": 147
+    },
+    {
+      "index": 158,
+      "name": "answer_card_last_again_available",
+      "stored_index": 148
+    },
+    {
+      "category": 0,
+      "index": 159,
+      "name": "sibling_generation_rank_category_0",
+      "stored_index": 84
+    },
+    {
+      "category": 1,
+      "index": 160,
+      "name": "sibling_generation_rank_category_1",
+      "stored_index": 84
+    },
+    {
+      "category": 2,
+      "index": 161,
+      "name": "sibling_generation_rank_category_2",
+      "stored_index": 84
+    },
+    {
+      "category": 3,
+      "index": 162,
+      "name": "sibling_generation_rank_category_3",
+      "stored_index": 84
+    },
+    {
+      "category": 4,
+      "index": 163,
+      "name": "sibling_generation_rank_category_4",
+      "stored_index": 84
+    },
+    {
+      "category": 5,
+      "index": 164,
+      "name": "sibling_generation_rank_category_5",
+      "stored_index": 84
+    },
+    {
+      "category": 6,
+      "index": 165,
+      "name": "sibling_generation_rank_category_6",
+      "stored_index": 84
+    },
+    {
+      "category": 7,
+      "index": 166,
+      "name": "sibling_generation_rank_category_7",
+      "stored_index": 84
+    },
+    {
+      "category": 8,
+      "index": 167,
+      "name": "sibling_generation_rank_category_8",
+      "stored_index": 84
+    },
+    {
+      "category": 9,
+      "index": 168,
+      "name": "sibling_generation_rank_category_9",
+      "stored_index": 84
+    },
+    {
+      "category": 0,
+      "index": 169,
+      "name": "last_sibling_generation_rank_category_0",
+      "stored_index": 88
+    },
+    {
+      "category": 1,
+      "index": 170,
+      "name": "last_sibling_generation_rank_category_1",
+      "stored_index": 88
+    },
+    {
+      "category": 2,
+      "index": 171,
+      "name": "last_sibling_generation_rank_category_2",
+      "stored_index": 88
+    },
+    {
+      "category": 3,
+      "index": 172,
+      "name": "last_sibling_generation_rank_category_3",
+      "stored_index": 88
+    },
+    {
+      "category": 4,
+      "index": 173,
+      "name": "last_sibling_generation_rank_category_4",
+      "stored_index": 88
+    },
+    {
+      "category": 5,
+      "index": 174,
+      "name": "last_sibling_generation_rank_category_5",
+      "stored_index": 88
+    },
+    {
+      "category": 6,
+      "index": 175,
+      "name": "last_sibling_generation_rank_category_6",
+      "stored_index": 88
+    },
+    {
+      "category": 7,
+      "index": 176,
+      "name": "last_sibling_generation_rank_category_7",
+      "stored_index": 88
+    },
+    {
+      "category": 8,
+      "index": 177,
+      "name": "last_sibling_generation_rank_category_8",
+      "stored_index": 88
+    },
+    {
+      "category": 9,
+      "index": 178,
+      "name": "last_sibling_generation_rank_category_9",
+      "stored_index": 88
+    },
+    {
+      "index": 179,
+      "name": "stochastic_card_id_code_0",
+      "stored_index": null
+    },
+    {
+      "index": 180,
+      "name": "stochastic_card_id_code_1",
+      "stored_index": null
+    },
+    {
+      "index": 181,
+      "name": "stochastic_card_id_code_2",
+      "stored_index": null
+    },
+    {
+      "index": 182,
+      "name": "stochastic_card_id_code_3",
+      "stored_index": null
+    },
+    {
+      "index": 183,
+      "name": "stochastic_card_id_code_4",
+      "stored_index": null
+    },
+    {
+      "index": 184,
+      "name": "stochastic_card_id_code_5",
+      "stored_index": null
+    },
+    {
+      "index": 185,
+      "name": "stochastic_card_id_code_6",
+      "stored_index": null
+    },
+    {
+      "index": 186,
+      "name": "stochastic_card_id_code_7",
+      "stored_index": null
+    },
+    {
+      "index": 187,
+      "name": "stochastic_card_id_code_8",
+      "stored_index": null
+    },
+    {
+      "index": 188,
+      "name": "stochastic_card_id_code_9",
+      "stored_index": null
+    },
+    {
+      "index": 189,
+      "name": "stochastic_card_id_code_10",
+      "stored_index": null
+    },
+    {
+      "index": 190,
+      "name": "stochastic_card_id_code_11",
+      "stored_index": null
+    },
+    {
+      "index": 191,
+      "name": "stochastic_note_id_code_0",
+      "stored_index": null
+    },
+    {
+      "index": 192,
+      "name": "stochastic_note_id_code_1",
+      "stored_index": null
+    },
+    {
+      "index": 193,
+      "name": "stochastic_note_id_code_2",
+      "stored_index": null
+    },
+    {
+      "index": 194,
+      "name": "stochastic_note_id_code_3",
+      "stored_index": null
+    },
+    {
+      "index": 195,
+      "name": "stochastic_note_id_code_4",
+      "stored_index": null
+    },
+    {
+      "index": 196,
+      "name": "stochastic_note_id_code_5",
+      "stored_index": null
+    },
+    {
+      "index": 197,
+      "name": "stochastic_note_id_code_6",
+      "stored_index": null
+    },
+    {
+      "index": 198,
+      "name": "stochastic_note_id_code_7",
+      "stored_index": null
+    },
+    {
+      "index": 199,
+      "name": "stochastic_note_id_code_8",
+      "stored_index": null
+    },
+    {
+      "index": 200,
+      "name": "stochastic_note_id_code_9",
+      "stored_index": null
+    },
+    {
+      "index": 201,
+      "name": "stochastic_note_id_code_10",
+      "stored_index": null
+    },
+    {
+      "index": 202,
+      "name": "stochastic_note_id_code_11",
+      "stored_index": null
+    },
+    {
+      "index": 203,
+      "name": "stochastic_deck_id_code_0",
+      "stored_index": null
+    },
+    {
+      "index": 204,
+      "name": "stochastic_deck_id_code_1",
+      "stored_index": null
+    },
+    {
+      "index": 205,
+      "name": "stochastic_deck_id_code_2",
+      "stored_index": null
+    },
+    {
+      "index": 206,
+      "name": "stochastic_deck_id_code_3",
+      "stored_index": null
+    },
+    {
+      "index": 207,
+      "name": "stochastic_deck_id_code_4",
+      "stored_index": null
+    },
+    {
+      "index": 208,
+      "name": "stochastic_deck_id_code_5",
+      "stored_index": null
+    },
+    {
+      "index": 209,
+      "name": "stochastic_deck_id_code_6",
+      "stored_index": null
+    },
+    {
+      "index": 210,
+      "name": "stochastic_deck_id_code_7",
+      "stored_index": null
+    },
+    {
+      "index": 211,
+      "name": "stochastic_preset_id_code_0",
+      "stored_index": null
+    },
+    {
+      "index": 212,
+      "name": "stochastic_preset_id_code_1",
+      "stored_index": null
+    },
+    {
+      "index": 213,
+      "name": "stochastic_preset_id_code_2",
+      "stored_index": null
+    },
+    {
+      "index": 214,
+      "name": "stochastic_preset_id_code_3",
+      "stored_index": null
+    },
+    {
+      "index": 215,
+      "name": "stochastic_preset_id_code_4",
+      "stored_index": null
+    },
+    {
+      "index": 216,
+      "name": "stochastic_preset_id_code_5",
+      "stored_index": null
+    },
+    {
+      "index": 217,
+      "name": "stochastic_preset_id_code_6",
+      "stored_index": null
+    },
+    {
+      "index": 218,
+      "name": "stochastic_preset_id_code_7",
+      "stored_index": null
+    },
+    {
+      "index": 219,
+      "name": "query_day_offset_period_3_sin",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 220,
+      "name": "query_day_offset_period_3_cos",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 221,
+      "name": "query_first_card_day_offset_period_3_sin",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 222,
+      "name": "query_first_card_day_offset_period_3_cos",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 223,
+      "name": "query_day_offset_period_7_sin",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 224,
+      "name": "query_day_offset_period_7_cos",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 225,
+      "name": "query_first_card_day_offset_period_7_sin",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 226,
+      "name": "query_first_card_day_offset_period_7_cos",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 227,
+      "name": "query_day_offset_period_30_sin",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 228,
+      "name": "query_day_offset_period_30_cos",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 229,
+      "name": "query_first_card_day_offset_period_30_sin",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 230,
+      "name": "query_first_card_day_offset_period_30_cos",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 231,
+      "name": "query_day_offset_period_100_sin",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 232,
+      "name": "query_day_offset_period_100_cos",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 233,
+      "name": "query_first_card_day_offset_period_100_sin",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 234,
+      "name": "query_first_card_day_offset_period_100_cos",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 235,
+      "name": "query_day_offset_period_365_sin",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 236,
+      "name": "query_day_offset_period_365_cos",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 237,
+      "name": "query_first_card_day_offset_period_365_sin",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 238,
+      "name": "query_first_card_day_offset_period_365_cos",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 239,
+      "name": "query_day_offset_period_3650_sin",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 240,
+      "name": "query_day_offset_period_3650_cos",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 241,
+      "name": "query_first_card_day_offset_period_3650_sin",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 242,
+      "name": "query_first_card_day_offset_period_3650_cos",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 243,
+      "name": "query_day_offset_period_36500_sin",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 244,
+      "name": "query_day_offset_period_36500_cos",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 245,
+      "name": "query_first_card_day_offset_period_36500_sin",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 246,
+      "name": "query_first_card_day_offset_period_36500_cos",
+      "row_family": "query",
+      "stored_index": null
+    },
+    {
+      "index": 247,
+      "name": "answer_day_offset_period_3_sin",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 248,
+      "name": "answer_day_offset_period_3_cos",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 249,
+      "name": "answer_first_card_day_offset_period_3_sin",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 250,
+      "name": "answer_first_card_day_offset_period_3_cos",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 251,
+      "name": "answer_day_offset_period_7_sin",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 252,
+      "name": "answer_day_offset_period_7_cos",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 253,
+      "name": "answer_first_card_day_offset_period_7_sin",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 254,
+      "name": "answer_first_card_day_offset_period_7_cos",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 255,
+      "name": "answer_day_offset_period_30_sin",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 256,
+      "name": "answer_day_offset_period_30_cos",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 257,
+      "name": "answer_first_card_day_offset_period_30_sin",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 258,
+      "name": "answer_first_card_day_offset_period_30_cos",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 259,
+      "name": "answer_day_offset_period_100_sin",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 260,
+      "name": "answer_day_offset_period_100_cos",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 261,
+      "name": "answer_first_card_day_offset_period_100_sin",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 262,
+      "name": "answer_first_card_day_offset_period_100_cos",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 263,
+      "name": "answer_day_offset_period_365_sin",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 264,
+      "name": "answer_day_offset_period_365_cos",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 265,
+      "name": "answer_first_card_day_offset_period_365_sin",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 266,
+      "name": "answer_first_card_day_offset_period_365_cos",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 267,
+      "name": "answer_day_offset_period_3650_sin",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 268,
+      "name": "answer_day_offset_period_3650_cos",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 269,
+      "name": "answer_first_card_day_offset_period_3650_sin",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 270,
+      "name": "answer_first_card_day_offset_period_3650_cos",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 271,
+      "name": "answer_day_offset_period_36500_sin",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 272,
+      "name": "answer_day_offset_period_36500_cos",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 273,
+      "name": "answer_first_card_day_offset_period_36500_sin",
+      "row_family": "answer",
+      "stored_index": null
+    },
+    {
+      "index": 274,
+      "name": "answer_first_card_day_offset_period_36500_cos",
+      "row_family": "answer",
+      "stored_index": null
+    }
+  ],
+  "encoding_source": "reference/python/rwkv/prepare_batch.py:encode_card_features",
+  "legacy_base_statistics": {
+    "cum_new_cards_today_mean": 2.55,
+    "cum_new_cards_today_std": 1.41,
+    "cum_reviews_today_mean": 4.59,
+    "cum_reviews_today_std": 1.3,
+    "diff_new_cards_mean": 2.945,
+    "diff_new_cards_std": 2.011,
+    "diff_reviews_mean": 4.64,
+    "diff_reviews_std": 2.59,
+    "duration_mean": 8.9,
+    "duration_std": 1.07,
+    "elapsed_days_cumulative_mean": 2.14,
+    "elapsed_days_cumulative_std": 2.25,
+    "elapsed_days_mean": 1.51,
+    "elapsed_days_std": 1.62,
+    "elapsed_seconds_cumulative_mean": 10.86,
+    "elapsed_seconds_cumulative_std": 5.8,
+    "elapsed_seconds_mean": 9.96,
+    "elapsed_seconds_std": 5.21
+  },
+  "note": "Physical names containing completed_5m are inherited names: use v5o shared clock, never five-minute rounding.",
+  "projection_source": "reference/python/rwkv/model_input_schema.py:project_stored_card_features",
+  "stored": [
+    {
+      "index": 0,
+      "name": "scaled_elapsed_days"
+    },
+    {
+      "index": 1,
+      "name": "scaled_sum_elapsed_days_since_first_review"
+    },
+    {
+      "index": 2,
+      "name": "scaled_exact_finish_to_start_seconds"
+    },
+    {
+      "index": 3,
+      "name": "exact_finish_to_start_seconds_sin"
+    },
+    {
+      "index": 4,
+      "name": "exact_finish_to_start_seconds_cos"
+    },
+    {
+      "index": 5,
+      "name": "scaled_exact_first_finish_to_current_start_seconds"
+    },
+    {
+      "index": 6,
+      "name": "exact_first_finish_to_current_start_seconds_sin"
+    },
+    {
+      "index": 7,
+      "name": "exact_first_finish_to_current_start_seconds_cos"
+    },
+    {
+      "index": 8,
+      "name": "scaled_duration"
+    },
+    {
+      "index": 9,
+      "name": "rating_1"
+    },
+    {
+      "index": 10,
+      "name": "rating_2"
+    },
+    {
+      "index": 11,
+      "name": "rating_3"
+    },
+    {
+      "index": 12,
+      "name": "rating_4"
+    },
+    {
+      "index": 13,
+      "name": "note_id_is_nan"
+    },
+    {
+      "index": 14,
+      "name": "deck_id_is_nan"
+    },
+    {
+      "index": 15,
+      "name": "preset_id_is_nan"
+    },
+    {
+      "index": 16,
+      "name": "day_offset_diff"
+    },
+    {
+      "index": 17,
+      "name": "day_of_week"
+    },
+    {
+      "index": 18,
+      "name": "diff_new_cards"
+    },
+    {
+      "index": 19,
+      "name": "diff_reviews"
+    },
+    {
+      "index": 20,
+      "name": "cum_new_cards_today"
+    },
+    {
+      "index": 21,
+      "name": "cum_reviews_today"
+    },
+    {
+      "index": 22,
+      "name": "scaled_state"
+    },
+    {
+      "index": 23,
+      "name": "is_query"
+    },
+    {
+      "index": 24,
+      "name": "exact_card_gap_valid"
+    },
+    {
+      "index": 25,
+      "name": "exact_card_span_valid"
+    },
+    {
+      "index": 26,
+      "name": "scaled_query_note_gap_seconds_completed_5m"
+    },
+    {
+      "index": 27,
+      "name": "scaled_query_deck_gap_seconds_completed_5m"
+    },
+    {
+      "index": 28,
+      "name": "scaled_query_preset_gap_seconds_completed_5m"
+    },
+    {
+      "index": 29,
+      "name": "scaled_query_user_gap_seconds_completed_5m"
+    },
+    {
+      "index": 30,
+      "name": "scaled_query_activity_5_minutes_completed_5m_clock"
+    },
+    {
+      "index": 31,
+      "name": "scaled_query_activity_30_minutes_completed_5m_clock"
+    },
+    {
+      "index": 32,
+      "name": "scaled_query_activity_2_hours_completed_5m_clock"
+    },
+    {
+      "index": 33,
+      "name": "query_anki_day_phase_completed_5m_sin"
+    },
+    {
+      "index": 34,
+      "name": "query_anki_day_phase_completed_5m_cos"
+    },
+    {
+      "index": 35,
+      "name": "scaled_answer_note_gap_seconds_exact"
+    },
+    {
+      "index": 36,
+      "name": "scaled_answer_deck_gap_seconds_exact"
+    },
+    {
+      "index": 37,
+      "name": "scaled_answer_preset_gap_seconds_exact"
+    },
+    {
+      "index": 38,
+      "name": "scaled_answer_user_gap_seconds_exact"
+    },
+    {
+      "index": 39,
+      "name": "scaled_answer_activity_5_minutes_exact"
+    },
+    {
+      "index": 40,
+      "name": "scaled_answer_activity_30_minutes_exact"
+    },
+    {
+      "index": 41,
+      "name": "scaled_answer_activity_2_hours_exact"
+    },
+    {
+      "index": 42,
+      "name": "answer_anki_day_phase_exact_sin"
+    },
+    {
+      "index": 43,
+      "name": "answer_anki_day_phase_exact_cos"
+    },
+    {
+      "index": 44,
+      "name": "note_gap_valid"
+    },
+    {
+      "index": 45,
+      "name": "deck_gap_valid"
+    },
+    {
+      "index": 46,
+      "name": "preset_gap_valid"
+    },
+    {
+      "index": 47,
+      "name": "user_gap_valid"
+    },
+    {
+      "index": 48,
+      "name": "scaled_prestudy_delay_seconds"
+    },
+    {
+      "index": 49,
+      "name": "prestudy_delay_valid"
+    },
+    {
+      "index": 50,
+      "name": "duration_is_positive_whole_second"
+    },
+    {
+      "index": 51,
+      "name": "preset_endpoint_match_fraction_5"
+    },
+    {
+      "index": 52,
+      "name": "preset_endpoint_history_fill_5"
+    },
+    {
+      "index": 53,
+      "name": "preset_endpoint_match_fraction_25"
+    },
+    {
+      "index": 54,
+      "name": "preset_endpoint_history_fill_25"
+    },
+    {
+      "index": 55,
+      "name": "log_prior_card_reviews"
+    },
+    {
+      "index": 56,
+      "name": "card_history_valid"
+    },
+    {
+      "index": 57,
+      "name": "previous_card_rating_1"
+    },
+    {
+      "index": 58,
+      "name": "previous_card_rating_2"
+    },
+    {
+      "index": 59,
+      "name": "previous_card_rating_3"
+    },
+    {
+      "index": 60,
+      "name": "previous_card_rating_4"
+    },
+    {
+      "index": 61,
+      "name": "log_prior_card_failures"
+    },
+    {
+      "index": 62,
+      "name": "signed_log_card_outcome_streak"
+    },
+    {
+      "index": 63,
+      "name": "log_prior_user_reviews"
+    },
+    {
+      "index": 64,
+      "name": "smoothed_prior_user_fail_rate"
+    },
+    {
+      "index": 65,
+      "name": "log_sibling_reviews_since_previous_card"
+    },
+    {
+      "index": 66,
+      "name": "sibling_window_valid"
+    },
+    {
+      "index": 67,
+      "name": "latest_window_sibling_rating_1"
+    },
+    {
+      "index": 68,
+      "name": "latest_window_sibling_rating_2"
+    },
+    {
+      "index": 69,
+      "name": "latest_window_sibling_rating_3"
+    },
+    {
+      "index": 70,
+      "name": "latest_window_sibling_rating_4"
+    },
+    {
+      "index": 71,
+      "name": "sibling_outcome_valid"
+    },
+    {
+      "index": 72,
+      "name": "query_coarse_failure_activity_5m"
+    },
+    {
+      "index": 73,
+      "name": "query_coarse_failure_activity_30m"
+    },
+    {
+      "index": 74,
+      "name": "query_coarse_failure_activity_2h"
+    },
+    {
+      "index": 75,
+      "name": "query_coarse_new_card_activity_5m"
+    },
+    {
+      "index": 76,
+      "name": "query_coarse_new_card_activity_30m"
+    },
+    {
+      "index": 77,
+      "name": "query_coarse_new_card_activity_2h"
+    },
+    {
+      "index": 78,
+      "name": "answer_exact_failure_activity_5m"
+    },
+    {
+      "index": 79,
+      "name": "answer_exact_failure_activity_30m"
+    },
+    {
+      "index": 80,
+      "name": "answer_exact_failure_activity_2h"
+    },
+    {
+      "index": 81,
+      "name": "answer_exact_new_card_activity_5m"
+    },
+    {
+      "index": 82,
+      "name": "answer_exact_new_card_activity_30m"
+    },
+    {
+      "index": 83,
+      "name": "answer_exact_new_card_activity_2h"
+    },
+    {
+      "index": 84,
+      "name": "sibling_generation_rank"
+    },
+    {
+      "index": 85,
+      "name": "clear_initial_sibling_sequence"
+    },
+    {
+      "index": 86,
+      "name": "sibling_count"
+    },
+    {
+      "index": 87,
+      "name": "clear_initial_sibling_sequence_length"
+    },
+    {
+      "index": 88,
+      "name": "last_sibling_generation_rank"
+    },
+    {
+      "index": 89,
+      "name": "last_sibling_clear_initial_sequence"
+    },
+    {
+      "index": 90,
+      "name": "distinct_siblings_since_previous_card"
+    },
+    {
+      "index": 91,
+      "name": "sibling_again_count_since_previous_card"
+    },
+    {
+      "index": 92,
+      "name": "sibling_hard_count_since_previous_card"
+    },
+    {
+      "index": 93,
+      "name": "card_recent_again_fraction"
+    },
+    {
+      "index": 94,
+      "name": "card_recent_hard_fraction"
+    },
+    {
+      "index": 95,
+      "name": "card_last_successful_interval"
+    },
+    {
+      "index": 96,
+      "name": "card_last_successful_interval_available"
+    },
+    {
+      "index": 97,
+      "name": "card_distinct_study_days"
+    },
+    {
+      "index": 98,
+      "name": "card_typical_log_duration"
+    },
+    {
+      "index": 99,
+      "name": "card_log_duration_trend"
+    },
+    {
+      "index": 100,
+      "name": "card_pass_typical_log_duration"
+    },
+    {
+      "index": 101,
+      "name": "card_pass_log_duration_trend"
+    },
+    {
+      "index": 102,
+      "name": "card_pass_log_duration_dispersion"
+    },
+    {
+      "index": 103,
+      "name": "card_duration_support"
+    },
+    {
+      "index": 104,
+      "name": "card_pass_duration_support"
+    },
+    {
+      "index": 105,
+      "name": "user_again_typical_log_duration"
+    },
+    {
+      "index": 106,
+      "name": "user_pass_typical_log_duration"
+    },
+    {
+      "index": 107,
+      "name": "user_again_minus_pass_log_duration"
+    },
+    {
+      "index": 108,
+      "name": "user_card_pass_log_duration_minus_baseline"
+    },
+    {
+      "index": 109,
+      "name": "user_zero_duration_fraction"
+    },
+    {
+      "index": 110,
+      "name": "user_duration_60s_fraction"
+    },
+    {
+      "index": 111,
+      "name": "user_whole_second_duration_fraction"
+    },
+    {
+      "index": 112,
+      "name": "user_again_duration_support"
+    },
+    {
+      "index": 113,
+      "name": "user_pass_duration_support"
+    },
+    {
+      "index": 114,
+      "name": "user_recording_support"
+    },
+    {
+      "index": 115,
+      "name": "user_recent_again_fraction"
+    },
+    {
+      "index": 116,
+      "name": "user_recent_hard_fraction"
+    },
+    {
+      "index": 117,
+      "name": "user_recent_good_fraction"
+    },
+    {
+      "index": 118,
+      "name": "user_recent_easy_fraction"
+    },
+    {
+      "index": 119,
+      "name": "user_recent_hard_fraction_among_passes"
+    },
+    {
+      "index": 120,
+      "name": "user_rating_support"
+    },
+    {
+      "index": 121,
+      "name": "user_pass_rating_support"
+    },
+    {
+      "index": 122,
+      "name": "deck_again_typical_log_duration"
+    },
+    {
+      "index": 123,
+      "name": "deck_pass_typical_log_duration"
+    },
+    {
+      "index": 124,
+      "name": "deck_again_minus_pass_log_duration"
+    },
+    {
+      "index": 125,
+      "name": "deck_card_pass_log_duration_minus_baseline"
+    },
+    {
+      "index": 126,
+      "name": "deck_zero_duration_fraction"
+    },
+    {
+      "index": 127,
+      "name": "deck_duration_60s_fraction"
+    },
+    {
+      "index": 128,
+      "name": "deck_whole_second_duration_fraction"
+    },
+    {
+      "index": 129,
+      "name": "deck_again_duration_support"
+    },
+    {
+      "index": 130,
+      "name": "deck_pass_duration_support"
+    },
+    {
+      "index": 131,
+      "name": "deck_recording_support"
+    },
+    {
+      "index": 132,
+      "name": "deck_recent_again_fraction"
+    },
+    {
+      "index": 133,
+      "name": "deck_recent_hard_fraction"
+    },
+    {
+      "index": 134,
+      "name": "deck_recent_good_fraction"
+    },
+    {
+      "index": 135,
+      "name": "deck_recent_easy_fraction"
+    },
+    {
+      "index": 136,
+      "name": "deck_recent_hard_fraction_among_passes"
+    },
+    {
+      "index": 137,
+      "name": "deck_rating_support"
+    },
+    {
+      "index": 138,
+      "name": "deck_pass_rating_support"
+    },
+    {
+      "index": 139,
+      "name": "query_card_reviews_today"
+    },
+    {
+      "index": 140,
+      "name": "query_card_again_today"
+    },
+    {
+      "index": 141,
+      "name": "query_card_hard_today"
+    },
+    {
+      "index": 142,
+      "name": "query_card_time_since_last_again"
+    },
+    {
+      "index": 143,
+      "name": "query_card_last_again_available"
+    },
+    {
+      "index": 144,
+      "name": "answer_card_reviews_today"
+    },
+    {
+      "index": 145,
+      "name": "answer_card_again_today"
+    },
+    {
+      "index": 146,
+      "name": "answer_card_hard_today"
+    },
+    {
+      "index": 147,
+      "name": "answer_card_time_since_last_again"
+    },
+    {
+      "index": 148,
+      "name": "answer_card_last_again_available"
+    }
+  ],
+  "stored_width": 149,
+  "width": 275
+}

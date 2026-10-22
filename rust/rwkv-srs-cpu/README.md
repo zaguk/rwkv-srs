@@ -1,44 +1,45 @@
 # rwkv-srs-cpu Rust Backend
 
-This crate is the Rust/native CPU backend for RWKV-P.
+This crate implements the native CPU and optional wgpu backend for the V1 and
+V5o model architectures. The retained V5o weights are V5o-a.
 
-Most users should access it through the Python wrapper in `src/rwkv_srs`. The
-crate is kept in this monorepo so the Python API, Torch reference backend, Rust
-backend, and parity tests can evolve together.
+Use it through the Python wrapper in `src/rwkv_srs`; this is not a standalone
+public Rust API. The public source tree contains the Rust runtime and Python
+facade, but not the private repository's frozen Torch reference implementation.
 
-The future Anki addon release process will build this backend for each target
-platform and bundle the resulting native extension into platform-specific
-`.ankiaddon` assets.
+Generic wheels and source distributions contain no trained models. Repository
+models may be deliberately packaged by downstream applications.
 
 ## Commands
 
 ```bash
-cd rust/rwkv-srs-cpu && cargo test
-cd rust/rwkv-srs-cpu && cargo build --profile release-development
+cargo test --locked --manifest-path rust/rwkv-srs-cpu/Cargo.toml
 ```
 
-From the repository root, build the Python extension:
+From the repository root, build a portable wheel and extracted Python extension:
 
 ```bash
-scripts/build_rust_release_extension.sh
+python scripts/build_local_artifact.py release --artifact both
 ```
 
-That script defaults to the `release-development` profile for iteration. To
-build an optimized local extension for the current CPU:
+To optimize for the local CPU instead (do not distribute this build to
+different CPUs):
 
 ```bash
-scripts/build_rust_local_extension.sh
+python scripts/build_local_artifact.py native --artifact both
 ```
 
-Build the distributable PyO3 `abi3` wheel:
+Validate the installed wheel, rebuilt source distribution, and native suite:
 
 ```bash
-scripts/build_rust_ci_wheel.sh
+python scripts/validate_public_release.py
 ```
 
 The wheel should be tagged `cp39-abi3`. The chosen native limited API minimum
-is `abi3-py39`; see `docs/RUST_ABI3_BUILD.md` and
-`docs/RUST_BUILD_PROFILES.md` for details.
+is `abi3-py39`, while the Python facade requires Python 3.11 or newer. See the
+[root build instructions](../../README.md#build-and-test) and
+[public release guide](../../docs/PUBLIC_RELEASE.md) for prerequisites,
+supported targets, and artifact validation.
 
 The generated `target/` directory and copied native extension are build outputs
 and should not be committed.

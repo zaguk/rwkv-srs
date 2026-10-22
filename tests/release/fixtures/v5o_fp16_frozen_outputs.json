@@ -1,0 +1,219 @@
+{
+  "absolute_probability_tolerance": 2e-05,
+  "answers": [
+    {
+      "card_creation_ms": 1699999990000,
+      "card_id": 0,
+      "deck_id": 20,
+      "duration_ms": 1000,
+      "is_original_first_review": true,
+      "note_id": 10,
+      "preset_id": 30,
+      "rating": 3,
+      "review_finish_ms": 1700000011000,
+      "review_id": 1,
+      "review_start_ms": 1700000010000,
+      "rollover_phase_ms": 80004000,
+      "source_ordinal": 103
+    },
+    {
+      "card_creation_ms": 1699999990000,
+      "card_id": 0,
+      "deck_id": 20,
+      "duration_ms": 1000,
+      "is_original_first_review": false,
+      "note_id": 10,
+      "preset_id": 30,
+      "rating": 1,
+      "review_finish_ms": 1700000023000,
+      "review_id": 2,
+      "review_start_ms": 1700000022000,
+      "rollover_phase_ms": 80004000,
+      "source_ordinal": 109
+    },
+    {
+      "card_creation_ms": 1699999990000,
+      "card_id": 0,
+      "deck_id": 20,
+      "duration_ms": 1000,
+      "is_original_first_review": false,
+      "note_id": 10,
+      "preset_id": 30,
+      "rating": 3,
+      "review_finish_ms": 1700000329999,
+      "review_id": 3,
+      "review_start_ms": 1700000328999,
+      "rollover_phase_ms": 80004000,
+      "source_ordinal": 121
+    },
+    {
+      "card_creation_ms": 1699999990000,
+      "card_id": 0,
+      "deck_id": 20,
+      "duration_ms": 0,
+      "is_original_first_review": false,
+      "note_id": 10,
+      "preset_id": 30,
+      "rating": 4,
+      "review_finish_ms": 1700000991000,
+      "review_id": 4,
+      "review_start_ms": 1700000991000,
+      "rollover_phase_ms": 80004000,
+      "source_ordinal": 130
+    },
+    {
+      "card_creation_ms": 1699999990000,
+      "card_id": 0,
+      "deck_id": 20,
+      "duration_ms": 1000,
+      "is_original_first_review": false,
+      "note_id": 10,
+      "preset_id": 30,
+      "rating": 1,
+      "review_finish_ms": 1700000991500,
+      "review_id": 5,
+      "review_start_ms": 1700000990500,
+      "rollover_phase_ms": 80004000,
+      "source_ordinal": 136
+    },
+    {
+      "card_creation_ms": 1699999990000,
+      "card_id": 0,
+      "deck_id": 20,
+      "duration_ms": 1000,
+      "is_original_first_review": false,
+      "note_id": 10,
+      "preset_id": 30,
+      "rating": 3,
+      "review_finish_ms": 1700174395001,
+      "review_id": 6,
+      "review_start_ms": 1700174394001,
+      "rollover_phase_ms": 80004000,
+      "source_ordinal": 145
+    },
+    {
+      "card_creation_ms": 1699999990000,
+      "card_id": 0,
+      "deck_id": 20,
+      "duration_ms": 2000,
+      "is_original_first_review": false,
+      "note_id": 10,
+      "preset_id": 30,
+      "rating": 2,
+      "review_finish_ms": 1700174414901,
+      "review_id": 7,
+      "review_start_ms": 1700174412901,
+      "rollover_phase_ms": 80004000,
+      "source_ordinal": 157
+    },
+    {
+      "card_creation_ms": 1699999990000,
+      "card_id": 0,
+      "deck_id": 20,
+      "duration_ms": 1000,
+      "is_original_first_review": false,
+      "note_id": 10,
+      "preset_id": 30,
+      "rating": 4,
+      "review_finish_ms": 1700174420901,
+      "review_id": 8,
+      "review_start_ms": 1700174419901,
+      "rollover_phase_ms": 80004000,
+      "source_ordinal": 163
+    }
+  ],
+  "format": "rwkv_v5o_public_causal_reference_v1",
+  "model_sha256": "cbd926611b31642e4041421b8cc3b8d800f0bcf5c28db39d4a852f0488d35a9d",
+  "process_pass_probabilities": [
+    null,
+    0.9133391380310059,
+    0.396312415599823,
+    0.8408365249633789,
+    0.8868924379348755,
+    0.7972143292427063,
+    0.9132041335105896,
+    0.8114138841629028
+  ],
+  "provenance": {
+    "calendar_protocol": "zero baselines; separate query/answer calendar blocks",
+    "contains_real_review_data": false,
+    "first_review": "answer only; no extrapolated cold prediction",
+    "identity_protocol": "one card/note/deck/preset; causal first-encounter MT19937",
+    "reference_driver_sha256": "351701457ab0efb7c829958944de7b16b34ec5b377dcf2271a87c988c3d2321a",
+    "rust_used_to_generate_expected_values": false,
+    "source_fixture_sha256": "3d65277ffb17bce1eef427c94dffaad9f5a9b9d9af1d90482ee32dd0518db9a7",
+    "source_generator_sha256": "b05f0fd4b339fdcbf882165c021a06f881393c0397ae3bdface057bca6f054f9",
+    "state_storage_protocol": "After each answer, round card/note time shift, WKV and channel shift through Torch float16 back to float32; calculations and compact memory remain FP32",
+    "storage_wrapper_sha256": "decf03e18f689c3a47931417c21e50c21f9e5aa3ca395803eb4ca4fd7c8e71b0",
+    "temporal_statistics_sha256": "84b42b1dbf4cb39fc2d63116912a590f41e3feac6c18865d2c64b5597e43ba8e",
+    "tolerance_scope": "Independent per-answer FP16 storage trajectories; FP32 reference and same-state arithmetic bounds are unchanged",
+    "training_variant": "v5o-a"
+  },
+  "query_checks": [
+    {
+      "answers_consumed": 1,
+      "pass_probability": 0.9133391380310059,
+      "query": {
+        "card_id": 0,
+        "rollover_phase_ms": 80004000,
+        "target_timestamp_ms": 1700000022000
+      }
+    },
+    {
+      "answers_consumed": 2,
+      "pass_probability": 0.396312415599823,
+      "query": {
+        "card_id": 0,
+        "rollover_phase_ms": 80004000,
+        "target_timestamp_ms": 1700000328999
+      }
+    },
+    {
+      "answers_consumed": 3,
+      "pass_probability": 0.8408365249633789,
+      "query": {
+        "card_id": 0,
+        "rollover_phase_ms": 80004000,
+        "target_timestamp_ms": 1700000991000
+      }
+    },
+    {
+      "answers_consumed": 4,
+      "pass_probability": 0.8868924379348755,
+      "query": {
+        "card_id": 0,
+        "rollover_phase_ms": 80004000,
+        "target_timestamp_ms": 1700000990500
+      }
+    },
+    {
+      "answers_consumed": 5,
+      "pass_probability": 0.7972143292427063,
+      "query": {
+        "card_id": 0,
+        "rollover_phase_ms": 80004000,
+        "target_timestamp_ms": 1700174394001
+      }
+    },
+    {
+      "answers_consumed": 6,
+      "pass_probability": 0.9132041335105896,
+      "query": {
+        "card_id": 0,
+        "rollover_phase_ms": 80004000,
+        "target_timestamp_ms": 1700174412901
+      }
+    },
+    {
+      "answers_consumed": 7,
+      "pass_probability": 0.8114138841629028,
+      "query": {
+        "card_id": 0,
+        "rollover_phase_ms": 80004000,
+        "target_timestamp_ms": 1700174419901
+      }
+    }
+  ],
+  "seed": 12345,
+  "state_precision": "fp16"
+}

@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::{cell::Cell, sync::OnceLock};
 
 pub(crate) const CPU_PROFILE_ENV_VAR: &str = "RWKV_SRS_CPU_PROFILE";
 pub(crate) const SIMD_BACKEND_ENV_VAR: &str = "RWKV_SRS_SIMD_BACKEND";
@@ -202,6 +202,21 @@ struct LightningConfig {
 }
 
 static CPU_CONFIG: OnceLock<CpuRuntimeConfig> = OnceLock::new();
+static ORACLE_CPU_CONFIG: OnceLock<CpuRuntimeConfig> = OnceLock::new();
+
+thread_local! {
+    static FORCE_ORACLE_CPU_CONFIG: Cell<bool> = const { Cell::new(false) };
+}
+
+struct OracleCpuConfigGuard {
+    previous: bool,
+}
+
+impl Drop for OracleCpuConfigGuard {
+    fn drop(&mut self) {
+        FORCE_ORACLE_CPU_CONFIG.with(|enabled| enabled.set(self.previous));
+    }
+}
 
 impl CpuRuntimeConfig {
     fn from_env() -> Self {
@@ -751,7 +766,25 @@ fn finite_f32_at_least(
 }
 
 fn cpu_config() -> &'static CpuRuntimeConfig {
-    CPU_CONFIG.get_or_init(CpuRuntimeConfig::from_env)
+    if FORCE_ORACLE_CPU_CONFIG.with(Cell::get) {
+        ORACLE_CPU_CONFIG.get_or_init(|| CpuRuntimeConfig::from_profile(CpuProfile::Oracle))
+    } else {
+        CPU_CONFIG.get_or_init(CpuRuntimeConfig::from_env)
+    }
+}
+
+/// Run one readable Oracle operation independently of the process-wide V1
+/// CPU-profile claim.
+///
+/// binary-model selects its execution mode per runtime and may coexist with a V1 Fast
+/// runtime. Its scalar Oracle can share V1's learned-forward implementation,
+/// but must not inherit V1 Fast kernels or approximations merely because V1
+/// initialized first. The override is thread-local and panic-safe; the scalar
+/// forward performs no cross-thread work.
+pub(crate) fn with_oracle_cpu_config<T>(f: impl FnOnce() -> T) -> T {
+    let previous = FORCE_ORACLE_CPU_CONFIG.with(|enabled| enabled.replace(true));
+    let _guard = OracleCpuConfigGuard { previous };
+    f()
 }
 
 pub(crate) fn claim_cpu_profile(value: &str) -> Result<(), String> {
@@ -1173,6 +1206,19 @@ mod tests {
         assert!(!config.bulk.lane_parallel);
         assert!(config.lightning.parallel_batches);
         assert!(config.lightning.modulewise_state_pack);
+    }
+
+    #[test]
+    fn scoped_oracle_config_is_nested_and_restores_the_calling_thread() {
+        let before = FORCE_ORACLE_CPU_CONFIG.with(Cell::get);
+        with_oracle_cpu_config(|| {
+            assert_eq!(cpu_config().profile, CpuProfile::Oracle);
+            with_oracle_cpu_config(|| {
+                assert_eq!(cpu_config().profile, CpuProfile::Oracle);
+            });
+            assert!(FORCE_ORACLE_CPU_CONFIG.with(Cell::get));
+        });
+        assert_eq!(FORCE_ORACLE_CPU_CONFIG.with(Cell::get), before);
     }
 
     #[test]

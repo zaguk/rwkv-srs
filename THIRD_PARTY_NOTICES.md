@@ -23,7 +23,7 @@ This inventory was generated from `rust/rwkv-srs-cpu/Cargo.lock`. It covers the
 complete locked graph, including target-specific dependencies for supported
 Linux, macOS, and Windows builds; an individual wheel can contain a subset.
 
-- Cargo.lock SHA-256: `a83481c02cc3c8d6518955edb2d6f67bf6e31a7e7a83de3b8aa2bbde88842996`
+- Cargo.lock SHA-256: `31bda2cc74131bc611fb4554e5fe56694e5ec2e7542a8e4838bd7b218d11a1f3`
 - Third-party packages: 183
 - Unique bundled license/notice texts: 109
 
@@ -241,5 +241,6 @@ other locked packages are retained in the license archive where applicable.
 
 `THIRD_PARTY_LICENSES.txt` contains every unique root-level license and notice
 file shipped in the locked crates.io source archives and explicitly patched
-vendored sources. Exact duplicate texts are stored once and mapped back to
+vendored sources.
+Exact duplicate texts are stored once and mapped back to
 every package member that supplied them.

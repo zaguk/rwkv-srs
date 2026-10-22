@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use candle_core::{DType, Device, Tensor};
 use safetensors::{Dtype as SafeDType, SafeTensors};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub(crate) const D_MODEL: usize = 128;
@@ -15,6 +16,87 @@ pub(crate) const HEAD_DIM: usize = 4 * D_MODEL;
 pub(crate) const NUM_CURVES: usize = 128;
 pub(crate) const NUM_POINTS: usize = 128;
 const EXPECTED_PARAMETER_COUNT: usize = 2_762_884;
+
+pub const V1_MODEL_FORMAT: &str = "srs_rwkv_curve_and_rating_v1";
+pub const V1_MODEL_INPUT_SCHEMA: &str = "v1_scheduler_context_92_v1";
+pub const V1_FEATURE_STATE_SCHEMA: &str = "v1_deterministic_feature_state_v1";
+pub const V1_OUTPUT_SCHEMA: &str = "v1_curve_ahead_rating_probability_v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelVersion {
+    V1,
+
+    V5o,
+}
+
+impl ModelVersion {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V1 => "v1",
+
+            Self::V5o => "v5o",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "v1" => Some(Self::V1),
+            "v5o" => Some(Self::V5o),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ModelVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelOutputKind {
+    RetrievabilityCurveAndRatingProbabilities,
+    ImmediatePassProbability,
+}
+
+impl ModelOutputKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RetrievabilityCurveAndRatingProbabilities => {
+                "retrievability_curve_and_rating_probabilities"
+            }
+            Self::ImmediatePassProbability => "immediate_pass_probability",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelCapabilities {
+    pub feature_width: usize,
+    pub supports_curves: bool,
+    pub output_kind: ModelOutputKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelArtifactIdentity {
+    pub model_version: ModelVersion,
+    pub model_format: String,
+    pub model_input_schema: String,
+    pub feature_state_schema: String,
+    pub output_schema: String,
+    pub artifact_sha256: String,
+    pub source_checkpoint_sha256: Option<String>,
+    pub source_weights_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelArtifactInfo {
+    pub identity: ModelArtifactIdentity,
+    pub capabilities: ModelCapabilities,
+    pub tensor_count: usize,
+    pub parameter_count: usize,
+    pub artifact_size_bytes: u64,
+}
 
 pub(crate) const MODULE_CONFIGS: [ModuleConfig; 5] = [
     ModuleConfig {
@@ -89,11 +171,35 @@ impl WeightValidationReport {
 pub struct LoadedWeights {
     pub tensors: BTreeMap<String, Tensor>,
     pub validation: WeightValidationReport,
+    pub artifact: ModelArtifactInfo,
 }
 
 impl LoadedWeights {
     pub fn tensor_count(&self) -> usize {
         self.tensors.len()
+    }
+}
+
+/// An immutable handoff from the artifact loader to a typed model owner.
+///
+/// Only this module can construct the wrapper, after schema/dtype and finite
+/// validation of the same bytes used to create its tensors and identity. The
+/// public `LoadedWeights` remains mutable for its existing callers, so it must
+/// not be accepted as evidence that a later tensor set is still validated.
+#[derive(Debug)]
+pub(crate) struct ValidatedLoadedWeights {
+    loaded: LoadedWeights,
+}
+
+impl ValidatedLoadedWeights {
+    pub(crate) fn artifact(&self) -> &ModelArtifactInfo {
+        &self.loaded.artifact
+    }
+
+    /// Consume the validated handoff. Exposing the mutable tensor map erases
+    /// the provenance; there is intentionally no inverse public constructor.
+    pub(crate) fn into_loaded_weights(self) -> LoadedWeights {
+        self.loaded
     }
 }
 
@@ -111,8 +217,19 @@ pub enum WeightLoadError {
         #[source]
         source: safetensors::SafeTensorError,
     },
+    #[error("invalid model artifact metadata for {path}: {message}")]
+    ArtifactMetadata { path: PathBuf, message: String },
+    #[error("model tensor {tensor} in {path} contains a non-finite parameter")]
+    NonFiniteTensor { path: PathBuf, tensor: String },
     #[error("{0}")]
     Validation(Box<WeightValidationError>),
+    #[error(
+        "model artifact {path} is recognized as {model_version}, but that model version is not accepted by this loader"
+    )]
+    RecognizedButUnsupported {
+        path: PathBuf,
+        model_version: ModelVersion,
+    },
     #[error("failed to load safetensors checkpoint {path} through Candle: {source}")]
     CandleLoad {
         path: PathBuf,
@@ -206,6 +323,39 @@ pub fn expected_weight_specs() -> BTreeMap<String, TensorSpec> {
     specs
 }
 
+pub fn expected_binary_backbone_specs(feature_width: usize) -> BTreeMap<String, TensorSpec> {
+    let mut specs = BTreeMap::new();
+
+    add_linear(
+        &mut specs,
+        "features2card.0",
+        FEATURES_FC_DIM,
+        feature_width,
+        true,
+    );
+    add_layer_norm(&mut specs, "features2card.2", FEATURES_FC_DIM);
+    add_linear(
+        &mut specs,
+        "features2card.3",
+        D_MODEL,
+        FEATURES_FC_DIM,
+        true,
+    );
+
+    for (module_index, config) in MODULE_CONFIGS.iter().enumerate() {
+        for layer_index in 0..config.n_layers {
+            add_rwkv_block(&mut specs, module_index, layer_index, *config);
+        }
+    }
+
+    add_layer_norm(&mut specs, "prehead_norm", D_MODEL);
+    add_linear(&mut specs, "head_p.0", HEAD_DIM, D_MODEL, true);
+    add_linear(&mut specs, "pass_linear", 1, HEAD_DIM, true);
+
+    debug_assert_eq!(specs.len(), 492);
+    specs
+}
+
 pub fn expected_parameter_count() -> usize {
     EXPECTED_PARAMETER_COUNT
 }
@@ -244,30 +394,84 @@ pub fn validate_safetensors_file<P: AsRef<Path>>(
         })
         .collect::<BTreeMap<_, _>>();
 
-    Ok(validate_loaded_meta(
-        path,
-        &expected_weight_specs(),
-        &loaded,
-    ))
+    let validation = validate_loaded_meta(path, &expected_weight_specs(), &loaded);
+    if validation.ok() {
+        validate_finite_model_parameters(path, &safetensors)?;
+    }
+    Ok(validation)
+}
+
+/// Inspect and validate a runtime model artifact without constructing model
+/// tensors or executing either model implementation.
+///
+/// Legacy V1 artifacts are identified only by their complete 504-tensor
+/// schema. binary-model artifacts must carry the complete authoritative identity
+/// metadata in addition to matching the complete 492-tensor schema. This
+/// intentionally never guesses a model version from a filename or a single
+/// dimension.
+pub fn inspect_model_artifact<P: AsRef<Path>>(
+    path: P,
+) -> Result<ModelArtifactInfo, WeightLoadError> {
+    let path = path.as_ref();
+    let (_, artifact) = read_and_inspect_model_artifact(path)?;
+    Ok(artifact)
+}
+
+fn read_and_inspect_model_artifact(
+    path: &Path,
+) -> Result<(Vec<u8>, ModelArtifactInfo), WeightLoadError> {
+    let data = fs::read(path).map_err(|source| WeightLoadError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let artifact = inspect_model_artifact_bytes(path, &data)?;
+    Ok((data, artifact))
 }
 
 pub fn load_rwkv_srs_weights<P: AsRef<Path>>(path: P) -> Result<LoadedWeights, WeightLoadError> {
-    let path = path.as_ref();
-    let validation = validate_safetensors_file(path)?;
-    if !validation.ok() {
-        return Err(WeightLoadError::Validation(Box::new(
-            WeightValidationError { report: validation },
-        )));
+    load_rwkv_srs_weights_with_expected_version(path.as_ref(), Some(ModelVersion::V1))
+        .map(ValidatedLoadedWeights::into_loaded_weights)
+}
+
+/// Load either supported artifact schema after resolving authoritative model
+/// metadata from the same byte buffer used to construct Candle tensors.
+pub(crate) fn load_any_rwkv_srs_weights<P: AsRef<Path>>(
+    path: P,
+) -> Result<ValidatedLoadedWeights, WeightLoadError> {
+    load_rwkv_srs_weights_with_expected_version(path.as_ref(), None)
+}
+
+fn load_rwkv_srs_weights_with_expected_version(
+    path: &Path,
+    expected_version: Option<ModelVersion>,
+) -> Result<ValidatedLoadedWeights, WeightLoadError> {
+    // Keep validation, identity hashing, and Candle tensor construction tied to
+    // one immutable byte buffer. Reopening the path here would allow a
+    // concurrently replaced file to produce weights that do not match the
+    // identity stored on the runtime and in its checkpoints.
+    let (data, artifact) = read_and_inspect_model_artifact(path)?;
+    if let Some(expected_version) = expected_version {
+        if artifact.identity.model_version != expected_version {
+            return Err(WeightLoadError::RecognizedButUnsupported {
+                path: path.to_path_buf(),
+                model_version: artifact.identity.model_version,
+            });
+        }
     }
 
-    let loaded = candle_core::safetensors::load(path, &Device::Cpu).map_err(|source| {
+    let loaded = candle_core::safetensors::load_buffer(&data, &Device::Cpu).map_err(|source| {
         WeightLoadError::CandleLoad {
             path: path.to_path_buf(),
             source,
         }
     })?;
     let tensors = loaded.into_iter().collect::<BTreeMap<_, _>>();
-    let loaded_validation = validate_loaded_tensors(path, &expected_weight_specs(), &tensors);
+    let expected_specs = match artifact.identity.model_version {
+        ModelVersion::V1 => expected_weight_specs(),
+
+        ModelVersion::V5o => crate::v5o::weights::expected_specs(),
+    };
+    let loaded_validation = validate_loaded_tensors(path, &expected_specs, &tensors);
     if !loaded_validation.ok() {
         return Err(WeightLoadError::Validation(Box::new(
             WeightValidationError {
@@ -275,10 +479,14 @@ pub fn load_rwkv_srs_weights<P: AsRef<Path>>(path: P) -> Result<LoadedWeights, W
             },
         )));
     }
+    let validation = loaded_validation;
 
-    Ok(LoadedWeights {
-        tensors,
-        validation,
+    Ok(ValidatedLoadedWeights {
+        loaded: LoadedWeights {
+            tensors,
+            validation,
+            artifact,
+        },
     })
 }
 
@@ -299,6 +507,318 @@ impl ModuleConfig {
 struct LoadedTensorMeta {
     shape: Vec<usize>,
     dtype: String,
+}
+
+fn inspect_model_artifact_bytes(
+    path: &Path,
+    data: &[u8],
+) -> Result<ModelArtifactInfo, WeightLoadError> {
+    let safetensors = SafeTensors::deserialize(data).map_err(|source| WeightLoadError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let metadata = read_safetensors_metadata(path, data)?;
+    let model_version = resolve_model_version(path, &metadata)?;
+    let (expected, identity_fields, capabilities, source_checkpoint_sha256) = match model_version {
+        ModelVersion::V1 => {
+            validate_v1_metadata(path, &metadata)?;
+            (
+                expected_weight_specs(),
+                (
+                    V1_MODEL_FORMAT,
+                    V1_MODEL_INPUT_SCHEMA,
+                    V1_FEATURE_STATE_SCHEMA,
+                    V1_OUTPUT_SCHEMA,
+                ),
+                ModelCapabilities {
+                    feature_width: CARD_FEATURES_DIM,
+                    supports_curves: true,
+                    output_kind: ModelOutputKind::RetrievabilityCurveAndRatingProbabilities,
+                },
+                optional_sha256(path, &metadata, "checkpoint_sha256")?,
+            )
+        }
+
+        ModelVersion::V5o => {
+            use crate::v5o::weights as v5o;
+            for (key, value) in [
+                ("model_format", v5o::MODEL_FORMAT),
+                ("model_input_schema", v5o::INPUT_SCHEMA),
+            ] {
+                validate_required_metadata(path, &metadata, key, value)?;
+            }
+            let checkpoint_sha256 = metadata.get("checkpoint_sha256").map(String::as_str);
+            v5o::validate_training_checkpoint(
+                checkpoint_sha256,
+                metadata.get("selected_decay_update").map(String::as_str),
+            )
+            .map_err(|error| artifact_metadata_error(path, error.to_string()))?;
+            validate_optional_metadata(
+                path,
+                &metadata,
+                "feature_state_schema",
+                v5o::FEATURE_STATE_SCHEMA,
+            )?;
+            validate_optional_metadata(path, &metadata, "output_schema", v5o::OUTPUT_SCHEMA)?;
+            (
+                v5o::expected_specs(),
+                (
+                    v5o::MODEL_FORMAT,
+                    v5o::INPUT_SCHEMA,
+                    v5o::FEATURE_STATE_SCHEMA,
+                    v5o::OUTPUT_SCHEMA,
+                ),
+                ModelCapabilities {
+                    feature_width: v5o::INPUT_WIDTH,
+                    supports_curves: false,
+                    output_kind: ModelOutputKind::ImmediatePassProbability,
+                },
+                checkpoint_sha256.map(str::to_string),
+            )
+        }
+    };
+
+    let loaded = safetensors
+        .tensors()
+        .into_iter()
+        .map(|(name, view)| {
+            (
+                name,
+                LoadedTensorMeta {
+                    shape: view.shape().to_vec(),
+                    dtype: safe_dtype_name(view.dtype()),
+                },
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let validation = validate_loaded_meta(path, &expected, &loaded);
+    if !validation.ok() {
+        return Err(WeightLoadError::Validation(Box::new(
+            WeightValidationError { report: validation },
+        )));
+    }
+    validate_finite_model_parameters(path, &safetensors)?;
+
+    let source_weights_sha256 = source_weights_sha256(path, &metadata)?;
+    let artifact_sha256 = hex_sha256(data);
+    let (model_format, model_input_schema, feature_state_schema, output_schema) = identity_fields;
+    Ok(ModelArtifactInfo {
+        identity: ModelArtifactIdentity {
+            model_version,
+            model_format: model_format.to_string(),
+            model_input_schema: model_input_schema.to_string(),
+            feature_state_schema: feature_state_schema.to_string(),
+            output_schema: output_schema.to_string(),
+            artifact_sha256,
+            source_checkpoint_sha256,
+            source_weights_sha256,
+        },
+        capabilities,
+        tensor_count: expected.len(),
+        parameter_count: parameter_count_from_specs(&expected),
+        artifact_size_bytes: data.len() as u64,
+    })
+}
+
+/// Validate the supported floating-point parameters in the original artifact
+/// buffer, before Candle allocates tensors. Call only after schema validation:
+/// both supported architectures use FP32 parameters and optional U8 markers.
+fn validate_finite_model_parameters(
+    path: &Path,
+    safetensors: &SafeTensors<'_>,
+) -> Result<(), WeightLoadError> {
+    for (name, tensor) in safetensors.tensors() {
+        if tensor.dtype() == SafeDType::F32
+            && tensor
+                .data()
+                .chunks_exact(4)
+                .any(|bytes| !f32::from_le_bytes(bytes.try_into().unwrap()).is_finite())
+        {
+            return Err(WeightLoadError::NonFiniteTensor {
+                path: path.to_path_buf(),
+                tensor: name,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn read_safetensors_metadata(
+    path: &Path,
+    data: &[u8],
+) -> Result<BTreeMap<String, String>, WeightLoadError> {
+    let (_, metadata) =
+        SafeTensors::read_metadata(data).map_err(|source| WeightLoadError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(metadata
+        .metadata()
+        .as_ref()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .collect())
+}
+
+fn resolve_model_version(
+    path: &Path,
+    metadata: &BTreeMap<String, String>,
+) -> Result<ModelVersion, WeightLoadError> {
+    if let Some(value) = metadata.get("canonical_version") {
+        return ModelVersion::parse(value).ok_or_else(|| {
+            artifact_metadata_error(path, format!("unknown canonical_version {value:?}"))
+        });
+    }
+
+    const VERSIONED_MARKERS: &[&str] = &[
+        "model_format",
+        "model_input_schema",
+        "feature_state_schema",
+        "output_schema",
+        "temporal_schema",
+        "objective_format",
+        "selected_decay_update",
+        "tensor_key_mapping",
+    ];
+    if let Some(marker) = VERSIONED_MARKERS
+        .iter()
+        .find(|marker| metadata.contains_key(**marker))
+    {
+        return Err(artifact_metadata_error(
+            path,
+            format!(
+                "metadata key {marker:?} requires an explicit canonical_version; refusing to infer a model version from partial metadata or tensor dimensions"
+            ),
+        ));
+    }
+
+    Ok(ModelVersion::V1)
+}
+
+fn validate_v1_metadata(
+    path: &Path,
+    metadata: &BTreeMap<String, String>,
+) -> Result<(), WeightLoadError> {
+    validate_optional_metadata(path, metadata, "model_format", V1_MODEL_FORMAT)?;
+    validate_optional_metadata(path, metadata, "model_input_schema", V1_MODEL_INPUT_SCHEMA)?;
+    validate_optional_metadata(
+        path,
+        metadata,
+        "feature_state_schema",
+        V1_FEATURE_STATE_SCHEMA,
+    )?;
+    validate_optional_metadata(path, metadata, "output_schema", V1_OUTPUT_SCHEMA)?;
+    for incompatible_key in ["temporal_schema", "objective_format"] {
+        if metadata.contains_key(incompatible_key) {
+            return Err(artifact_metadata_error(
+                path,
+                format!(
+                    "metadata key {incompatible_key:?} is not valid for canonical_version \"v1\""
+                ),
+            ));
+        }
+    }
+    optional_sha256(path, metadata, "checkpoint_sha256")?;
+    source_weights_sha256(path, metadata)?;
+    Ok(())
+}
+
+fn validate_required_metadata(
+    path: &Path,
+    metadata: &BTreeMap<String, String>,
+    key: &str,
+    expected: &str,
+) -> Result<(), WeightLoadError> {
+    let actual = metadata.get(key).ok_or_else(|| {
+        artifact_metadata_error(
+            path,
+            format!("canonical binary-model artifact is missing required metadata key {key:?}"),
+        )
+    })?;
+    if actual != expected {
+        return Err(artifact_metadata_error(
+            path,
+            format!("metadata {key:?} expected {expected:?}, found {actual:?}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_optional_metadata(
+    path: &Path,
+    metadata: &BTreeMap<String, String>,
+    key: &str,
+    expected: &str,
+) -> Result<(), WeightLoadError> {
+    if let Some(actual) = metadata.get(key) {
+        if actual != expected {
+            return Err(artifact_metadata_error(
+                path,
+                format!("metadata {key:?} expected {expected:?}, found {actual:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn optional_sha256(
+    path: &Path,
+    metadata: &BTreeMap<String, String>,
+    key: &str,
+) -> Result<Option<String>, WeightLoadError> {
+    metadata
+        .get(key)
+        .map(|value| {
+            validate_sha256(path, key, value)?;
+            Ok(value.clone())
+        })
+        .transpose()
+}
+
+fn source_weights_sha256(
+    path: &Path,
+    metadata: &BTreeMap<String, String>,
+) -> Result<Option<String>, WeightLoadError> {
+    let legacy = optional_sha256(path, metadata, "source_sha256")?;
+    let canonical = optional_sha256(path, metadata, "source_weights_sha256")?;
+    if let (Some(legacy), Some(canonical)) = (&legacy, &canonical) {
+        if legacy != canonical {
+            return Err(artifact_metadata_error(
+                path,
+                "conflicting source_sha256 and source_weights_sha256 metadata",
+            ));
+        }
+    }
+    Ok(canonical.or(legacy))
+}
+
+fn validate_sha256(path: &Path, key: &str, value: &str) -> Result<(), WeightLoadError> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(artifact_metadata_error(
+            path,
+            format!("metadata {key:?} is not a lowercase 64-character SHA-256 digest"),
+        ));
+    }
+    Ok(())
+}
+
+fn hex_sha256(data: &[u8]) -> String {
+    Sha256::digest(data)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn artifact_metadata_error(path: &Path, message: impl Into<String>) -> WeightLoadError {
+    WeightLoadError::ArtifactMetadata {
+        path: path.to_path_buf(),
+        message: message.into(),
+    }
 }
 
 fn add_rwkv_block(
@@ -581,6 +1101,9 @@ mod tests {
 
         assert!(weights.validation.ok());
         assert_eq!(weights.tensor_count(), 504);
+        assert_eq!(weights.artifact.identity.model_version, ModelVersion::V1);
+        assert_eq!(weights.artifact.capabilities.feature_width, 92);
+        assert!(weights.artifact.capabilities.supports_curves);
         assert_eq!(
             weights.tensors["features2card.0.weight"].dims(),
             &[FEATURES_FC_DIM, CARD_FEATURES_DIM]
@@ -588,6 +1111,145 @@ mod tests {
         assert_eq!(
             weights.tensors["features2card.0.weight"].dtype(),
             DType::F32
+        );
+    }
+
+    #[test]
+    fn v5o_typed_handoff_rejects_a_valid_v1_artifact() {
+        let path = TempSafetensors::new("v1-handoff");
+        write_zero_checkpoint(&path.path);
+        let loaded = load_any_rwkv_srs_weights(&path.path).unwrap();
+        assert!(crate::v5o::weights::V5oWeights::from_loaded_weights(loaded)
+            .unwrap_err()
+            .to_string()
+            .contains("V5o model artifact"));
+    }
+
+    /// Same-build comparison with the exact former typed-construction scan.
+    /// Run optimized and single-threaded; file-load numbers use a warm OS cache.
+    #[test]
+    #[ignore = "manual same-build V5o loading benchmark"]
+    fn benchmark_v5o_validated_handoff() {
+        use crate::v5o::weights::V5oWeights;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/models/rwkv-p-v5o/model/v5o-a.safetensors");
+        let source = load_any_rwkv_srs_weights(&path).unwrap();
+        let sizes: Vec<_> = source
+            .loaded
+            .tensors
+            .values()
+            .filter(|tensor| tensor.dtype() == DType::F32)
+            .map(|tensor| tensor.elem_count() * std::mem::size_of::<f32>())
+            .collect();
+        eprintln!(
+            "removed_fp32_copy_allocations={} cumulative_bytes={} largest_scratch_bytes={}",
+            sizes.len(),
+            sizes.iter().sum::<usize>(),
+            sizes.iter().max().unwrap()
+        );
+
+        let legacy_scan = |loaded: &ValidatedLoadedWeights| {
+            for tensor in loaded.loaded.tensors.values() {
+                if tensor.dtype() == DType::F32 {
+                    assert!(!tensor
+                        .flatten_all()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap()
+                        .iter()
+                        .any(|value| !value.is_finite()));
+                }
+            }
+        };
+        for full_load in [false, true] {
+            let mut timings: [Vec<f64>; 2] = std::array::from_fn(|_| Vec::new());
+            // Alternate ordering within each pair to reduce drift. Discard the
+            // first five warmup pairs and report 40 paired samples.
+            for round in 0..45 {
+                for baseline in [round % 2 == 0, round % 2 != 0] {
+                    let prepared = (!full_load).then(|| ValidatedLoadedWeights {
+                        loaded: LoadedWeights {
+                            tensors: source.loaded.tensors.clone(),
+                            validation: source.loaded.validation.clone(),
+                            artifact: source.loaded.artifact.clone(),
+                        },
+                    });
+                    let start = Instant::now();
+                    let loaded =
+                        prepared.unwrap_or_else(|| load_any_rwkv_srs_weights(&path).unwrap());
+                    if baseline {
+                        legacy_scan(&loaded);
+                    }
+                    let typed = V5oWeights::from_loaded_weights(loaded).unwrap();
+                    black_box(&typed);
+                    let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+                    if round >= 5 {
+                        timings[usize::from(baseline)].push(elapsed_ms);
+                    }
+                }
+            }
+            for values in &mut timings {
+                values.sort_by(f64::total_cmp);
+            }
+            let median = |values: &[f64]| (values[19] + values[20]) / 2.0;
+            let candidate = median(&timings[0]);
+            let baseline = median(&timings[1]);
+            eprintln!("full_load={full_load} baseline_ms={baseline:.6} candidate_ms={candidate:.6} improvement_percent={:.3}",
+                (baseline - candidate) / baseline * 100.0);
+        }
+    }
+
+    #[test]
+    fn model_inspection_validation_and_loading_reject_nonfinite_parameters() {
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let path = TempSafetensors::new("nonfinite");
+            let mut tensors = zero_checkpoint_tensors();
+            tensors.insert(
+                "p_linear.bias".to_string(),
+                Tensor::from_vec(vec![0.0, 0.0, value, 0.0], 4, &Device::Cpu).unwrap(),
+            );
+            candle_core::safetensors::save(&tensors, &path.path).unwrap();
+
+            let errors = [
+                inspect_model_artifact(&path.path).unwrap_err(),
+                validate_safetensors_file(&path.path).unwrap_err(),
+                load_rwkv_srs_weights(&path.path).unwrap_err(),
+                load_any_rwkv_srs_weights(&path.path).unwrap_err(),
+            ];
+            for error in errors {
+                assert!(matches!(
+                    &error,
+                    WeightLoadError::NonFiniteTensor { tensor, .. } if tensor == "p_linear.bias"
+                ));
+                assert!(error.to_string().contains("non-finite"));
+            }
+        }
+    }
+
+    #[test]
+    fn finite_parameter_scan_preserves_extreme_values_and_signed_zero() {
+        let path = TempSafetensors::new("finite-extremes");
+        let mut tensors = zero_checkpoint_tensors();
+        let values = [f32::MAX, f32::MIN, f32::from_bits(1), -0.0];
+        tensors.insert(
+            "p_linear.bias".to_string(),
+            Tensor::from_vec(values.to_vec(), 4, &Device::Cpu).unwrap(),
+        );
+        candle_core::safetensors::save(&tensors, &path.path).unwrap();
+
+        assert!(validate_safetensors_file(&path.path).unwrap().ok());
+        inspect_model_artifact(&path.path).unwrap();
+        let loaded = load_rwkv_srs_weights(&path.path).unwrap();
+        let actual = loaded.tensors["p_linear.bias"].to_vec1::<f32>().unwrap();
+        assert_eq!(
+            actual
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            values.map(f32::to_bits)
         );
     }
 
@@ -618,6 +1280,40 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn artifact_inspection_identifies_committed_v1_models_by_complete_schema() {
+        let path = repo_root().join("tests/fixtures/models/RWKV_trained_on_101_4999.safetensors");
+
+        let info = inspect_model_artifact(&path).unwrap();
+
+        assert_eq!(info.identity.model_version, ModelVersion::V1);
+        assert_eq!(info.identity.model_format, V1_MODEL_FORMAT);
+        assert_eq!(info.identity.model_input_schema, V1_MODEL_INPUT_SCHEMA);
+        assert_eq!(info.identity.feature_state_schema, V1_FEATURE_STATE_SCHEMA);
+        assert_eq!(info.identity.output_schema, V1_OUTPUT_SCHEMA);
+        assert_eq!(
+            info.identity.artifact_sha256,
+            "fa35cd87ee3589ad7457d54f844c90cb94d19d56e5104df04aa5fb0dcf28c4e9"
+        );
+        assert_eq!(
+            info.identity.source_weights_sha256.as_deref(),
+            Some("82d60a4de2e26b4064b86359874e458d1546c0e9651c5dbdf9b8f449a9b97114")
+        );
+        assert_eq!(info.identity.source_checkpoint_sha256, None);
+        assert_eq!(info.tensor_count, 504);
+        assert_eq!(info.parameter_count, EXPECTED_PARAMETER_COUNT);
+        assert_eq!(info.capabilities.feature_width, CARD_FEATURES_DIM);
+        assert!(info.capabilities.supports_curves);
+        assert_eq!(
+            info.capabilities.output_kind,
+            ModelOutputKind::RetrievabilityCurveAndRatingProbabilities
+        );
+        assert_eq!(
+            info.artifact_size_bytes,
+            std::fs::metadata(path).unwrap().len()
+        );
     }
 
     #[test]
@@ -684,15 +1380,18 @@ mod tests {
     }
 
     fn write_zero_checkpoint(path: &Path) {
-        let tensors = expected_weight_specs()
+        candle_core::safetensors::save(&zero_checkpoint_tensors(), path).unwrap();
+    }
+
+    fn zero_checkpoint_tensors() -> HashMap<String, Tensor> {
+        expected_weight_specs()
             .into_iter()
             .map(|(name, spec)| {
                 let tensor = Tensor::zeros(spec.shape.as_slice(), DType::F32, &Device::Cpu)
                     .unwrap_or_else(|err| panic!("failed to create tensor {name}: {err}"));
                 (name, tensor)
             })
-            .collect::<HashMap<_, _>>();
-        candle_core::safetensors::save(&tensors, path).unwrap();
+            .collect()
     }
 
     fn repo_root() -> PathBuf {
@@ -719,6 +1418,24 @@ mod tests {
                 nanos
             ));
             Self { path }
+        }
+
+        fn copied_with_replacement(name: &str, source: &Path, from: &str, to: &str) -> Self {
+            assert_eq!(from.len(), to.len(), "in-place replacement must keep size");
+            let temp = Self::new(name);
+            let mut bytes = std::fs::read(source).unwrap();
+            let from = from.as_bytes();
+            let matches = bytes
+                .windows(from.len())
+                .enumerate()
+                .filter_map(|(index, value)| (value == from).then_some(index))
+                .collect::<Vec<_>>();
+            assert!(!matches.is_empty(), "replacement source was not present");
+            for index in matches.into_iter().rev() {
+                bytes[index..index + from.len()].copy_from_slice(to.as_bytes());
+            }
+            std::fs::write(&temp.path, bytes).unwrap();
+            temp
         }
     }
 

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::sync::mpsc;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use half::f16;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -9,9 +9,42 @@ use pyo3::types::PyDict;
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
+#[cfg(test)]
+pub(crate) fn gpu_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    use std::sync::{Mutex, OnceLock};
+
+    static GPU_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    GPU_TEST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 const PREDICT_STORAGE_BUFFERS: u32 = 10;
 const PROCESS_STORAGE_BUFFERS: u32 = 19;
 const PREDICT_WORKGROUP_STORAGE_BYTES: u32 = 6_912;
+// Unoptimized one-row V5o fused predictor: binary model scratch, 276 rather than 128
+// input coordinates, and five independent 128-value first-layer carries.
+// Account for the selected carry/input-scratch reuse below; preflight must
+// match the actual compiled workgroup arrays, including diagnostic controls.
+pub(crate) const V5O_WORKGROUP_STORAGE_BYTES: u32 =
+    PREDICT_WORKGROUP_STORAGE_BYTES + (276 - 128 + 5 * 128) * 4;
+pub(crate) const V5O_PRIVATE_CARRY_STORAGE_BYTES: u32 = V5O_WORKGROUP_STORAGE_BYTES - 5 * 128 * 4;
+pub(crate) const fn v5o_workgroup_storage_bytes(
+    private_carry: bool,
+    reuse_feature_scratch: bool,
+) -> u32 {
+    let bytes = if private_carry {
+        V5O_PRIVATE_CARRY_STORAGE_BYTES
+    } else {
+        V5O_WORKGROUP_STORAGE_BYTES
+    };
+    if reuse_feature_scratch {
+        bytes - (276 - 128) * 4
+    } else {
+        bytes
+    }
+}
 // Keep this sum aligned with the workgroup arrays in
 // model/gpu_process_fused_projections.wgsl. The default process path requires
 // those fused shaders, so adapter selection must enforce their complete shared
@@ -39,6 +72,12 @@ pyo3::create_exception!(
     NativeGpuUnavailableError,
     NativeGpuError,
     "Internal GPU initialization failure. Use rwkv_srs.GpuUnavailableError from Python."
+);
+pyo3::create_exception!(
+    _native,
+    NativeGpuStateLostError,
+    NativeGpuError,
+    "Internal authoritative GPU-state loss. Use rwkv_srs.GpuExecutionError from Python."
 );
 
 const FP16_PROBE_SHADER: &str = r#"
@@ -74,12 +113,19 @@ pub(crate) struct GpuContext {
     pub(crate) timestamp_queries: bool,
     pub(crate) subgroup_operations: bool,
     pub(crate) shader_f16: bool,
+    pub(crate) feature_retry_count: usize,
+    pub(crate) feature_fallback_reason: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GpuOperation {
     Predict,
     Process,
+
+    V5o {
+        private_carry: bool,
+        reuse_feature_scratch: bool,
+    },
 }
 
 impl GpuOperation {
@@ -95,6 +141,8 @@ impl GpuOperation {
         match self {
             Self::Predict => "predict",
             Self::Process => "process",
+
+            Self::V5o { .. } => "V5o",
         }
     }
 
@@ -102,6 +150,11 @@ impl GpuOperation {
         match self {
             Self::Predict => PREDICT_WORKGROUP_STORAGE_BYTES,
             Self::Process => PROCESS_WORKGROUP_STORAGE_BYTES,
+
+            Self::V5o {
+                private_carry,
+                reuse_feature_scratch,
+            } => v5o_workgroup_storage_bytes(private_carry, reuse_feature_scratch),
         }
     }
 
@@ -122,8 +175,65 @@ impl GpuOperation {
                     && limits.max_compute_invocations_per_workgroup >= 256
                     && limits.max_compute_workgroup_size_x >= 256
             }
+
+            Self::V5o { .. } => {
+                enough_workgroup_storage
+                    && limits.max_storage_buffers_per_shader_stage >= PREDICT_STORAGE_BUFFERS
+                    && limits.max_compute_invocations_per_workgroup >= 128
+                    && limits.max_compute_workgroup_size_x >= 128
+            }
         }
     }
+
+    fn mandatory_features(self) -> wgpu::Features {
+        match self {
+            // V1 prediction has no FP32-state shader. binary-model has an independent
+            // FP32 path, and both processing implementations are FP32.
+            Self::Predict => wgpu::Features::SHADER_F16,
+            Self::Process | Self::V5o { .. } => wgpu::Features::empty(),
+        }
+    }
+}
+
+fn push_unique_features(output: &mut Vec<wgpu::Features>, features: wgpu::Features) {
+    if !output.contains(&features) {
+        output.push(features);
+    }
+}
+
+/// Return device-feature requests from most capable to least capable.
+///
+/// Drivers occasionally advertise an optional feature that fails device
+/// creation. Timestamp queries are observational, subgroups have portable
+/// kernels, and binary-model has a complete FP32 implementation, so none of those
+/// failures should make an otherwise usable adapter unavailable. Keep F16 as
+/// long as possible for binary-model before finally requesting the minimal FP32 device.
+fn device_feature_attempts(
+    operation: GpuOperation,
+    advertised: wgpu::Features,
+    allow_optional_f16: bool,
+) -> Vec<wgpu::Features> {
+    let mandatory = operation.mandatory_features();
+    let timestamp = advertised & wgpu::Features::TIMESTAMP_QUERY;
+    let subgroup = advertised & wgpu::Features::SUBGROUP;
+    let optional_f16 = if matches!(operation, GpuOperation::V5o { .. }) && allow_optional_f16 {
+        advertised & wgpu::Features::SHADER_F16
+    } else {
+        wgpu::Features::empty()
+    };
+
+    let mut attempts = Vec::with_capacity(5);
+    push_unique_features(
+        &mut attempts,
+        mandatory | optional_f16 | subgroup | timestamp,
+    );
+    // Profiling is the first feature to sacrifice. Then isolate subgroup and
+    // F16 failures so a broken optimization does not hide another usable one.
+    push_unique_features(&mut attempts, mandatory | optional_f16 | subgroup);
+    push_unique_features(&mut attempts, mandatory | optional_f16);
+    push_unique_features(&mut attempts, mandatory | subgroup);
+    push_unique_features(&mut attempts, mandatory);
+    attempts
 }
 
 #[derive(Debug, Error)]
@@ -157,6 +267,10 @@ pub(crate) fn py_gpu_unavailable(message: impl std::fmt::Display) -> PyErr {
     NativeGpuUnavailableError::new_err(message.to_string())
 }
 
+pub(crate) fn py_gpu_state_lost_error(error: anyhow::Error) -> PyErr {
+    NativeGpuStateLostError::new_err(error.to_string())
+}
+
 pub(crate) fn register_exceptions(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add(
         "NativeGpuError",
@@ -169,6 +283,10 @@ pub(crate) fn register_exceptions(module: &Bound<'_, PyModule>) -> PyResult<()> 
     module.add(
         "NativeGpuUnavailableError",
         module.py().get_type_bound::<NativeGpuUnavailableError>(),
+    )?;
+    module.add(
+        "NativeGpuStateLostError",
+        module.py().get_type_bound::<NativeGpuStateLostError>(),
     )?;
     Ok(())
 }
@@ -187,6 +305,24 @@ fn adapter_score(info: &wgpu::AdapterInfo) -> i32 {
 
 impl GpuContext {
     pub(crate) fn new(operation: GpuOperation) -> Result<Self> {
+        Self::new_with_optional_f16(operation, true)
+    }
+
+    pub(crate) fn new_v5o(
+        allow_optional_f16: bool,
+        private_carry: bool,
+        reuse_feature_scratch: bool,
+    ) -> Result<Self> {
+        Self::new_with_optional_f16(
+            GpuOperation::V5o {
+                private_carry,
+                reuse_feature_scratch,
+            },
+            allow_optional_f16,
+        )
+    }
+
+    fn new_with_optional_f16(operation: GpuOperation, allow_optional_f16: bool) -> Result<Self> {
         let backends = wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12;
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = backends;
@@ -232,30 +368,36 @@ impl GpuContext {
         })?;
 
         let limits = adapter.limits();
-        let timestamp_queries = features.contains(wgpu::Features::TIMESTAMP_QUERY);
-        let subgroup_operations = features.contains(wgpu::Features::SUBGROUP);
-        let shader_f16 = features.contains(wgpu::Features::SHADER_F16);
-        let mut required_features = if operation == GpuOperation::Predict {
-            wgpu::Features::SHADER_F16
-        } else {
-            wgpu::Features::empty()
-        };
-        if timestamp_queries {
-            required_features |= wgpu::Features::TIMESTAMP_QUERY;
+        let feature_attempts = device_feature_attempts(operation, features, allow_optional_f16);
+        let mut failures = Vec::new();
+        let mut selected = None;
+        for (attempt, required_features) in feature_attempts.into_iter().enumerate() {
+            let device_descriptor = wgpu::DeviceDescriptor {
+                label: Some("rwkv-srs predictor"),
+                required_features,
+                required_limits: limits.clone(),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                ..Default::default()
+            };
+            match pollster::block_on(adapter.request_device(&device_descriptor)) {
+                Ok((device, queue)) => {
+                    selected = Some((device, queue, required_features, attempt));
+                    break;
+                }
+                Err(error) => failures.push(format!("features {required_features:?}: {error}")),
+            }
         }
-        if subgroup_operations {
-            required_features |= wgpu::Features::SUBGROUP;
-        }
-
-        let device_descriptor = wgpu::DeviceDescriptor {
-            label: Some("rwkv-srs predictor"),
-            required_features,
-            required_limits: limits.clone(),
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-            ..Default::default()
-        };
-        let (device, queue) = pollster::block_on(adapter.request_device(&device_descriptor))
-            .with_context(|| format!("could not create compute device for {}", info.name))?;
+        let (device, queue, enabled_features, feature_retry_count) = selected.ok_or_else(|| {
+            anyhow!(
+                "could not create compute device for {} after capability fallback: {}",
+                info.name,
+                failures.join("; ")
+            )
+        })?;
+        let feature_fallback_reason = (feature_retry_count != 0).then(|| failures.join("; "));
+        let timestamp_queries = enabled_features.contains(wgpu::Features::TIMESTAMP_QUERY);
+        let subgroup_operations = enabled_features.contains(wgpu::Features::SUBGROUP);
+        let shader_f16 = enabled_features.contains(wgpu::Features::SHADER_F16);
 
         Ok(Self {
             _instance: instance,
@@ -267,6 +409,8 @@ impl GpuContext {
             timestamp_queries,
             subgroup_operations,
             shader_f16,
+            feature_retry_count,
+            feature_fallback_reason,
         })
     }
 
@@ -313,7 +457,11 @@ impl GpuContext {
         Ok(resource)
     }
 
-    fn fp16_probe(&self) -> Result<[f32; 4]> {
+    pub(crate) fn fp16_probe(&self) -> Result<[f32; 4]> {
+        ensure!(
+            self.shader_f16,
+            "FP16 compute probe requires an SHADER_F16-enabled device"
+        );
         let input = [
             f16::from_f32(-2.0),
             f16::from_f32(-0.5),
@@ -332,6 +480,7 @@ impl GpuContext {
             mapped_at_creation: false,
         })?;
 
+        let error_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -348,6 +497,9 @@ impl GpuContext {
                 compilation_options: Default::default(),
                 cache: None,
             });
+        if let Some(error) = pollster::block_on(error_scope.pop()) {
+            bail!("FP16 compute probe shader could not compile: {error}");
+        }
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rwkv-srs fp16 probe"),
             layout: &pipeline.get_bind_group_layout(0),
@@ -403,7 +555,13 @@ impl GpuContext {
                 values.len()
             );
         }
-        Ok(std::array::from_fn(|index| values[index].to_f32()))
+        let values = std::array::from_fn(|index| values[index].to_f32());
+        let expected = [-3.0, 0.0, 1.5, 7.0];
+        ensure!(
+            values == expected,
+            "FP16 compute probe returned {values:?}, expected {expected:?}"
+        );
+        Ok(values)
     }
 }
 
@@ -433,6 +591,11 @@ pub(crate) fn gpu_device_info_py(py: Python<'_>, operation: &str) -> PyResult<Py
     dict.set_item("shader_f16", context.shader_f16)?;
     dict.set_item("timestamp_queries", context.timestamp_queries)?;
     dict.set_item("subgroup_operations", context.subgroup_operations)?;
+    dict.set_item("feature_retry_count", context.feature_retry_count)?;
+    dict.set_item(
+        "feature_fallback_reason",
+        context.feature_fallback_reason.as_deref(),
+    )?;
     dict.set_item(
         "max_storage_buffer_binding_size",
         context.limits.max_storage_buffer_binding_size,
@@ -485,6 +648,75 @@ mod tests {
     }
 
     #[test]
+    fn device_feature_fallback_preserves_useful_capabilities_before_minimal_device() {
+        let advertised =
+            wgpu::Features::SHADER_F16 | wgpu::Features::SUBGROUP | wgpu::Features::TIMESTAMP_QUERY;
+        assert_eq!(
+            device_feature_attempts(
+                GpuOperation::V5o {
+                    private_carry: true,
+                    reuse_feature_scratch: true
+                },
+                advertised,
+                true
+            ),
+            vec![
+                advertised,
+                wgpu::Features::SHADER_F16 | wgpu::Features::SUBGROUP,
+                wgpu::Features::SHADER_F16,
+                wgpu::Features::SUBGROUP,
+                wgpu::Features::empty(),
+            ]
+        );
+        assert_eq!(
+            device_feature_attempts(GpuOperation::Process, advertised, true),
+            vec![
+                wgpu::Features::SUBGROUP | wgpu::Features::TIMESTAMP_QUERY,
+                wgpu::Features::SUBGROUP,
+                wgpu::Features::empty(),
+            ]
+        );
+        assert_eq!(
+            device_feature_attempts(GpuOperation::Predict, advertised, true),
+            vec![
+                advertised,
+                wgpu::Features::SHADER_F16 | wgpu::Features::SUBGROUP,
+                wgpu::Features::SHADER_F16,
+            ]
+        );
+    }
+
+    #[test]
+    fn device_feature_fallback_deduplicates_missing_optional_features() {
+        assert_eq!(
+            device_feature_attempts(
+                GpuOperation::V5o {
+                    private_carry: true,
+                    reuse_feature_scratch: true
+                },
+                wgpu::Features::SHADER_F16,
+                true
+            ),
+            vec![wgpu::Features::SHADER_F16, wgpu::Features::empty()]
+        );
+        assert_eq!(
+            device_feature_attempts(
+                GpuOperation::V5o {
+                    private_carry: true,
+                    reuse_feature_scratch: true
+                },
+                wgpu::Features::SHADER_F16,
+                false
+            ),
+            vec![wgpu::Features::empty()]
+        );
+        assert_eq!(
+            device_feature_attempts(GpuOperation::Process, wgpu::Features::empty(), true),
+            vec![wgpu::Features::empty()]
+        );
+    }
+
+    #[test]
     fn operation_capabilities_do_not_require_fp16_for_processing() {
         let mut limits = wgpu::Limits::default();
         limits.max_storage_buffers_per_shader_stage = PROCESS_STORAGE_BUFFERS;
@@ -524,6 +756,39 @@ mod tests {
         assert!(!GpuOperation::Process.adapter_supported(wgpu::Features::empty(), &limits));
         limits.max_compute_workgroup_storage_size = PROCESS_WORKGROUP_STORAGE_BYTES;
         assert!(GpuOperation::Process.adapter_supported(wgpu::Features::empty(), &limits));
+    }
+
+    #[test]
+    fn v5o_preflight_counts_wide_features_and_all_five_carries() {
+        for (private_carry, reuse_feature_scratch) in [false, true]
+            .into_iter()
+            .flat_map(|private| [false, true].map(move |reuse| (private, reuse)))
+        {
+            let operation = GpuOperation::V5o {
+                private_carry,
+                reuse_feature_scratch,
+            };
+            let mut limits = wgpu::Limits::default();
+            limits.max_storage_buffers_per_shader_stage = PREDICT_STORAGE_BUFFERS;
+            limits.max_compute_invocations_per_workgroup = 128;
+            limits.max_compute_workgroup_size_x = 128;
+            limits.max_compute_workgroup_storage_size =
+                v5o_workgroup_storage_bytes(private_carry, reuse_feature_scratch);
+            assert!(operation.adapter_supported(wgpu::Features::empty(), &limits));
+            limits.max_compute_workgroup_storage_size -= 1;
+            assert!(!operation.adapter_supported(wgpu::Features::all(), &limits));
+            limits.max_compute_workgroup_storage_size += 1;
+            limits.max_storage_buffers_per_shader_stage -= 1;
+            assert!(!operation.adapter_supported(wgpu::Features::all(), &limits));
+            assert_eq!(
+                device_feature_attempts(operation, wgpu::Features::SHADER_F16, true),
+                vec![wgpu::Features::SHADER_F16, wgpu::Features::empty()]
+            );
+            assert_eq!(
+                device_feature_attempts(operation, wgpu::Features::SHADER_F16, false),
+                vec![wgpu::Features::empty()]
+            );
+        }
     }
 
     #[test]

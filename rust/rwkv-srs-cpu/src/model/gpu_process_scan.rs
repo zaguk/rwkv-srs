@@ -1,4 +1,4 @@
-//! Experimental FP32 GPU `process_many` executor using chunked affine scans.
+//! GPU `process_many` executor using chunked affine scans and packed state arenas.
 //!
 //! The accepted CPU fast and oracle paths do not call into this module.
 
@@ -17,7 +17,10 @@ use super::bulk::feature_prepass_step_into;
 use super::gpu::{GpuLayerMeta, PackedLinear, PackedNorm, WeightPacker};
 use super::process_payload::parse_process_review_payload;
 use super::runtime::validate_num_threads;
-use super::state::{FlatNativeRnnModuleState, FlatNativeRnnState, NativeRnnModuleState, ReviewIds};
+use super::state::{
+    FlatNativeRnnModuleState, FlatNativeRnnState, FlatStateValues, NativeRnnModuleState, ReviewIds,
+};
+use super::undo::BatchDeterministicTransaction;
 use super::{py_value_error, NativeRnn};
 use crate::gpu::{
     is_gpu_out_of_memory, py_gpu_error, py_gpu_unavailable, py_gpu_unavailable_error, GpuContext,
@@ -26,6 +29,8 @@ use crate::gpu::{
 use crate::model_weights::SrsRwkvRnnWeights;
 use crate::ops::f32_tensor_data;
 use crate::state::{FeatureState, ReviewInput};
+
+mod variable_rows;
 
 pub(super) type GpuScanProcessOutput = (Vec<f64>, Option<Vec<f32>>, Option<Vec<f32>>);
 
@@ -103,9 +108,32 @@ const ROW_LAST_PROCESS: u32 = 2;
 const CHUNK_LAST: u32 = 1;
 const STATE_SOURCE_RESIDENT: u32 = 1;
 
+pub(super) fn state_shader(
+    source: String,
+    precision: crate::state_precision::StatePrecision,
+) -> String {
+    let source = fp16_storage_shader(source);
+    if precision == crate::state_precision::StatePrecision::Fp16 {
+        source.replace(
+            "const HALF_CARD_NOTE_STATE: bool = false;",
+            "const HALF_CARD_NOTE_STATE: bool = true;",
+        )
+    } else {
+        source
+    }
+}
+
+pub(super) fn fp16_storage_shader(source: String) -> String {
+    if source.contains("fn fp16_storage_bits(") {
+        source
+    } else {
+        format!("{}\n{source}", crate::state_precision::GPU_STORAGE_SHADER)
+    }
+}
+
 #[derive(Clone, Copy)]
 #[repr(usize)]
-enum GpuTimestampStage {
+pub(super) enum GpuTimestampStage {
     FeatureEncoding,
     StateTransfer,
     TopologyGather,
@@ -117,11 +145,14 @@ enum GpuTimestampStage {
     FinishChannel,
     TopologyScatter,
     OutputHeads,
+    RecurrentLayer,
+    StateValidation,
+    ResidentPublication,
 }
 
 impl GpuTimestampStage {
-    const COUNT: usize = 11;
-    const ALL: [Self; Self::COUNT] = [
+    pub(super) const COUNT: usize = 14;
+    pub(super) const ALL: [Self; Self::COUNT] = [
         Self::FeatureEncoding,
         Self::StateTransfer,
         Self::TopologyGather,
@@ -133,9 +164,12 @@ impl GpuTimestampStage {
         Self::FinishChannel,
         Self::TopologyScatter,
         Self::OutputHeads,
+        Self::RecurrentLayer,
+        Self::StateValidation,
+        Self::ResidentPublication,
     ];
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::FeatureEncoding => "feature",
             Self::StateTransfer => "state_transfer",
@@ -148,28 +182,37 @@ impl GpuTimestampStage {
             Self::FinishChannel => "finish_channel",
             Self::TopologyScatter => "scatter",
             Self::OutputHeads => "heads",
+            Self::RecurrentLayer => "recurrent_layer",
+            Self::StateValidation => "state_validation",
+            Self::ResidentPublication => "resident_publication",
         }
     }
 }
 
-struct GpuTimestampProfile {
+/// Shared timestamp transport for the V1 and binary-model replay executors.
+/// Disabled profiling returns before allocating CPU or device storage.
+pub(super) struct GpuTimestampProfile {
     query_set: wgpu::QuerySet,
     resolve_buffer: wgpu::Buffer,
     stages: Vec<GpuTimestampStage>,
     next_query: u32,
+    query_capacity: u32,
 }
 
 impl GpuTimestampProfile {
     fn new(context: &GpuContext, segments: usize) -> Result<Option<Self>> {
-        if !scan_profile_enabled() || !context.timestamp_queries || segments == 0 {
+        Self::new_enabled(context, segments, scan_profile_enabled())
+    }
+
+    pub(super) fn new_enabled(
+        context: &GpuContext,
+        segments: usize,
+        enabled: bool,
+    ) -> Result<Option<Self>> {
+        if !enabled || !context.timestamp_queries || segments == 0 {
             return Ok(None);
         }
-        let Some(query_count) = segments
-            .checked_mul(2)
-            .and_then(|count| u32::try_from(count).ok())
-        else {
-            return Ok(None);
-        };
+        let query_count = timestamp_query_capacity(segments)?;
         let query_set = context.device.create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("rwkv-srs process scan stage timestamps"),
             ty: wgpu::QueryType::Timestamp,
@@ -186,21 +229,53 @@ impl GpuTimestampProfile {
             resolve_buffer,
             stages: Vec::with_capacity(segments),
             next_query: 0,
+            query_capacity: query_count,
         }))
     }
 
     fn pair(&mut self, stage: GpuTimestampStage) -> (u32, u32) {
+        assert!(
+            self.next_query + 2 <= self.query_capacity,
+            "GPU timestamp pass count exceeded its precomputed capacity"
+        );
         let pair = (self.next_query, self.next_query + 1);
         self.next_query += 2;
         self.stages.push(stage);
         pair
     }
 
-    fn bytes(&self) -> usize {
+    pub(super) fn bytes(&self) -> usize {
         self.next_query as usize * size_of::<u64>()
     }
 
-    fn resolve_into(
+    pub(super) fn validate_complete(&self) -> Result<()> {
+        ensure!(
+            self.next_query == self.query_capacity,
+            "GPU timestamp pass count differs from its precomputed plan"
+        );
+        Ok(())
+    }
+
+    pub(super) fn pass_writes(
+        profile: &mut Option<Self>,
+        stage: GpuTimestampStage,
+    ) -> Result<Option<wgpu::ComputePassTimestampWrites<'_>>> {
+        let Some(profile) = profile.as_mut() else {
+            return Ok(None);
+        };
+        ensure!(
+            profile.next_query + 2 <= profile.query_capacity,
+            "GPU timestamp pass count exceeded its precomputed capacity"
+        );
+        let (begin, end) = profile.pair(stage);
+        Ok(Some(wgpu::ComputePassTimestampWrites {
+            query_set: &profile.query_set,
+            beginning_of_pass_write_index: Some(begin),
+            end_of_pass_write_index: Some(end),
+        }))
+    }
+
+    pub(super) fn resolve_into(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         readback: &wgpu::Buffer,
@@ -216,36 +291,87 @@ impl GpuTimestampProfile {
         );
     }
 
+    pub(super) fn totals(&self, context: &GpuContext, bytes: &[u8]) -> Result<GpuTimestampTotals> {
+        GpuTimestampTotals::decode(&self.stages, context.queue.get_timestamp_period(), bytes)
+    }
+
     fn summary(&self, context: &GpuContext, bytes: &[u8]) -> Result<String> {
-        let timestamps = bytemuck::try_cast_slice::<u8, u64>(bytes)
-            .map_err(|error| anyhow!("malformed GPU process timestamp buffer: {error:?}"))?;
+        Ok(self.totals(context, bytes)?.scan_summary())
+    }
+}
+
+fn timestamp_query_capacity(segments: usize) -> Result<u32> {
+    let count = segments
+        .checked_mul(2)
+        .and_then(|count| u32::try_from(count).ok())
+        .context("GPU timestamp query count overflow")?;
+    ensure!(
+        count > 0 && count <= wgpu::QUERY_SET_MAX_QUERIES,
+        "GPU timestamp query count exceeds the supported query-set range"
+    );
+    Ok(count)
+}
+
+#[derive(Clone, Default)]
+pub(super) struct GpuTimestampTotals {
+    pub(super) nanoseconds: [f64; GpuTimestampStage::COUNT],
+    pub(super) pass_counts: [u64; GpuTimestampStage::COUNT],
+}
+
+impl GpuTimestampTotals {
+    fn decode(stages: &[GpuTimestampStage], period: f32, bytes: &[u8]) -> Result<Self> {
+        let expected_bytes = stages
+            .len()
+            .checked_mul(2 * size_of::<u64>())
+            .context("GPU process timestamp byte count overflow")?;
         ensure!(
-            timestamps.len() == self.next_query as usize,
+            bytes.len() == expected_bytes,
             "GPU process timestamp count mismatch"
         );
-        let period = f64::from(context.queue.get_timestamp_period());
-        let mut totals_ns = [0.0f64; GpuTimestampStage::COUNT];
-        let mut counts = [0usize; GpuTimestampStage::COUNT];
-        for (pair, stage) in timestamps.chunks_exact(2).zip(&self.stages) {
-            totals_ns[*stage as usize] += pair[1].wrapping_sub(pair[0]) as f64 * period;
-            counts[*stage as usize] += 1;
+        ensure!(
+            period.is_finite() && period > 0.0,
+            "invalid GPU timestamp period"
+        );
+        let period = f64::from(period);
+        let mut result = Self::default();
+        for (pair, stage) in bytes.chunks_exact(16).zip(stages) {
+            // A mapped range is aligned, but its copied Vec<u8> need not have
+            // u64 alignment under every allocator. Decode without casting it.
+            let begin = u64::from_ne_bytes(pair[..8].try_into().expect("timestamp word"));
+            let end = u64::from_ne_bytes(pair[8..].try_into().expect("timestamp word"));
+            result.nanoseconds[*stage as usize] += end.wrapping_sub(begin) as f64 * period;
+            result.pass_counts[*stage as usize] += 1;
         }
+        Ok(result)
+    }
+
+    pub(super) fn add(&mut self, other: &Self) {
+        for index in 0..GpuTimestampStage::COUNT {
+            self.nanoseconds[index] += other.nanoseconds[index];
+            self.pass_counts[index] += other.pass_counts[index];
+        }
+    }
+
+    fn scan_summary(&self) -> String {
         let fields = GpuTimestampStage::ALL
             .into_iter()
+            // Preserve V1's existing 11-field diagnostic text. Binary-only
+            // stages appear only if one of those passes was actually measured.
+            .filter(|stage| (*stage as usize) < 11 || self.pass_counts[*stage as usize] != 0)
             .map(|stage| {
                 format!(
                     "{}={:.3}ms/{}",
                     stage.label(),
-                    totals_ns[stage as usize] / 1_000_000.0,
-                    counts[stage as usize]
+                    self.nanoseconds[stage as usize] / 1_000_000.0,
+                    self.pass_counts[stage as usize]
                 )
             })
             .collect::<Vec<_>>()
             .join(" ");
-        Ok(format!(
+        format!(
             "gpu_process_scan_stages total={:.3}ms {fields}",
-            totals_ns.iter().sum::<f64>() / 1_000_000.0
-        ))
+            self.nanoseconds.iter().sum::<f64>() / 1_000_000.0
+        )
     }
 }
 
@@ -400,46 +526,13 @@ impl PackedScanModel {
         })
     }
 
-    fn module_shader_source(&self, transform_workgroup_size: usize) -> Result<String> {
-        let mut source = include_str!("gpu_process_scan.wgsl").to_owned();
-        let transform_lanes_per_row = transform_workgroup_size / CHANNELS;
-        let transform_columns_per_lane = HEAD_SIZE / transform_lanes_per_row;
-        for (placeholder, value) in [
-            ("/*__TRANSFORM_WORKGROUP_SIZE__*/", transform_workgroup_size),
-            ("/*__TRANSFORM_LANES_PER_ROW__*/", transform_lanes_per_row),
-            (
-                "/*__TRANSFORM_COLUMNS_PER_LANE__*/",
-                transform_columns_per_lane,
-            ),
-        ] {
-            source = source.replace(placeholder, &value.to_string());
-        }
-        let mut lane_sum =
-            String::from("fn transform_lane_sum(value: f32) -> f32 {\n    var sum = value;\n");
-        let mut lane_delta = 1usize;
-        while lane_delta < transform_lanes_per_row {
-            lane_sum.push_str(&format!(
-                "    sum += subgroupShuffleXor(sum, {lane_delta}u);\n"
-            ));
-            lane_delta *= 2;
-        }
-        lane_sum.push_str("    return sum;\n}\n");
-        source = source.replace("/*__TRANSFORM_LANE_SUM__*/", &lane_sum);
-        source = source.replace(
-            "/*__LINEAR_FUNCTIONS__*/",
-            &linear_functions(&[
-                ("x", "x", "0u"),
-                ("norm", "norm_values", "0u"),
-                ("tmp0", "tmp0", "0u"),
-                ("tmp1", "tmp1", "0u"),
-                ("v", "tmp0", "V_OFFSET"),
-                ("a", "tmp1", "A_OFFSET"),
-                ("d", "tmp1", "D_OFFSET"),
-                ("g", "extra", "G_OFFSET"),
-                ("out", "extra", "OUT_OFFSET"),
-            ]),
-        );
-        ensure_no_placeholders(source)
+    fn module_shader_source(
+        &self,
+        transform_workgroup_size: usize,
+        precision: crate::state_precision::StatePrecision,
+    ) -> Result<String> {
+        scan_module_shader_source(transform_workgroup_size)
+            .map(|source| state_shader(source, precision))
     }
 
     fn head_shader_source(&self) -> Result<String> {
@@ -485,11 +578,57 @@ impl PackedScanModel {
     }
 }
 
+/// Build the model-independent RWKV-7 associative recurrence shader used by
+/// both V1 processing and binary-model's typed resident-state executor. The learned
+/// layer metadata/weights remain model-specific buffers; only the recurrence
+/// scheduling machinery is shared.
+pub(super) fn scan_module_shader_source(transform_workgroup_size: usize) -> Result<String> {
+    let mut source = include_str!("gpu_process_scan.wgsl").to_owned();
+    let transform_lanes_per_row = transform_workgroup_size / CHANNELS;
+    let transform_columns_per_lane = HEAD_SIZE / transform_lanes_per_row;
+    for (placeholder, value) in [
+        ("/*__TRANSFORM_WORKGROUP_SIZE__*/", transform_workgroup_size),
+        ("/*__TRANSFORM_LANES_PER_ROW__*/", transform_lanes_per_row),
+        (
+            "/*__TRANSFORM_COLUMNS_PER_LANE__*/",
+            transform_columns_per_lane,
+        ),
+    ] {
+        source = source.replace(placeholder, &value.to_string());
+    }
+    let mut lane_sum =
+        String::from("fn transform_lane_sum(value: f32) -> f32 {\n    var sum = value;\n");
+    let mut lane_delta = 1usize;
+    while lane_delta < transform_lanes_per_row {
+        lane_sum.push_str(&format!(
+            "    sum += subgroupShuffleXor(sum, {lane_delta}u);\n"
+        ));
+        lane_delta *= 2;
+    }
+    lane_sum.push_str("    return sum;\n}\n");
+    source = source.replace("/*__TRANSFORM_LANE_SUM__*/", &lane_sum);
+    source = source.replace(
+        "/*__LINEAR_FUNCTIONS__*/",
+        &linear_functions(&[
+            ("x", "x", "0u"),
+            ("norm", "norm_values", "0u"),
+            ("tmp0", "tmp0", "0u"),
+            ("tmp1", "tmp1", "0u"),
+            ("v", "tmp0", "V_OFFSET"),
+            ("a", "tmp1", "A_OFFSET"),
+            ("d", "tmp1", "D_OFFSET"),
+            ("g", "extra", "G_OFFSET"),
+            ("out", "extra", "OUT_OFFSET"),
+        ]),
+    );
+    ensure_no_placeholders(source)
+}
+
 fn ensure_no_placeholders(source: String) -> Result<String> {
     if source.contains("/*__") {
         bail!("internal GPU scan shader has an unresolved placeholder");
     }
-    Ok(source)
+    Ok(fp16_storage_shader(source))
 }
 
 fn linear_functions(sources: &[(&str, &str, &str)]) -> String {
@@ -558,10 +697,38 @@ struct ProcessPipelines {
     gather_evicted_state: wgpu::ComputePipeline,
     gather_arena_state: wgpu::ComputePipeline,
     scatter_arena_state: wgpu::ComputePipeline,
+    validate_half_state: wgpu::ComputePipeline,
     module_bind_group_layout: wgpu::BindGroupLayout,
     dispatch_bind_group_layout: wgpu::BindGroupLayout,
     state_transfer_bind_group_layout: wgpu::BindGroupLayout,
     arena_transfer_bind_group_layout: wgpu::BindGroupLayout,
+}
+
+/// Model-independent subset of V1's accepted associative-scan pipelines.
+///
+/// binary-model supplies its own feature projection, binary head, typed topology, and
+/// sharded authoritative state arena. Sharing this exact module core keeps the
+/// expensive RWKV-7 recurrence organized identically without coupling either
+/// model's public state or output contract to the other.
+pub(super) struct AssociativeScanPipelines {
+    pub(super) gather: wgpu::ComputePipeline,
+    pub(super) scatter: wgpu::ComputePipeline,
+    pub(super) prepare_layer: wgpu::ComputePipeline,
+    pub(super) prepare_layer_fused_rows: wgpu::ComputePipeline,
+    pub(super) build_transforms: wgpu::ComputePipeline,
+    pub(super) build_transforms_state_only: wgpu::ComputePipeline,
+    pub(super) scan_transforms: wgpu::ComputePipeline,
+    pub(super) replay_chunks: wgpu::ComputePipeline,
+    pub(super) replay_chunks_state_only: wgpu::ComputePipeline,
+    pub(super) finish_time: wgpu::ComputePipeline,
+    pub(super) finish_channel: wgpu::ComputePipeline,
+    pub(super) finish_channel_fused_rows: wgpu::ComputePipeline,
+    pub(super) module_bind_group_layout: wgpu::BindGroupLayout,
+    pub(super) dispatch_bind_group_layout: wgpu::BindGroupLayout,
+    pub(super) topology_bind_group_layout: wgpu::BindGroupLayout,
+    pub(super) transform_workgroup_size: usize,
+    pub(super) precise_decay: bool,
+    pub(super) independent_replay_heads: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -616,6 +783,7 @@ impl CpuStateSyncProfile {
 }
 
 struct FullyResidentSyncChunk {
+    half_storage: bool,
     kind: ModuleKind,
     layers: usize,
     keys: Vec<Option<i64>>,
@@ -631,6 +799,7 @@ struct PendingStateReadback {
 }
 
 pub(super) struct GpuProcessScan {
+    state_precision: crate::state_precision::StatePrecision,
     context: GpuContext,
     packed: PackedScanModel,
     pipelines: ProcessPipelines,
@@ -673,13 +842,16 @@ pub(super) struct GpuProcessScan {
     cpu_state_sync_profile: CpuStateSyncProfile,
     last_cpu_state_sync_profile: CpuStateSyncProfile,
     feature_state_clone_ns: u128,
+    feature_state_journal_ns: u128,
     feature_prepare_ns: u128,
     last_feature_state_clone_ns: u128,
+    last_feature_state_journal_ns: u128,
     last_feature_prepare_ns: u128,
 }
 
 impl GpuProcessScan {
     pub(super) fn new(rnn: &NativeRnn) -> Result<Self> {
+        let weights = rnn.v1_weights()?;
         let context = GpuContext::new(GpuOperation::Process)?;
         ensure!(
             context.limits.max_storage_buffers_per_shader_stage >= 19,
@@ -690,7 +862,7 @@ impl GpuProcessScan {
             context.limits.max_compute_invocations_per_workgroup >= 256,
             "GPU compute workgroups are too small for associative scan"
         );
-        let packed = PackedScanModel::from_weights(&rnn.weights)?;
+        let packed = PackedScanModel::from_weights(weights)?;
         let weight_buffer = context.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("rwkv-srs scan FP32 model weights"),
             contents: bytemuck::cast_slice(&packed.values),
@@ -713,6 +885,7 @@ impl GpuProcessScan {
                 &packed,
                 transform_workgroup_size,
                 fused_row_batched_projections.any(),
+                rnn.state_precision,
             ) {
                 Ok(pipelines) => {
                     selected = Some((transform_workgroup_size, pipelines));
@@ -733,6 +906,7 @@ impl GpuProcessScan {
             && pipelines.finish_channel_fused_rows.is_some();
         Ok(Self {
             buffers: ProcessBufferCache::new(),
+            state_precision: rnn.state_precision,
             deferred_states: DeferredProcessStates::default(),
             resident_states: std::array::from_fn(|_| None),
             fully_resident_states: std::array::from_fn(|_| None),
@@ -776,8 +950,10 @@ impl GpuProcessScan {
             cpu_state_sync_profile: CpuStateSyncProfile::default(),
             last_cpu_state_sync_profile: CpuStateSyncProfile::default(),
             feature_state_clone_ns: 0,
+            feature_state_journal_ns: 0,
             feature_prepare_ns: 0,
             last_feature_state_clone_ns: 0,
+            last_feature_state_journal_ns: 0,
             last_feature_prepare_ns: 0,
         })
     }
@@ -796,6 +972,11 @@ impl GpuProcessScan {
         dict.set_item("shader_f16", self.context.shader_f16)?;
         dict.set_item("timestamp_queries", self.context.timestamp_queries)?;
         dict.set_item("subgroup_operations", self.context.subgroup_operations)?;
+        dict.set_item("feature_retry_count", self.context.feature_retry_count)?;
+        dict.set_item(
+            "feature_fallback_reason",
+            self.context.feature_fallback_reason.as_deref(),
+        )?;
         dict.set_item("subgroup_min_size", self.context.info.subgroup_min_size)?;
         dict.set_item("subgroup_max_size", self.context.info.subgroup_max_size)?;
         dict.set_item(
@@ -815,7 +996,14 @@ impl GpuProcessScan {
             "max_compute_workgroups_per_dimension",
             self.context.limits.max_compute_workgroups_per_dimension,
         )?;
-        dict.set_item("state_storage", "float32")?;
+        dict.set_item(
+            "state_storage",
+            if self.state_precision == crate::state_precision::StatePrecision::Fp16 {
+                "card-note-f16-other-f32"
+            } else {
+                "float32"
+            },
+        )?;
         dict.set_item("weight_storage", "float32")?;
         dict.set_item("arithmetic", "float32")?;
         dict.set_item("transform_workgroup_size", self.transform_workgroup_size)?;
@@ -960,6 +1148,11 @@ impl GpuProcessScan {
             self.last_cpu_state_sync_profile,
         )?;
         dict.set_item("feature_state_clone_ns", self.feature_state_clone_ns)?;
+        dict.set_item("feature_state_journal_ns", self.feature_state_journal_ns)?;
+        dict.set_item(
+            "last_feature_state_journal_ns",
+            self.last_feature_state_journal_ns,
+        )?;
         dict.set_item("feature_prepare_ns", self.feature_prepare_ns)?;
         dict.set_item(
             "last_feature_state_clone_ns",
@@ -976,6 +1169,7 @@ impl ProcessPipelines {
         packed: &PackedScanModel,
         transform_workgroup_size: usize,
         fused_row_batched_projections: bool,
+        precision: crate::state_precision::StatePrecision,
     ) -> Result<Self> {
         let module_bind_group_layout =
             context
@@ -1025,7 +1219,7 @@ impl ProcessPipelines {
                     immediate_size: 0,
                 });
 
-        let module_source = packed.module_shader_source(transform_workgroup_size)?;
+        let module_source = packed.module_shader_source(transform_workgroup_size, precision)?;
         let module_shader = compile_shader(context, "rwkv-srs associative scan", module_source)?;
         let prepare_layer = compute_pipeline(
             context,
@@ -1081,7 +1275,10 @@ impl ProcessPipelines {
                 let fused_shader = compile_shader(
                     context,
                     "rwkv-srs fused row-batched projections",
-                    include_str!("gpu_process_fused_projections.wgsl").to_owned(),
+                    state_shader(
+                        include_str!("gpu_process_fused_projections.wgsl").to_owned(),
+                        precision,
+                    ),
                 )?;
                 let prepare = compute_pipeline(
                     context,
@@ -1281,7 +1478,7 @@ impl ProcessPipelines {
         let arena_transfer_shader = compile_shader(
             context,
             "rwkv-srs fully resident arena transfer",
-            include_str!("gpu_process_arena.wgsl").to_owned(),
+            fp16_storage_shader(include_str!("gpu_process_arena.wgsl").to_owned()),
         )?;
         let gather_arena_state = compute_pipeline(
             context,
@@ -1293,6 +1490,12 @@ impl ProcessPipelines {
             context,
             &arena_transfer_shader,
             "scatter_arena_state",
+            Some(&arena_transfer_pipeline_layout),
+        )?;
+        let validate_half_state = compute_pipeline(
+            context,
+            &arena_transfer_shader,
+            "validate_half_state",
             Some(&arena_transfer_pipeline_layout),
         )?;
         context
@@ -1319,10 +1522,317 @@ impl ProcessPipelines {
             gather_evicted_state,
             gather_arena_state,
             scatter_arena_state,
+            validate_half_state,
             module_bind_group_layout,
             dispatch_bind_group_layout,
             state_transfer_bind_group_layout,
             arena_transfer_bind_group_layout,
+        })
+    }
+}
+
+impl AssociativeScanPipelines {
+    /// Compile the same recurrence/scan/fused-projection shaders selected by
+    /// V1, but leave feature encoding, output heads, and state transport to the
+    /// caller. Trying the adapter-qualified workgroup sizes in V1's order also
+    /// preserves its cross-vendor fallback behavior.
+    pub(super) fn new(context: &GpuContext) -> Result<Self> {
+        Self::new_for_rows(context, false, false, false, Default::default())
+    }
+
+    pub(super) fn new_variable_rows(
+        context: &GpuContext,
+        precise_decay: bool,
+        independent_replay_heads: bool,
+        precision: crate::state_precision::StatePrecision,
+    ) -> Result<Self> {
+        Self::new_for_rows(
+            context,
+            true,
+            precise_decay,
+            independent_replay_heads,
+            precision,
+        )
+    }
+
+    fn new_for_rows(
+        context: &GpuContext,
+        variable_rows: bool,
+        precise_decay: bool,
+        independent_replay_heads: bool,
+        precision: crate::state_precision::StatePrecision,
+    ) -> Result<Self> {
+        ensure!(
+            context.limits.max_storage_buffers_per_shader_stage >= 19,
+            "GPU exposes only {} storage buffers per shader stage; associative scan needs 19",
+            context.limits.max_storage_buffers_per_shader_stage
+        );
+        ensure!(
+            context.limits.max_compute_invocations_per_workgroup >= 256,
+            "GPU compute workgroups are too small for associative scan"
+        );
+        let mut failures = Vec::new();
+        for transform_workgroup_size in transform_workgroup_sizes(context)? {
+            match Self::new_with_workgroup(
+                context,
+                transform_workgroup_size,
+                variable_rows,
+                precise_decay,
+                independent_replay_heads,
+                precision,
+            ) {
+                Ok(pipelines) => return Ok(pipelines),
+                Err(error) => failures.push(format!(
+                    "{transform_workgroup_size} transform lanes: {error:#}"
+                )),
+            }
+        }
+        bail!(
+            "GPU could not compile the shared associative-scan pipelines: {}",
+            failures.join("; ")
+        )
+    }
+
+    fn new_with_workgroup(
+        context: &GpuContext,
+        transform_workgroup_size: usize,
+        variable_rows: bool,
+        precise_decay: bool,
+        independent_replay_heads: bool,
+        precision: crate::state_precision::StatePrecision,
+    ) -> Result<Self> {
+        let module_bind_group_layout =
+            context
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("rwkv-srs shared scan module resources"),
+                    entries: &(0..19)
+                        .map(|binding| wgpu::BindGroupLayoutEntry {
+                            binding,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage {
+                                    read_only: matches!(binding, 0 | 1 | 12 | 13 | 14 | 15),
+                                },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        })
+                        .collect::<Vec<_>>(),
+                });
+        let dispatch_bind_group_layout =
+            context
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("rwkv-srs shared scan dispatch parameters"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    }],
+                });
+        let module_pipeline_layout =
+            context
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("rwkv-srs shared scan module pipeline layout"),
+                    bind_group_layouts: &[
+                        Some(&module_bind_group_layout),
+                        Some(&dispatch_bind_group_layout),
+                    ],
+                    immediate_size: 0,
+                });
+        let module_shader = compile_shader(
+            context,
+            "rwkv-srs shared associative scan",
+            state_shader(
+                if variable_rows {
+                    variable_rows::shader_source(
+                        transform_workgroup_size,
+                        precise_decay,
+                        independent_replay_heads,
+                    )?
+                } else {
+                    scan_module_shader_source(transform_workgroup_size)?
+                },
+                precision,
+            ),
+        )?;
+        let prepare_layer = compute_pipeline(
+            context,
+            &module_shader,
+            "prepare_layer",
+            Some(&module_pipeline_layout),
+        )?;
+        let build_transforms = compute_pipeline(
+            context,
+            &module_shader,
+            "build_chunk_transforms",
+            Some(&module_pipeline_layout),
+        )?;
+        let build_transforms_state_only = compute_pipeline(
+            context,
+            &module_shader,
+            "build_chunk_transforms_state_only",
+            Some(&module_pipeline_layout),
+        )?;
+        let scan_transforms = compute_pipeline(
+            context,
+            &module_shader,
+            "scan_chunk_transforms",
+            Some(&module_pipeline_layout),
+        )?;
+        let replay_chunks = compute_pipeline(
+            context,
+            &module_shader,
+            "replay_chunks",
+            Some(&module_pipeline_layout),
+        )?;
+        let replay_chunks_state_only = compute_pipeline(
+            context,
+            &module_shader,
+            "replay_chunks_state_only",
+            Some(&module_pipeline_layout),
+        )?;
+        let finish_time = compute_pipeline(
+            context,
+            &module_shader,
+            "finish_time_mixer",
+            Some(&module_pipeline_layout),
+        )?;
+        let finish_channel = compute_pipeline(
+            context,
+            &module_shader,
+            "finish_channel_mixer",
+            Some(&module_pipeline_layout),
+        )?;
+        let fused_shader = compile_shader(
+            context,
+            "rwkv-srs shared fused row-batched projections",
+            state_shader(
+                if variable_rows {
+                    variable_rows::fused_shader_source(precise_decay)?
+                } else {
+                    include_str!("gpu_process_fused_projections.wgsl").to_owned()
+                },
+                precision,
+            ),
+        )?;
+        let prepare_layer_fused_rows = compute_pipeline(
+            context,
+            &fused_shader,
+            "prepare_layer_fused_rows",
+            Some(&module_pipeline_layout),
+        )?;
+        let finish_channel_fused_rows = compute_pipeline(
+            context,
+            &fused_shader,
+            "finish_channel_mixer_fused_rows",
+            Some(&module_pipeline_layout),
+        )?;
+
+        let topology_bind_group_layout =
+            context
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("rwkv-srs shared scan topology resources"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                    ],
+                });
+        let topology_pipeline_layout =
+            context
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("rwkv-srs shared scan topology pipeline layout"),
+                    bind_group_layouts: &[Some(&topology_bind_group_layout)],
+                    immediate_size: 0,
+                });
+        let topology_shader = compile_shader(
+            context,
+            "rwkv-srs shared scan topology",
+            include_str!("gpu_process_topology.wgsl").to_owned(),
+        )?;
+        let gather = compute_pipeline(
+            context,
+            &topology_shader,
+            "gather",
+            Some(&topology_pipeline_layout),
+        )?;
+        let scatter = compute_pipeline(
+            context,
+            &topology_shader,
+            "scatter",
+            Some(&topology_pipeline_layout),
+        )?;
+        context
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .context("shared associative scan pipeline compilation failed")?;
+        Ok(Self {
+            gather,
+            scatter,
+            prepare_layer,
+            prepare_layer_fused_rows,
+            build_transforms,
+            build_transforms_state_only,
+            scan_transforms,
+            replay_chunks,
+            replay_chunks_state_only,
+            finish_time,
+            finish_channel,
+            finish_channel_fused_rows,
+            module_bind_group_layout,
+            dispatch_bind_group_layout,
+            topology_bind_group_layout,
+            transform_workgroup_size,
+            precise_decay,
+            independent_replay_heads,
         })
     }
 }
@@ -1382,6 +1892,11 @@ enum ModuleKind {
 }
 
 impl ModuleKind {
+    fn half_storage(self, precision: crate::state_precision::StatePrecision) -> bool {
+        precision == crate::state_precision::StatePrecision::Fp16
+            && matches!(self, Self::Card | Self::Note)
+    }
+
     const ALL: [Self; 5] = [
         Self::Card,
         Self::Deck,
@@ -1562,8 +2077,9 @@ struct FullyResidentModuleState {
 }
 
 impl FullyResidentModuleState {
-    fn new(context: &GpuContext, layers: usize) -> Result<Self> {
-        let state_stride = layers * STATE_LAYER_ELEMENTS;
+    fn new(context: &GpuContext, layers: usize, half_storage: bool) -> Result<Self> {
+        // Stride in u32 words: two FP16 state values share each word.
+        let state_stride = layers * STATE_LAYER_ELEMENTS / if half_storage { 2 } else { 1 };
         let advertised_bytes = context
             .limits
             .max_buffer_size
@@ -2015,7 +2531,7 @@ impl ModulePlan {
                         flat_state.layers() == layers,
                         "flat GPU scan recurrent state has the wrong layer count"
                     );
-                    state_values.extend_from_slice(flat_state.values());
+                    state_values.extend_from_slice(&flat_state.values());
                 } else {
                     append_module_state(&mut state_values, state, layers)?;
                 }
@@ -2070,6 +2586,13 @@ impl ModulePlan {
                 });
             }
 
+            // Per-answer rounding is nonlinear: affine prefix scans cannot
+            // reproduce it. Replay each card/note's whole stream sequentially.
+            let chunk_reviews = if kind.half_storage(rnn.state_precision) {
+                stream.rows.len()
+            } else {
+                chunk_reviews
+            };
             let final_chunk_count = stream.rows.len().div_ceil(chunk_reviews);
             let transform_start = transform_metadata.len();
             let transform_count = final_chunk_count.saturating_sub(1);
@@ -2773,6 +3296,12 @@ impl GpuProcessScan {
         fully_resident_enabled: bool,
     ) -> Result<GpuScanProcessOutput> {
         let total_start = Instant::now();
+        if self.state_precision == crate::state_precision::StatePrecision::Fp16 {
+            ensure!(
+                fully_resident_enabled && defer_cpu_state,
+                "FP16 card/note processing requires resident GPU storage; use CPU fallback if unavailable"
+            );
+        }
         self.last_fused_row_batched_prepare = false;
         self.last_fused_row_batched_channel = false;
         debug_assert!(!fully_resident_enabled || defer_cpu_state);
@@ -2805,19 +3334,26 @@ impl GpuProcessScan {
         if fully_resident_enabled {
             for (module_index, kind) in ModuleKind::ALL.into_iter().enumerate() {
                 if self.fully_resident_states[module_index].is_none() {
-                    self.fully_resident_states[module_index] =
-                        Some(FullyResidentModuleState::new(&self.context, kind.layers())?);
+                    self.fully_resident_states[module_index] = Some(FullyResidentModuleState::new(
+                        &self.context,
+                        kind.layers(),
+                        kind.half_storage(self.state_precision),
+                    )?);
                 }
             }
         }
         let mut plans = Vec::with_capacity(5);
+        let layer_counts: [usize; 5] = {
+            let weights = rnn.v1_weights()?;
+            std::array::from_fn(|module_index| weights.rwkv_modules[module_index].blocks.len())
+        };
         for (module_index, kind) in ModuleKind::ALL.into_iter().enumerate() {
             plans.push(ModulePlan::build(
                 rnn,
                 &self.deferred_states,
                 &ids,
                 kind,
-                rnn.weights.rwkv_modules[module_index].blocks.len(),
+                layer_counts[module_index],
                 chunk_reviews,
                 if resident_enabled {
                     self.resident_states[module_index].as_ref()
@@ -2990,6 +3526,9 @@ impl GpuProcessScan {
                         + usize::from(
                             resources.resident_state.is_some() && !plan.evicted_keys.is_empty(),
                         )
+                        // Half successors are validated before publication.
+                        // Those timestamped passes are separate from transfers.
+                        + usize::from(plan.kind.half_storage(self.state_precision))
                         + resources.arena.as_ref().map_or(0, |arena| {
                             usize::from(arena.host_transfer_count > 0)
                                 + arena
@@ -3119,7 +3658,7 @@ impl GpuProcessScan {
                         &FourU32 {
                             first: state_stride as u32,
                             second: shard.gather_count as u32,
-                            third: 0,
+                            third: u32::from(plan.kind.half_storage(self.state_precision)),
                             fourth: 0,
                         },
                     )?;
@@ -3394,6 +3933,59 @@ impl GpuProcessScan {
             );
         }
 
+        let validation_words: usize = plans
+            .iter()
+            .filter(|plan| plan.kind.half_storage(self.state_precision))
+            .map(|plan| (plan.layers * STATE_LAYER_ELEMENTS).div_ceil(256) * plan.keys.len())
+            .sum();
+        let validation_bytes = validation_words * size_of::<u32>();
+        let validation_buffer = (validation_words != 0).then(|| {
+            self.context.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rwkv-srs half state validation flags"),
+                size: validation_bytes as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        });
+        if let Some(flags) = validation_buffer.as_ref() {
+            let mut word_offset = 0;
+            for (plan, resources) in plans.iter().zip(&module_resources) {
+                if !plan.kind.half_storage(self.state_precision) {
+                    continue;
+                }
+                let stride = plan.layers * STATE_LAYER_ELEMENTS;
+                let params = uniform_buffer(
+                    &self.context,
+                    "rwkv-srs half validation parameters",
+                    &FourU32 {
+                        first: stride as u32,
+                        second: plan.keys.len() as u32,
+                        third: 0,
+                        fourth: word_offset as u32,
+                    },
+                )?;
+                let bindings = arena_transfer_bind_group(
+                    &self.context,
+                    &self.pipelines.arena_transfer_bind_group_layout,
+                    &resources.next_state,
+                    flags,
+                    &resources.state_sources,
+                    &params,
+                );
+                dispatch_profiled_2d(
+                    &mut encoder,
+                    "rwkv-srs validate half successor state",
+                    &self.pipelines.validate_half_state,
+                    &bindings,
+                    stride.div_ceil(256) as u32,
+                    plan.keys.len() as u32,
+                    &mut timestamp_profile,
+                    GpuTimestampStage::StateValidation,
+                );
+                word_offset += stride.div_ceil(256) * plan.keys.len();
+            }
+        }
+
         let probability_offset = 0usize;
         let ahead_offset = align_up(probability_bytes, 4);
         let weights_offset = ahead_offset
@@ -3422,6 +4014,8 @@ impl GpuProcessScan {
             readback_size += bytes;
             let _ = resources;
         }
+        let validation_offset = align_up(readback_size, 4);
+        readback_size = validation_offset + validation_bytes;
         let timestamp_offset = align_up(readback_size, std::mem::align_of::<u64>());
         let timestamp_bytes = timestamp_profile
             .as_ref()
@@ -3435,6 +4029,15 @@ impl GpuProcessScan {
         }
         self.buffers.readbacks[0].ensure(&self.context, readback_size)?;
         let readback = self.buffers.readbacks[0].cloned();
+        if let Some(flags) = validation_buffer.as_ref() {
+            encoder.copy_buffer_to_buffer(
+                flags,
+                0,
+                &readback,
+                validation_offset as u64,
+                validation_bytes as u64,
+            );
+        }
         if probability_bytes > 0 {
             encoder.copy_buffer_to_buffer(
                 &probabilities,
@@ -3503,22 +4106,31 @@ impl GpuProcessScan {
         let mapped = readback
             .get_mapped_range(0..readback_size as u64)
             .context("GPU associative scan readback range is unavailable")?;
-        let result = decode_process_readback(
-            rnn,
-            &plans,
-            &mapped,
-            probability_offset,
-            probability_bytes,
-            ahead_offset,
-            weights_offset,
-            curve_bytes,
-            mode,
-            &state_offsets,
-            defer_cpu_state,
-            resident_enabled,
-            fully_resident_enabled,
-            &mut self.deferred_states,
-        );
+        let result = if mapped[validation_offset..validation_offset + validation_bytes]
+            .iter()
+            .any(|byte| *byte != 0)
+        {
+            Err(anyhow::anyhow!(
+                "card/note state cannot be represented as finite FP16 values"
+            ))
+        } else {
+            decode_process_readback(
+                rnn,
+                &plans,
+                &mapped,
+                probability_offset,
+                probability_bytes,
+                ahead_offset,
+                weights_offset,
+                curve_bytes,
+                mode,
+                &state_offsets,
+                defer_cpu_state,
+                resident_enabled,
+                fully_resident_enabled,
+                &mut self.deferred_states,
+            )
+        };
         let timestamp_summary = timestamp_profile
             .as_ref()
             .map(|profile| {
@@ -3557,7 +4169,7 @@ impl GpuProcessScan {
                         &FourU32 {
                             first: state_stride as u32,
                             second: shard.scatter_count as u32,
-                            third: 0,
+                            third: u32::from(plan.kind.half_storage(self.state_precision)),
                             fourth: 0,
                         },
                     )?;
@@ -3650,9 +4262,9 @@ impl GpuProcessScan {
             };
             let kind = ModuleKind::ALL[module_index];
             let layers = kind.layers();
-            let entity_bytes = layers
-                .checked_mul(STATE_LAYER_ELEMENTS)
-                .and_then(|elements| elements.checked_mul(size_of::<f32>()))
+            let entity_bytes = arena
+                .state_stride
+                .checked_mul(size_of::<f32>())
                 .context("fully resident CPU synchronization entity size overflow")?;
             let entities_per_chunk = (FULLY_RESIDENT_SYNC_CHUNK_BYTES / entity_bytes).max(1);
             for shard in arena.shards.iter().filter(|shard| !shard.keys.is_empty()) {
@@ -3667,6 +4279,7 @@ impl GpuProcessScan {
                         .and_then(|entities| entities.checked_mul(entity_bytes))
                         .context("fully resident CPU synchronization offset overflow")?;
                     chunks.push(FullyResidentSyncChunk {
+                        half_storage: kind.half_storage(self.state_precision),
                         kind,
                         layers,
                         keys: chunk_keys.to_vec(),
@@ -3688,7 +4301,8 @@ impl GpuProcessScan {
         self.last_shared_cpu_state_view_chunks = 0;
         self.last_shared_cpu_state_view_entities = 0;
         let use_shared_cpu_state_views = shared_cpu_state_views_enabled();
-        let use_flat_cpu_state = self.flat_cpu_state;
+        let use_flat_cpu_state = self.flat_cpu_state
+            || self.state_precision == crate::state_precision::StatePrecision::Fp16;
         let mut pending_flat_state = FlatNativeRnnState::default();
         for module_index in 0..self.resident_states.len() {
             let Some(resident) = self.resident_states[module_index].as_ref() else {
@@ -3791,10 +4405,7 @@ impl GpuProcessScan {
                 let result: Result<()> = (|| {
                     if use_flat_cpu_state {
                         let copy_start = Instant::now();
-                        let values = Arc::new(copy_flat_state_values(cast_f32_slice(
-                            &mapped,
-                            "fully resident recurrent state",
-                        )?));
+                        let values = flat_values_from_readback(chunk.half_storage, &mapped)?;
                         profile.flat_copy_ns += copy_start.elapsed().as_nanos();
                         let insert_start = Instant::now();
                         append_flat_states_for_keys(
@@ -3855,7 +4466,7 @@ impl GpuProcessScan {
     }
 }
 
-fn scan_chunk_reviews() -> Result<usize> {
+pub(super) fn scan_chunk_reviews() -> Result<usize> {
     match std::env::var("RWKV_SRS_GPU_PROCESS_SCAN_CHUNK") {
         Ok(value) => {
             let parsed = value
@@ -4161,17 +4772,20 @@ fn append_flat_states_for_keys(
     kind: ModuleKind,
     layers: usize,
     keys: &[Option<i64>],
-    values: Arc<Vec<f32>>,
+    values: FlatStateValues,
 ) -> Result<()> {
     let entity_stride = layers
         .checked_mul(STATE_LAYER_ELEMENTS)
         .context("flat CPU recurrent-state stride overflow")?;
     ensure!(
-        values.len() == keys.len() * entity_stride,
+        match &values {
+            FlatStateValues::F32(v) => v.len(),
+            FlatStateValues::F16(v) => v.len(),
+        } == keys.len() * entity_stride,
         "GPU scan returned malformed flat CPU recurrent state"
     );
     for (entity, key) in keys.iter().copied().enumerate() {
-        let state = FlatNativeRnnModuleState::from_shared_values(values.clone(), entity, layers)?;
+        let state = FlatNativeRnnModuleState::from_storage(values.clone(), entity, layers)?;
         let previous = match kind {
             ModuleKind::Card => pending.card_states.insert(key.expect("card key"), state),
             ModuleKind::Deck => pending.deck_states.insert(key.expect("deck key"), state),
@@ -4187,6 +4801,22 @@ fn append_flat_states_for_keys(
         );
     }
     Ok(())
+}
+
+fn flat_values_from_readback(half_storage: bool, bytes: &[u8]) -> Result<FlatStateValues> {
+    if half_storage {
+        let values: &[half::f16] = bytemuck::try_cast_slice(bytes)
+            .map_err(|error| anyhow!("malformed FP16 state readback: {error}"))?;
+        ensure!(
+            values.iter().all(|value| value.is_finite()),
+            "FP16 state overflow or non-finite value"
+        );
+        Ok(FlatStateValues::F16(Arc::new(values.to_vec())))
+    } else {
+        Ok(FlatStateValues::F32(Arc::new(copy_flat_state_values(
+            cast_f32_slice(bytes, "fully resident recurrent state")?,
+        ))))
+    }
 }
 
 fn copy_flat_state_values(values: &[f32]) -> Vec<f32> {
@@ -4310,10 +4940,7 @@ fn materialize_flat_state_readback(
     profile.pipelined_chunks += 1;
     let result = (|| {
         let copy_start = Instant::now();
-        let values = Arc::new(copy_flat_state_values(cast_f32_slice(
-            &mapped,
-            "pipelined fully resident recurrent state",
-        )?));
+        let values = flat_values_from_readback(pending.chunk.half_storage, &mapped)?;
         profile.flat_copy_ns += copy_start.elapsed().as_nanos();
         let insert_start = Instant::now();
         append_flat_states_for_keys(
@@ -4951,14 +5578,67 @@ fn max_safe_process_prefix(
     max_reviews
 }
 
-fn prepare_process_feature_candidate(
-    deterministic: &FeatureState,
+enum ProcessFeatureCandidate<'a> {
+    Cloned {
+        target: &'a mut FeatureState,
+        candidate: FeatureState,
+    },
+    Sparse(BatchDeterministicTransaction<'a>),
+}
+
+impl ProcessFeatureCandidate<'_> {
+    fn state_mut(&mut self) -> &mut FeatureState {
+        match self {
+            Self::Cloned { candidate, .. } => candidate,
+            Self::Sparse(transaction) => transaction.state_mut(),
+        }
+    }
+
+    fn commit(self) {
+        match self {
+            Self::Cloned { target, candidate } => *target = candidate,
+            Self::Sparse(transaction) => transaction.commit(),
+        }
+    }
+}
+
+struct PreparedProcessFeatures<'a> {
+    candidate: ProcessFeatureCandidate<'a>,
+    ids: Vec<ReviewIds>,
+    features: Vec<f32>,
+    clone_ns: u128,
+    journal_ns: u128,
+    prepare_ns: u128,
+}
+
+fn sparse_feature_state_for_batch(setting: Option<&str>, reviews: usize, cards: usize) -> bool {
+    // Capturing every old entry is more expensive than cloning whole B-trees.
+    // The review count is a cheap conservative upper bound on touched cards;
+    // retain cloning for cold/broad batches, including duplicate-heavy ones.
+    setting != Some("0") && reviews > 0 && reviews <= cards / 2
+}
+
+fn prepare_process_feature_candidate<'a>(
+    deterministic: &'a mut FeatureState,
     inputs: &[ReviewInput],
+    normalized_ids: &[ReviewIds],
     mode: GpuProcessScanMode,
-) -> PyResult<(FeatureState, Vec<ReviewIds>, Vec<f32>, u128, u128)> {
-    let clone_start = Instant::now();
-    let mut candidate = deterministic.clone();
-    let clone_ns = clone_start.elapsed().as_nanos();
+    sparse: bool,
+) -> PyResult<PreparedProcessFeatures<'a>> {
+    let staging_start = Instant::now();
+    let mut candidate = if sparse {
+        ProcessFeatureCandidate::Sparse(BatchDeterministicTransaction::new(
+            deterministic,
+            normalized_ids,
+        ))
+    } else {
+        let candidate = deterministic.clone();
+        ProcessFeatureCandidate::Cloned {
+            target: deterministic,
+            candidate,
+        }
+    };
+    let staging_ns = staging_start.elapsed().as_nanos();
     let feature_start = Instant::now();
     let mut ids = Vec::with_capacity(inputs.len());
     let feature_values = inputs
@@ -4969,19 +5649,21 @@ fn prepare_process_feature_candidate(
     for input in inputs {
         ids.push(if mode == GpuProcessScanMode::StateOnly {
             candidate
+                .state_mut()
                 .append_process_feature_only(input, &mut features)
                 .map_err(py_value_error)?
         } else {
-            feature_prepass_step_into(&mut candidate, input, &mut features)?
+            feature_prepass_step_into(candidate.state_mut(), input, &mut features)?
         });
     }
-    Ok((
+    Ok(PreparedProcessFeatures {
         candidate,
         ids,
         features,
-        clone_ns,
-        feature_start.elapsed().as_nanos(),
-    ))
+        clone_ns: if sparse { 0 } else { staging_ns },
+        journal_ns: if sparse { staging_ns } else { 0 },
+        prepare_ns: feature_start.elapsed().as_nanos(),
+    })
 }
 
 fn append_process_output(
@@ -5020,7 +5702,31 @@ impl NativeRnn {
     ) -> PyResult<Option<Py<PyDict>>> {
         self.gpu_process_scan
             .as_ref()
-            .map(|processor| processor.to_pydict(py))
+            .map(|processor| {
+                let result = processor.to_pydict(py)?;
+                let dict = result.bind(py);
+                let states = self
+                    .flat_cpu_state
+                    .card_states
+                    .values()
+                    .chain(self.flat_cpu_state.note_states.values());
+                let (mut bytes, mut half_entities) = (0usize, 0usize);
+                for state in states {
+                    bytes += state.stored_bytes();
+                    half_entities += usize::from(state.is_f16());
+                }
+                dict.set_item("flat_cpu_card_note_bytes", bytes)?;
+                dict.set_item("flat_cpu_card_note_half_entities", half_entities)?;
+                dict.set_item(
+                    "resident_entities_by_module",
+                    processor
+                        .fully_resident_states
+                        .iter()
+                        .map(|state| state.as_ref().map_or(0, FullyResidentModuleState::len))
+                        .collect::<Vec<_>>(),
+                )?;
+                Ok(result)
+            })
             .transpose()
     }
 
@@ -5039,6 +5745,7 @@ pub(super) fn process_reviews_gpu_scan_with_state(
     committed_rows: &mut usize,
     output: &mut GpuScanProcessOutput,
 ) -> PyResult<()> {
+    rnn.require_v1_model("GPU process_many")?;
     let mode = GpuProcessScanMode::process(return_curves);
     *committed_rows = 0;
     *output = (
@@ -5077,6 +5784,7 @@ pub(super) fn process_review_inputs_gpu_scan_with_state(
     committed_rows: &mut usize,
     output: &mut GpuScanProcessOutput,
 ) -> PyResult<()> {
+    rnn.require_v1_model("GPU process_many")?;
     let mode = GpuProcessScanMode::process(return_curves);
     *committed_rows = 0;
     *output = (
@@ -5110,6 +5818,7 @@ pub(super) fn build_state_only_review_inputs_gpu_scan_with_state(
     fully_resident_state: bool,
     committed_rows: &mut usize,
 ) -> PyResult<()> {
+    rnn.require_v1_model("GPU build_state_only")?;
     *committed_rows = 0;
     let mut output = (Vec::new(), None, None);
     let total_start = Instant::now();
@@ -5173,6 +5882,7 @@ fn process_review_inputs_gpu_scan_with_state_impl(
     processor.last_fully_resident = fully_resident_requested;
     processor.last_fully_resident_commit_ns = 0;
     processor.last_feature_state_clone_ns = 0;
+    processor.last_feature_state_journal_ns = 0;
     processor.last_feature_prepare_ns = 0;
     let normalized_ids = inputs
         .iter()
@@ -5180,6 +5890,7 @@ fn process_review_inputs_gpu_scan_with_state_impl(
         .collect::<Vec<_>>();
     let feature_start = Instant::now();
     let process_start = Instant::now();
+    let sparse_feature_setting = std::env::var("RWKV_SRS_V1_GPU_SPARSE_FEATURE_STATE").ok();
     let result = (|| -> PyResult<()> {
         let resource_limits =
             ProcessResourceLimits::from_context(&processor.context).map_err(py_value_error)?;
@@ -5202,11 +5913,30 @@ fn process_review_inputs_gpu_scan_with_state_impl(
             }
             loop {
                 let end = offset + attempt;
-                let (candidate, ids, features, clone_ns, prepare_ns) =
-                    prepare_process_feature_candidate(deterministic, &inputs[offset..end], mode)?;
+                let sparse_features = sparse_feature_state_for_batch(
+                    sparse_feature_setting.as_deref(),
+                    attempt,
+                    deterministic.card_count,
+                );
+                let PreparedProcessFeatures {
+                    candidate,
+                    ids,
+                    features,
+                    clone_ns,
+                    journal_ns,
+                    prepare_ns,
+                } = prepare_process_feature_candidate(
+                    deterministic,
+                    &inputs[offset..end],
+                    &normalized_ids[offset..end],
+                    mode,
+                    sparse_features,
+                )?;
                 processor.feature_state_clone_ns += clone_ns;
+                processor.feature_state_journal_ns += journal_ns;
                 processor.feature_prepare_ns += prepare_ns;
                 processor.last_feature_state_clone_ns += clone_ns;
+                processor.last_feature_state_journal_ns += journal_ns;
                 processor.last_feature_prepare_ns += prepare_ns;
                 match processor.process(
                     rnn,
@@ -5217,7 +5947,9 @@ fn process_review_inputs_gpu_scan_with_state_impl(
                     fully_resident_active,
                 ) {
                     Ok(batch_output) => {
-                        *deterministic = candidate;
+                        // Publish deterministic state with the successful neural
+                        // prefix, before fallible Python/output materialization.
+                        candidate.commit();
                         offset = end;
                         *committed_rows = offset;
                         append_process_output(output, batch_output, mode)?;
@@ -5232,6 +5964,7 @@ fn process_review_inputs_gpu_scan_with_state_impl(
                         break;
                     }
                     Err(error) if is_gpu_out_of_memory(&error) && fully_resident_active => {
+                        drop(candidate);
                         processor.oom_retries += 1;
                         processor.resident_oom_recoveries += 1;
                         processor
@@ -5245,6 +5978,7 @@ fn process_review_inputs_gpu_scan_with_state_impl(
                         fully_resident_active = false;
                     }
                     Err(error) if is_gpu_out_of_memory(&error) && attempt > 1 => {
+                        drop(candidate);
                         processor.oom_retries += 1;
                         processor.adaptive_splits += 1;
                         processor
@@ -5254,6 +5988,7 @@ fn process_review_inputs_gpu_scan_with_state_impl(
                         attempt = (attempt / 2).max(1);
                     }
                     Err(error) if is_gpu_out_of_memory(&error) && !final_cleanup_attempted => {
+                        drop(candidate);
                         processor.oom_retries += 1;
                         final_cleanup_attempted = true;
                         processor
@@ -5274,7 +6009,10 @@ fn process_review_inputs_gpu_scan_with_state_impl(
                             .context("GPU resident-state OOM recovery did not complete")
                             .map_err(py_gpu_error)?;
                     }
-                    Err(error) => return Err(py_gpu_error(error)),
+                    Err(error) => {
+                        drop(candidate);
+                        return Err(py_gpu_error(error));
+                    }
                 }
             }
         }
@@ -5345,7 +6083,183 @@ pub(super) fn synchronize_gpu_process_state_with_state(rnn: &mut NativeRnn) -> R
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sparse_feature_state_policy_keeps_cold_and_broad_batch_clones() {
+        for setting in [None, Some("1"), Some("other")] {
+            assert!(!super::sparse_feature_state_for_batch(setting, 1, 0));
+            assert!(!super::sparse_feature_state_for_batch(setting, 1, 1));
+            assert!(!super::sparse_feature_state_for_batch(setting, 0, 100));
+            assert!(super::sparse_feature_state_for_batch(setting, 1, 2));
+            assert!(super::sparse_feature_state_for_batch(setting, 50, 100));
+            assert!(!super::sparse_feature_state_for_batch(setting, 51, 100));
+            assert!(!super::sparse_feature_state_for_batch(
+                setting,
+                usize::MAX,
+                usize::MAX
+            ));
+        }
+        assert!(!super::sparse_feature_state_for_batch(Some("0"), 1, 100));
+    }
+
+    #[test]
+    #[ignore = "requires a hardware GPU"]
+    fn gpu_fp16_storage_conversion_matches_cpu_round_to_nearest() -> anyhow::Result<()> {
+        use super::*;
+        use wgpu::util::DeviceExt;
+        let context = GpuContext::new(GpuOperation::Process)?;
+        let mut values = Vec::new();
+        for bits in 0..=u16::MAX {
+            let value = half::f16::from_bits(bits).to_f32();
+            if value.is_finite() {
+                values.push(value);
+                // Exercise halfway cases and both sides of the tie, not just
+                // inputs that are already exactly representable as binary16.
+                for delta in [4095, 4096, 4097] {
+                    values.push(f32::from_bits(value.to_bits().wrapping_add(delta)));
+                }
+            }
+        }
+        values.extend([65519.0, 65520.0, -65520.0, f32::MIN_POSITIVE, f32::MAX]);
+        let source = fp16_storage_shader(format!(
+            r#"
+@group(0) @binding(0) var<storage, read> input: array<f32>;
+@group(0) @binding(1) var<storage, read_write> output: array<u32>;
+@compute @workgroup_size(256)
+fn test(@builtin(global_invocation_id) id: vec3<u32>) {{
+    if (id.x < {}u) {{ output[id.x] = fp16_storage_bits(input[id.x]); }}
+}}
+"#,
+            values.len()
+        ));
+        let shader = compile_shader(&context, "FP16 storage regression", source)?;
+        let pipeline = compute_pipeline(&context, &shader, "test", None)?;
+        let input = context
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("FP16 regression inputs"),
+                contents: bytemuck::cast_slice(&values),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let bytes = values.len() * size_of::<u32>();
+        let output = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("FP16 regression results"),
+            size: bytes as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("FP16 regression readback"),
+            size: bytes as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let bindings = context
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[binding(0, &input), binding(1, &output)],
+            });
+        let mut encoder = context.device.create_command_encoder(&Default::default());
+        dispatch_profiled_2d(
+            &mut encoder,
+            "FP16 regression",
+            &pipeline,
+            &bindings,
+            values.len().div_ceil(256) as u32,
+            1,
+            &mut None,
+            GpuTimestampStage::StateValidation,
+        );
+        encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, bytes as u64);
+        context.queue.submit([encoder.finish()]);
+        wait_for_readback(&context, &readback, bytes)?;
+        let mapped = readback.get_mapped_range(0..bytes as u64)?;
+        for (index, raw) in mapped.chunks_exact(4).enumerate() {
+            let actual = u32::from_le_bytes(raw.try_into().unwrap());
+            assert_eq!(
+                actual,
+                crate::state_precision::to_fp16(values[index]).to_bits() as u32,
+                "FP16 conversion mismatch at {}",
+                values[index]
+            );
+        }
+        drop(mapped);
+        readback.unmap();
+        Ok(())
+    }
     use super::*;
+
+    #[test]
+    fn timestamp_capacity_is_bounded_before_device_allocation() {
+        assert_eq!(timestamp_query_capacity(1).unwrap(), 2);
+        let maximum = wgpu::QUERY_SET_MAX_QUERIES as usize / 2;
+        assert_eq!(
+            timestamp_query_capacity(maximum).unwrap(),
+            wgpu::QUERY_SET_MAX_QUERIES
+        );
+        for invalid in [0, maximum + 1, usize::MAX] {
+            assert!(timestamp_query_capacity(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn timestamp_decoding_preserves_ticks_stages_and_legacy_summary() {
+        let ticks = [100u64, 110, u64::MAX - 3, 2, 20, 28];
+        let totals = GpuTimestampTotals::decode(
+            &[
+                GpuTimestampStage::FeatureEncoding,
+                GpuTimestampStage::Replay,
+                GpuTimestampStage::FeatureEncoding,
+            ],
+            0.5,
+            bytemuck::cast_slice(&ticks),
+        )
+        .unwrap();
+        assert_eq!(
+            totals.nanoseconds[GpuTimestampStage::FeatureEncoding as usize],
+            9.0
+        );
+        assert_eq!(totals.nanoseconds[GpuTimestampStage::Replay as usize], 3.0);
+        assert_eq!(
+            totals.pass_counts[GpuTimestampStage::FeatureEncoding as usize],
+            2
+        );
+        assert_eq!(totals.pass_counts[GpuTimestampStage::Replay as usize], 1);
+        assert_eq!(totals.scan_summary().split_whitespace().count(), 13);
+        assert!(!totals.scan_summary().contains("resident_publication"));
+        let mut cumulative = totals.clone();
+        cumulative.add(&totals);
+        assert_eq!(cumulative.nanoseconds.iter().sum::<f64>(), 24.0);
+        assert_eq!(cumulative.pass_counts.iter().sum::<u64>(), 6);
+    }
+
+    #[test]
+    fn timestamp_decode_rejects_invalid_transport_or_tick_period() {
+        let ticks = [1u64, 10];
+        let stages = [GpuTimestampStage::Replay];
+        for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(
+                GpuTimestampTotals::decode(&stages, invalid, bytemuck::cast_slice(&ticks)).is_err()
+            );
+        }
+        assert!(GpuTimestampTotals::decode(&stages, 1.0, &[]).is_err());
+        assert!(GpuTimestampTotals::decode(&stages, 1.0, &[1, 2, 3]).is_err());
+        assert!(GpuTimestampTotals::decode(&[], 1.0, bytemuck::cast_slice(&ticks)).is_err());
+        let mut unaligned = [0u8; 17];
+        unaligned[1..].copy_from_slice(bytemuck::cast_slice(&ticks));
+        assert_eq!(
+            GpuTimestampTotals::decode(&stages, 1.0, &unaligned[1..])
+                .unwrap()
+                .nanoseconds[GpuTimestampStage::Replay as usize],
+            9.0
+        );
+        assert!(
+            GpuTimestampProfile::pass_writes(&mut None, GpuTimestampStage::Replay)
+                .unwrap()
+                .is_none()
+        );
+    }
     use crate::state::MaybeId;
 
     fn ids(index: i64) -> ReviewIds {
@@ -5508,7 +6422,7 @@ mod tests {
     }
 
     #[test]
-    fn process_feature_candidate_leaves_original_state_untouched_until_commit() {
+    fn process_feature_candidates_commit_and_abort_exactly_for_both_policies() {
         let original = FeatureState::with_torch_seed(12_345);
         let input = ReviewInput {
             review_id: 1,
@@ -5522,30 +6436,120 @@ mod tests {
             rating: Some(3),
             duration: Some(1_000.0),
             state: Some(0.0),
+            exact: None,
         };
 
-        let (candidate, candidate_ids, features, _, _) = prepare_process_feature_candidate(
-            &original,
-            std::slice::from_ref(&input),
+        let mut second = input.clone();
+        second.review_id = 2;
+        second.day_offset = 1.5;
+        second.note_id = MaybeId::Missing;
+        let mut third = second.clone();
+        third.review_id = 3;
+        third.card_id = 42;
+        third.deck_id = MaybeId::Missing;
+        let inputs = [input, second, third];
+        let ids = inputs
+            .iter()
+            .map(FeatureState::normalized_review_ids)
+            .collect::<Vec<_>>();
+        for mode in [
             GpuProcessScanMode::Predictions,
-        )
-        .unwrap();
-        assert_eq!(original.i, 0);
-        assert_eq!(original.card_count, 0);
-        assert!(original.card_set.is_empty());
-        assert_eq!(candidate.i, 1);
-        assert_eq!(candidate.card_count, 1);
-        assert!(candidate.card_set.contains(&2));
-        assert_eq!(candidate_ids, vec![(2, 3, 4, 5)]);
-        assert_eq!(features.len(), 2 * FEATURE_DIM);
-
-        let (_, _, state_only_features, _, _) = prepare_process_feature_candidate(
-            &original,
-            std::slice::from_ref(&input),
+            GpuProcessScanMode::Curves,
             GpuProcessScanMode::StateOnly,
-        )
-        .unwrap();
-        assert_eq!(state_only_features, features[FEATURE_DIM..]);
+        ] {
+            let mut outcomes = Vec::new();
+            for sparse in [false, true] {
+                let mut state = original.clone();
+                let mut prepared =
+                    prepare_process_feature_candidate(&mut state, &inputs, &ids, mode, sparse)
+                        .unwrap();
+                let expected = format!("{:?}", prepared.candidate.state_mut());
+                assert_eq!(prepared.ids, ids);
+                assert_eq!(
+                    prepared.features.len(),
+                    inputs.len() * mode.rows_per_review() * FEATURE_DIM
+                );
+                let features = prepared.features.clone();
+                drop(prepared); // A failed GPU attempt must leave the prefix untouched.
+                assert_eq!(format!("{state:?}"), format!("{original:?}"));
+                {
+                    let retry =
+                        prepare_process_feature_candidate(&mut state, &inputs, &ids, mode, sparse)
+                            .unwrap();
+                    assert_eq!(retry.features, features);
+                    retry.candidate.commit();
+                }
+                assert_eq!(format!("{state:?}"), expected);
+                outcomes.push((features, expected));
+            }
+            assert_eq!(outcomes[0], outcomes[1]);
+        }
+    }
+
+    #[test]
+    fn sparse_feature_preparation_restores_late_error_and_unwind_to_committed_prefix() {
+        let input = ReviewInput {
+            review_id: 1,
+            card_id: 2,
+            note_id: MaybeId::Present(3),
+            deck_id: MaybeId::Present(4),
+            preset_id: MaybeId::Present(5),
+            day_offset: 1.0,
+            elapsed_days: 0.0,
+            elapsed_seconds: 0.0,
+            rating: Some(3),
+            duration: Some(1_000.0),
+            state: Some(0.0),
+            exact: None,
+        };
+        for mode in [
+            GpuProcessScanMode::Predictions,
+            GpuProcessScanMode::StateOnly,
+        ] {
+            let mut state = FeatureState::with_torch_seed(54321);
+            let ids = [FeatureState::normalized_review_ids(&input)];
+            prepare_process_feature_candidate(
+                &mut state,
+                std::slice::from_ref(&input),
+                &ids,
+                mode,
+                true,
+            )
+            .unwrap()
+            .candidate
+            .commit();
+            let committed = format!("{state:?}");
+            let mut next = input.clone();
+            next.review_id = 2;
+            next.card_id = 42;
+            next.note_id = MaybeId::Missing;
+            next.day_offset = 2.0;
+            let mut invalid = next.clone();
+            invalid.card_id = 43;
+            invalid.duration = None;
+            let inputs = [next.clone(), invalid];
+            let ids = inputs
+                .iter()
+                .map(FeatureState::normalized_review_ids)
+                .collect::<Vec<_>>();
+            assert!(
+                prepare_process_feature_candidate(&mut state, &inputs, &ids, mode, true).is_err()
+            );
+            assert_eq!(format!("{state:?}"), committed);
+            let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _prepared = prepare_process_feature_candidate(
+                    &mut state,
+                    std::slice::from_ref(&next),
+                    &ids[..1],
+                    mode,
+                    true,
+                )
+                .unwrap();
+                panic!("simulated pre-commit cancellation");
+            }));
+            assert!(interrupted.is_err());
+            assert_eq!(format!("{state:?}"), committed);
+        }
     }
 
     #[test]

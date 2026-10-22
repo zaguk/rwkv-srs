@@ -1134,7 +1134,7 @@ checksum = "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d"
 
 [[package]]
 name = "rwkv-srs-cpu-rs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1147,6 +1147,8 @@ dependencies = [
  "pyo3",
  "rayon",
  "safetensors",
+ "serde",
+ "serde_json",
  "sha2",
  "thiserror 1.0.69",
  "wgpu",
