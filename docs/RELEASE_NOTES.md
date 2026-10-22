@@ -14,7 +14,7 @@ Native API **80**.
   retained-history rebuilding, checkpoints, undo and Live Sessions. Its integer
   millisecond inputs and immediate Pass probabilities differ from V1's input
   and curve contract. An initial answer without a causal query returns `None`.
-  See the [integration guide](V5O_DOWNSTREAM_INTEGRATION.md).
+  See the [integration guide](https://github.com/zaguk/rwkv-srs/blob/v0.1.1/docs/V5O_DOWNSTREAM_INTEGRATION.md).
 
 ## Precision and performance
 

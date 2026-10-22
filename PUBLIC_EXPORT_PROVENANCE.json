@@ -60,8 +60,8 @@
     {
       "mode": "100644",
       "path": "docs/RELEASE_NOTES.md",
-      "sha256": "408136563fe74a509e75881e860afc4ed24146db07369a2039607dec981416f0",
-      "size": 2935
+      "sha256": "606b8b293446786fc1f62acfd75a21873f6b41e44a6777798c30007d8433b888",
+      "size": 2986
     },
     {
       "mode": "100644",
@@ -1170,8 +1170,8 @@
   ],
   "manifest_note": "File records cover every source-derived export file. This generated PUBLIC_EXPORT_PROVENANCE.json cannot self-hash.",
   "schema_version": 1,
-  "source_commit": "cbe55950f56a2a8b537d4ea9b73c47231b7f9974",
+  "source_commit": "83d8a2b2be1c323318dd015d77f994f061faca8e",
   "source_file_count": 192,
-  "source_files_sha256": "19250896e30ae962b221d68430805fc39eaa981f2e4de660297b3687577af6ba",
+  "source_files_sha256": "d9bd08335d4b08f28f25fe3efa53c25d8e7b5ef11e843bd9297e782a0dc64a43",
   "source_repository": "rwkv-srs"
 }
