@@ -24,6 +24,8 @@ pub(crate) struct RuntimeUndoFrame {
 pub(crate) enum RuntimeModelUndoFrame {
     V1(UndoFrame),
 
+    V2o(super::v2o_runtime::V2oMutation),
+
     V5o(super::v5o_runtime::V5oMutation),
 }
 
@@ -48,12 +50,15 @@ impl RuntimeModelUndoFrame {
         rnn: &mut NativeRnn,
         deterministic: &mut FeatureState,
         v5o_state: &mut Option<crate::v5o::runtime::RuntimeState>,
+        v2o_state: &mut Option<super::v2o_runtime::V2oRuntimeState>,
     ) -> std::result::Result<(), String> {
         match self {
             Self::V1(frame) => {
                 frame.restore(rnn, deterministic);
                 Ok(())
             }
+
+            Self::V2o(frame) => frame.restore(rnn, v2o_state),
 
             Self::V5o(frame) => frame.restore(rnn, v5o_state).map_err(|e| e.to_string()),
         }
@@ -64,12 +69,15 @@ impl RuntimeModelUndoFrame {
         rnn: &mut NativeRnn,
         deterministic: &mut FeatureState,
         v5o_state: &mut Option<crate::v5o::runtime::RuntimeState>,
+        v2o_state: &mut Option<super::v2o_runtime::V2oRuntimeState>,
     ) -> std::result::Result<(), String> {
         match self {
             Self::V1(frame) => {
                 frame.restore(rnn, deterministic);
                 Ok(())
             }
+
+            Self::V2o(frame) => frame.restore(rnn, v2o_state),
 
             Self::V5o(frame) => frame.restore(rnn, v5o_state).map_err(|e| e.to_string()),
         }
@@ -713,6 +721,35 @@ impl BatchRecurrentUndoFrame {
         // A failed batch is rare; dropping the optional GPU cache is both
         // cheaper and safer than replaying an arbitrary set of restored keys.
         rnn.invalidate_gpu();
+    }
+}
+
+impl BatchRecurrentUndoFrame {
+    /// As `restore`, but a frame of a single review (one entity per stream,
+    /// e.g. a V2o undoable answer) patches only those GPU prediction states,
+    /// as V1's single-answer undo does, instead of dropping the GPU cache.
+    pub(crate) fn restore_patching_gpu(self, rnn: &mut NativeRnn) {
+        let single = match (
+            self.card_states.as_slice(),
+            self.note_states.as_slice(),
+            self.deck_states.as_slice(),
+            self.preset_states.as_slice(),
+        ) {
+            ([(card, _)], [(note, _)], [(deck, _)], [(preset, _)]) => {
+                Some((*card, *note, *deck, *preset))
+            }
+            _ => None,
+        };
+        let Some((card, note, deck, preset)) = single else {
+            self.restore(rnn);
+            return;
+        };
+        restore_map_entries(&mut rnn.card_states, self.card_states);
+        restore_map_entries(&mut rnn.note_states, self.note_states);
+        restore_map_entries(&mut rnn.deck_states, self.deck_states);
+        restore_map_entries(&mut rnn.preset_states, self.preset_states);
+        rnn.global_state = self.global_state;
+        rnn.restore_gpu_review_states_after_undo(card, note, deck, preset);
     }
 }
 

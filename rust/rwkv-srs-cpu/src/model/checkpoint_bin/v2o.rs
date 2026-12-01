@@ -1,0 +1,359 @@
+//! V2o container (versions 7 and 8): the V2o input state, then the shared
+//! four-rating recurrent maps in V1's encoding.
+
+use super::*;
+use crate::model::v2o_runtime::{
+    V2oHistory, V2oRuntimeState, CANONICALIZATION, CATALOG_CANONICALIZATION,
+};
+use crate::v2o::codec;
+
+pub(super) const MAX_METADATA_BYTES: usize = 1024 * 1024;
+/// Version 2 adds the catalog chain to version 1's rows chain.
+const HISTORY_VERSION: u32 = 2;
+const FIELDS: [&str; 6] = ["id", "cid", "ease", "time", "type", "factor"];
+const CATALOG_FIELDS: [&str; 7] = [
+    "id",
+    "cid",
+    "note_id",
+    "deck_id",
+    "preset_id",
+    "note_rank",
+    "note_first_batch",
+];
+
+fn validate_history(metadata: &[u8], history: V2oHistory) -> Result<()> {
+    if metadata.len() > MAX_METADATA_BYTES {
+        bail!("V2o checkpoint metadata exceeds its size bound");
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(metadata).map_err(candle_core::Error::msg)?;
+    if value["version"] != serde_json::json!(5)
+        || value["format"] != "rwkv-p-rust-checkpoint-v1"
+        || !matches!(
+            value["storage_format"].as_str(),
+            Some("rwkv-p-rust-checkpoint-bin-v7" | "rwkv-p-rust-checkpoint-bin-v8")
+        )
+    {
+        bail!("unsupported V2o checkpoint metadata/container");
+    }
+    let expected = serde_json::json!({
+        "version": HISTORY_VERSION, "algorithm": "sha256-chain", "canonicalization": CANONICALIZATION,
+        "fields": FIELDS, "last_review_id": history.last_review_id,
+        "processed_review_count": history.count, "digest": history.hex_digest(),
+        "catalog_canonicalization": CATALOG_CANONICALIZATION, "catalog_fields": CATALOG_FIELDS,
+        "catalog_digest": history.hex_catalog_digest(),
+    });
+    if value.get("history_fingerprint") != Some(&expected)
+        || value.get("processed_review_count") != expected.get("processed_review_count")
+        || value.get("last_review_id") != expected.get("last_review_id")
+    {
+        bail!("V2o checkpoint history metadata differs from authoritative native history");
+    }
+    if !value
+        .get("state_scope")
+        .is_some_and(serde_json::Value::is_null)
+    {
+        bail!("V2o checkpoints are complete (state_scope must be null)");
+    }
+    Ok(())
+}
+
+pub(in crate::model) fn write_v2o_checkpoint_bin_path(
+    path: &Path,
+    metadata: &[u8],
+    runtime: &NativeRuntime,
+) -> Result<()> {
+    if runtime.rnn.model_version() != ModelVersion::V2o || runtime.pending_mutation.is_some() {
+        bail!("V2o checkpoint requires a committed V2o runtime");
+    }
+    if runtime.loaded_scope.is_some() {
+        bail!("V2o checkpoints are complete; this runtime holds a selective scope");
+    }
+    let state = runtime.v2o_state.as_ref().ok_or_else(|| {
+        candle_core::Error::msg("the V2o runtime has no collection to checkpoint")
+    })?;
+    validate_checkpoint_metadata(metadata, &runtime.rnn.model_info.identity, false)?;
+    let version = checkpoint_version_for_model(ModelVersion::V2o, runtime.rnn.state_precision);
+    validate_storage_metadata(metadata, version)?;
+    validate_history(metadata, state.history)?;
+    let payload = codec::encode(
+        &state.features,
+        &state.history.digest,
+        &state.history.catalog_digest,
+        state.history.count,
+        state.history.last_review_id,
+    );
+    let rnn = &runtime.rnn;
+    atomic_output::write_atomic(path, |destination| {
+        let mut writer = BufWriter::with_capacity(1024 * 1024, destination);
+        bin_write_all(&mut writer, CHECKPOINT_BIN_MAGIC)?;
+        bin_write_u32(&mut writer, version)?;
+        bin_write_u64(&mut writer, metadata.len(), "metadata_json")?;
+        bin_write_all(&mut writer, metadata)?;
+        bin_write_bytes(&mut writer, &payload, "v2o_state")?;
+        bin_write_indexed_state_map_combined(
+            &mut writer,
+            &rnn.card_states,
+            &rnn.flat_cpu_state.card_states,
+        )?;
+        bin_write_indexed_state_map_combined(
+            &mut writer,
+            &rnn.note_states,
+            &rnn.flat_cpu_state.note_states,
+        )?;
+        bin_write_indexed_state_map_combined(
+            &mut writer,
+            &rnn.deck_states,
+            &rnn.flat_cpu_state.deck_states,
+        )?;
+        bin_write_indexed_state_map_combined(
+            &mut writer,
+            &rnn.preset_states,
+            &rnn.flat_cpu_state.preset_states,
+        )?;
+        bin_write_optional_state_combined(
+            &mut writer,
+            rnn.global_state.as_ref(),
+            rnn.flat_cpu_state.global_state.as_ref(),
+        )?;
+        writer.flush().map_err(candle_core::Error::msg)
+    })
+}
+
+/// Resolve a selective load's requested card IDs to the entity keys their
+/// later rows route to (reconstructed notes and decks included). The global
+/// stream is always loaded.
+fn resolve_scope(
+    features: &crate::v2o::state::V2oState,
+    requested: &CheckpointScope,
+) -> CheckpointScope {
+    let mut scope = CheckpointScope {
+        card_ids: BTreeSet::new(),
+        note_ids: BTreeSet::new(),
+        deck_ids: BTreeSet::new(),
+        preset_ids: BTreeSet::new(),
+    };
+    for &cid in &requested.card_ids {
+        let [card, note, deck, preset] = features.routing_keys(cid);
+        scope.card_ids.insert(card);
+        scope.note_ids.insert(note);
+        scope.deck_ids.insert(deck);
+        scope.preset_ids.insert(preset);
+    }
+    scope
+}
+
+pub(super) fn restore_v2o<R: Read + Seek>(
+    reader: &mut R,
+    runtime: &mut NativeRuntime,
+    scope: Option<&CheckpointScope>,
+    metadata: &[u8],
+    precision: StatePrecision,
+    tensor_read_mode: TensorReadMode,
+) -> Result<()> {
+    if runtime.pending_mutation.is_some() {
+        bail!("cannot restore a checkpoint during a pending mutation");
+    }
+    if runtime.rnn.model_version() != ModelVersion::V2o {
+        bail!("a V2o checkpoint requires a V2o model");
+    }
+    let payload = bin_read_bytes(reader, "v2o_state")?;
+    let (mut features, digest, catalog_digest, count, last_review_id) =
+        codec::decode(&payload, runtime.v5o_seed).map_err(candle_core::Error::msg)?;
+    features.ensure_statics();
+    let history = V2oHistory {
+        digest,
+        catalog_digest,
+        count,
+        last_review_id,
+    };
+    validate_history(metadata, history)?;
+    // A selective load keeps the complete input state (it is collection-wide)
+    // and reads only the selected cards' recurrent entities.
+    let resolved = scope.map(|requested| resolve_scope(&features, requested));
+    let card_note_mode =
+        card_note_read_mode(precision, runtime.rnn.state_precision, tensor_read_mode);
+    let card_states = bin_read_indexed_state_map(
+        reader,
+        "card_states",
+        resolved.as_ref().map(|s| &s.card_ids),
+        card_note_mode,
+    )?;
+    let note_states = bin_read_indexed_state_map(
+        reader,
+        "note_states",
+        resolved.as_ref().map(|s| &s.note_ids),
+        card_note_mode,
+    )?;
+    let deck_states = bin_read_indexed_state_map(
+        reader,
+        "deck_states",
+        resolved.as_ref().map(|s| &s.deck_ids),
+        tensor_read_mode,
+    )?;
+    let preset_states = bin_read_indexed_state_map(
+        reader,
+        "preset_states",
+        resolved.as_ref().map(|s| &s.preset_ids),
+        tensor_read_mode,
+    )?;
+    let global_state = bin_read_optional_state(reader, "global_state", tensor_read_mode)?;
+    let mut trailing = [0u8; 1];
+    if reader
+        .read(&mut trailing)
+        .map_err(candle_core::Error::msg)?
+        != 0
+    {
+        bail!("V2o checkpoint has trailing bytes");
+    }
+    let card_states =
+        super::super::state::stored_state_map(card_states, runtime.rnn.state_precision)?;
+    let note_states =
+        super::super::state::stored_state_map(note_states, runtime.rnn.state_precision)?;
+    // Publish only after every section has been read and validated.
+    runtime.rnn.invalidate_gpu();
+    runtime.rnn.gpu_process_scan = None;
+    runtime.rnn.card_states = card_states;
+    runtime.rnn.note_states = note_states;
+    runtime.rnn.deck_states = deck_states;
+    runtime.rnn.preset_states = preset_states;
+    runtime.rnn.global_state = global_state;
+    runtime.rnn.flat_cpu_state.clear();
+    runtime.loaded_scope = resolved.clone();
+    runtime.v2o_state = Some(V2oRuntimeState {
+        features,
+        history,
+        scope: resolved,
+    });
+    Ok(())
+}
+
+/// Save a selectively loaded runtime as a complete checkpoint: the current
+/// input state, the loaded entities' current states, and every other entity
+/// copied from the backing checkpoint it was loaded from.
+pub(in crate::model) fn write_merged_v2o_checkpoint_bin_path(
+    backing_path: &Path,
+    path: &Path,
+    metadata: &[u8],
+    runtime: &NativeRuntime,
+) -> Result<()> {
+    if runtime.pending_mutation.is_some() {
+        bail!("V2o checkpoint requires a committed V2o runtime");
+    }
+    let state = runtime.v2o_state.as_ref().ok_or_else(|| {
+        candle_core::Error::msg("the V2o runtime has no collection to checkpoint")
+    })?;
+    let scope = state.scope.as_ref().ok_or_else(|| {
+        candle_core::Error::msg("V2o merge-save requires a selectively loaded runtime")
+    })?;
+    validate_checkpoint_metadata(metadata, &runtime.rnn.model_info.identity, false)?;
+    let version = checkpoint_version_for_model(ModelVersion::V2o, runtime.rnn.state_precision);
+    validate_storage_metadata(metadata, version)?;
+    validate_history(metadata, state.history)?;
+    let source = File::open(backing_path).map_err(|err| {
+        candle_core::Error::msg(format!(
+            "failed to open Rust binary checkpoint {}: {err}",
+            backing_path.display()
+        ))
+    })?;
+    let mut reader = BufReader::with_capacity(1024 * 1024, source);
+    let backing_precision = validate_merge_backing_checkpoint(&mut reader, runtime)?;
+    let _ = bin_read_bytes(&mut reader, "v2o_state")?;
+    let data_start = reader.stream_position().map_err(candle_core::Error::msg)?;
+    let payload = codec::encode(
+        &state.features,
+        &state.history.digest,
+        &state.history.catalog_digest,
+        state.history.count,
+        state.history.last_review_id,
+    );
+    let rnn = &runtime.rnn;
+    let write = |writer: &mut dyn Write, reader: &mut BufReader<File>| -> Result<()> {
+        // `&mut dyn Write` is itself a sized writer for the generic helpers.
+        let mut writer = writer;
+        write_merged_body(
+            &mut writer,
+            reader,
+            version,
+            metadata,
+            &payload,
+            rnn,
+            scope,
+            backing_precision,
+        )
+    };
+    // Preflight into a discarding sink so a conversion or format failure
+    // never truncates the destination.
+    let mut sink = CheckpointSink::default();
+    write(&mut sink, &mut reader)?;
+    reader
+        .seek(SeekFrom::Start(data_start))
+        .map_err(candle_core::Error::msg)?;
+    atomic_output::write_atomic(path, |destination| {
+        let mut writer = BufWriter::with_capacity(1024 * 1024, destination);
+        write(&mut writer, &mut reader)?;
+        writer.flush().map_err(candle_core::Error::msg)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_merged_body<W: Write>(
+    writer: &mut W,
+    reader: &mut BufReader<File>,
+    version: u32,
+    metadata: &[u8],
+    payload: &[u8],
+    rnn: &NativeRnn,
+    scope: &CheckpointScope,
+    backing_precision: StatePrecision,
+) -> Result<()> {
+    let output_precision = rnn.state_precision;
+    bin_write_all(writer, CHECKPOINT_BIN_MAGIC)?;
+    bin_write_u32(writer, version)?;
+    bin_write_u64(writer, metadata.len(), "metadata_json")?;
+    bin_write_all(writer, metadata)?;
+    bin_write_bytes(writer, payload, "v2o_state")?;
+    for (field, current, flat, selected, from, to) in [
+        (
+            "card_states",
+            &rnn.card_states,
+            &rnn.flat_cpu_state.card_states,
+            &scope.card_ids,
+            backing_precision,
+            output_precision,
+        ),
+        (
+            "note_states",
+            &rnn.note_states,
+            &rnn.flat_cpu_state.note_states,
+            &scope.note_ids,
+            backing_precision,
+            output_precision,
+        ),
+        (
+            "deck_states",
+            &rnn.deck_states,
+            &rnn.flat_cpu_state.deck_states,
+            &scope.deck_ids,
+            StatePrecision::Fp32,
+            StatePrecision::Fp32,
+        ),
+        (
+            "preset_states",
+            &rnn.preset_states,
+            &rnn.flat_cpu_state.preset_states,
+            &scope.preset_ids,
+            StatePrecision::Fp32,
+            StatePrecision::Fp32,
+        ),
+    ] {
+        bin_copy_merged_indexed_state_map(
+            reader, writer, field, current, flat, selected, from, to,
+        )?;
+    }
+    bin_write_optional_state_combined(
+        writer,
+        rnn.global_state.as_ref(),
+        rnn.flat_cpu_state.global_state.as_ref(),
+    )
+}

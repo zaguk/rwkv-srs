@@ -26,6 +26,9 @@ pub const V1_OUTPUT_SCHEMA: &str = "v1_curve_ahead_rating_probability_v1";
 pub enum ModelVersion {
     V1,
 
+    /// `v2-xabdfhijklmn-w1-9000`: V1's network with 166 inputs and no curve heads.
+    V2o,
+
     V5o,
 }
 
@@ -34,6 +37,8 @@ impl ModelVersion {
         match self {
             Self::V1 => "v1",
 
+            Self::V2o => "v2o",
+
             Self::V5o => "v5o",
         }
     }
@@ -41,6 +46,7 @@ impl ModelVersion {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "v1" => Some(Self::V1),
+            "v2o" => Some(Self::V2o),
             "v5o" => Some(Self::V5o),
             _ => None,
         }
@@ -284,13 +290,38 @@ impl std::fmt::Display for WeightValidationError {
 impl std::error::Error for WeightValidationError {}
 
 pub fn expected_weight_specs() -> BTreeMap<String, TensorSpec> {
+    let specs = rating_network_specs(CARD_FEATURES_DIM, true);
+    debug_assert_eq!(specs.len(), 504);
+    debug_assert_eq!(parameter_count_from_specs(&specs), EXPECTED_PARAMETER_COUNT);
+    specs
+}
+
+/// V2o: V1's network with a 166-wide first layer, no curve heads, and the
+/// empty schema marker.
+pub fn expected_v2o_specs() -> BTreeMap<String, TensorSpec> {
+    let mut specs = rating_network_specs(crate::v2o::ENCODED_WIDTH, false);
+    specs.insert(
+        crate::v2o::SCHEMA_MARKER.into(),
+        TensorSpec {
+            name: crate::v2o::SCHEMA_MARKER.into(),
+            shape: vec![0],
+            dtype: DType::U8,
+        },
+    );
+    debug_assert_eq!(specs.len(), 493);
+    specs
+}
+
+/// V1's four-rating network for a given input width, with or without the
+/// curve heads.
+fn rating_network_specs(feature_width: usize, curves: bool) -> BTreeMap<String, TensorSpec> {
     let mut specs = BTreeMap::new();
 
     add_linear(
         &mut specs,
         "features2card.0",
         FEATURES_FC_DIM,
-        CARD_FEATURES_DIM,
+        feature_width,
         true,
     );
     add_layer_norm(&mut specs, "features2card.2", FEATURES_FC_DIM);
@@ -309,17 +340,18 @@ pub fn expected_weight_specs() -> BTreeMap<String, TensorSpec> {
     }
 
     add_layer_norm(&mut specs, "prehead_norm", D_MODEL);
-    add_linear(&mut specs, "head_ahead_logits.0", HEAD_DIM, D_MODEL, true);
-    add_linear(&mut specs, "head_w.0", D_MODEL, D_MODEL, true);
-    add_layer_norm(&mut specs, "head_w.2", D_MODEL);
-    add_linear(&mut specs, "head_w.4", HEAD_DIM, D_MODEL, true);
+    if curves {
+        add_linear(&mut specs, "head_ahead_logits.0", HEAD_DIM, D_MODEL, true);
+        add_linear(&mut specs, "head_w.0", D_MODEL, D_MODEL, true);
+        add_layer_norm(&mut specs, "head_w.2", D_MODEL);
+        add_linear(&mut specs, "head_w.4", HEAD_DIM, D_MODEL, true);
+    }
     add_linear(&mut specs, "head_p.0", HEAD_DIM, D_MODEL, true);
-    add_linear(&mut specs, "ahead_linear", NUM_POINTS, HEAD_DIM, true);
-    add_linear(&mut specs, "w_linear", NUM_CURVES, HEAD_DIM, true);
+    if curves {
+        add_linear(&mut specs, "ahead_linear", NUM_POINTS, HEAD_DIM, true);
+        add_linear(&mut specs, "w_linear", NUM_CURVES, HEAD_DIM, true);
+    }
     add_linear(&mut specs, "p_linear", 4, HEAD_DIM, true);
-
-    debug_assert_eq!(specs.len(), 504);
-    debug_assert_eq!(parameter_count_from_specs(&specs), EXPECTED_PARAMETER_COUNT);
     specs
 }
 
@@ -469,6 +501,8 @@ fn load_rwkv_srs_weights_with_expected_version(
     let expected_specs = match artifact.identity.model_version {
         ModelVersion::V1 => expected_weight_specs(),
 
+        ModelVersion::V2o => expected_v2o_specs(),
+
         ModelVersion::V5o => crate::v5o::weights::expected_specs(),
     };
     let loaded_validation = validate_loaded_tensors(path, &expected_specs, &tensors);
@@ -536,6 +570,45 @@ fn inspect_model_artifact_bytes(
                     output_kind: ModelOutputKind::RetrievabilityCurveAndRatingProbabilities,
                 },
                 optional_sha256(path, &metadata, "checkpoint_sha256")?,
+            )
+        }
+
+        ModelVersion::V2o => {
+            use crate::v2o;
+            for (key, value) in [
+                ("model_format", v2o::MODEL_FORMAT),
+                ("model_input_schema", v2o::INPUT_SCHEMA),
+            ] {
+                validate_required_metadata(path, &metadata, key, value)?;
+            }
+            validate_optional_metadata(
+                path,
+                &metadata,
+                "feature_state_schema",
+                v2o::FEATURE_STATE_SCHEMA,
+            )?;
+            validate_optional_metadata(path, &metadata, "output_schema", v2o::OUTPUT_SCHEMA)?;
+            let checkpoint_sha256 = optional_sha256(path, &metadata, "checkpoint_sha256")?;
+            if checkpoint_sha256.is_none() {
+                return Err(artifact_metadata_error(
+                    path,
+                    "a V2o artifact must name its training checkpoint_sha256",
+                ));
+            }
+            (
+                expected_v2o_specs(),
+                (
+                    v2o::MODEL_FORMAT,
+                    v2o::INPUT_SCHEMA,
+                    v2o::FEATURE_STATE_SCHEMA,
+                    v2o::OUTPUT_SCHEMA,
+                ),
+                ModelCapabilities {
+                    feature_width: v2o::ENCODED_WIDTH,
+                    supports_curves: false,
+                    output_kind: ModelOutputKind::ImmediatePassProbability,
+                },
+                checkpoint_sha256,
             )
         }
 

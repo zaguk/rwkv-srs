@@ -18,6 +18,7 @@ mod py_state;
 mod state;
 mod state_precision;
 mod tensor_io;
+pub(crate) mod v2o;
 pub mod v5o;
 pub mod weights;
 
@@ -43,7 +44,7 @@ fn build_profile() -> &'static str {
 
 #[pyfunction]
 fn native_api_version() -> u32 {
-    80
+    81
 }
 
 pub(crate) fn model_artifact_info_to_pydict(
@@ -107,6 +108,17 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(claim_cpu_profile, module)?)?;
     module.add_function(wrap_pyfunction!(physical_cpu_count, module)?)?;
     module.add_function(wrap_pyfunction!(gpu::gpu_device_info_py, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        v2o::qualification::v2o_qualification_snapshot,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(v2o::pack::v2o_pack_int_rows, module)?)?;
+    module.add_function(wrap_pyfunction!(model::v2o_qualification_oracle, module)?)?;
+    module.add_function(wrap_pyfunction!(model::v2o_history_fingerprint, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        v2o::qualification::v2o_qualification_incremental,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(features::scale_elapsed_days_py, module)?)?;
     module.add_function(wrap_pyfunction!(
         features::scale_elapsed_days_cumulative_py,

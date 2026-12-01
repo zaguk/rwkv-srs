@@ -1,8 +1,11 @@
 # V5o-a integration guide
 
+> **Deprecated.** [V2o](V2O_DOWNSTREAM_INTEGRATION.md) supersedes V5o-a. V5o-a
+> remains available and unchanged in 0.1.2 and will be removed in a future
+> release. New integrations should use V2o.
+
 V5o-a is available alongside V1 as an experimental model with a reported marginal
-LogLoss improvement over V1 (less than 1% relative reduction). It is intended
-to be superseded by a future model.
+LogLoss improvement over V1 (less than 1% relative reduction).
 It uses the 275-input V5o v3 architecture and supports CPU Oracle/Fast and GPU
 execution. Accuracy and performance depend on the model, history, precision,
 and hardware; evaluate these choices for your application.

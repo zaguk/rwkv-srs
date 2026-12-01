@@ -32,7 +32,7 @@ use crate::py_state::{predict_review_from_dict, predict_review_from_mapping, rev
 use crate::state::{FeatureState, PreparedRow, ReviewInput};
 use crate::tensor_io::{tensor_from_2d, Tensor2List};
 
-const PREDICT_MANY_LIGHTNING_PARALLEL_MIN_ROWS: usize = 192;
+pub(super) const PREDICT_MANY_LIGHTNING_PARALLEL_MIN_ROWS: usize = 192;
 
 /// Shared Fast replay/state-only switch. Deliberately per-call so diagnostics
 /// can compare the prepared-row control against typed features in one build.
@@ -45,7 +45,7 @@ fn ordered_process_direct_features_enabled() -> bool {
 }
 
 #[derive(Debug, Default)]
-struct FastPredictBatchStageProfile {
+pub(super) struct FastPredictBatchStageProfile {
     feature_preparation_ns: u128,
     state_lookup_packing_ns: u128,
     model_forward_inclusive_ns: u128,
@@ -650,7 +650,7 @@ fn process_prepared_row_with_state(
 
 /// Shared tensor consumer. Typed preparation already recorded deterministic
 /// metadata; the prepared control records it at the original post-store point.
-fn process_features_with_state(
+pub(super) fn process_features_with_state(
     rnn: &mut NativeRnn,
     model_weights: &SrsRwkvRnnWeights,
     deterministic: &mut FeatureState,
@@ -1660,7 +1660,7 @@ fn submit_gpu_prediction_pipeline_batch(
     Ok(())
 }
 
-fn submit_gpu_prediction_pipeline_features(
+pub(super) fn submit_gpu_prediction_pipeline_features(
     rnn: &mut NativeRnn,
     features: GpuPredictionFeatures<'_>,
     ids: &[ReviewIds],
@@ -1742,7 +1742,7 @@ fn collect_oldest_gpu_prediction(
     }
 }
 
-fn drain_gpu_prediction_pipeline(
+pub(super) fn drain_gpu_prediction_pipeline(
     rnn: &mut NativeRnn,
     pending: &mut VecDeque<super::gpu::PendingGpuPrediction>,
     pending_bytes: &mut u64,
@@ -1904,7 +1904,7 @@ fn flush_gpu_batch(
     Ok(())
 }
 
-fn predict_gpu_adaptive(
+pub(super) fn predict_gpu_adaptive(
     rnn: &mut NativeRnn,
     features: GpuPredictionFeatures<'_>,
     ids: &[ReviewIds],
@@ -2041,7 +2041,7 @@ fn predict_prepared_batch_lightning_staged(
 
 /// Shared neural consumer for prepared and typed features, with optional
 /// batch-level timing. No per-row/kernel instrumentation is added.
-fn predict_feature_batch_lightning(
+pub(super) fn predict_feature_batch_lightning(
     rnn: &NativeRnn,
     model_weights: &SrsRwkvRnnWeights,
     features: &Tensor,
@@ -2460,7 +2460,7 @@ fn flush_predict_batch(
     Ok(())
 }
 
-fn append_predict_feature_batch(
+pub(super) fn append_predict_feature_batch(
     rnn: &NativeRnn,
     model_weights: &SrsRwkvRnnWeights,
     predict_features: &Tensor,
@@ -2631,7 +2631,7 @@ fn predict_prepared_row_probability(
     )
 }
 
-fn predict_feature_row_probability(
+pub(super) fn predict_feature_row_probability(
     rnn: &NativeRnn,
     model_weights: &SrsRwkvRnnWeights,
     predict_features: Vec<f32>,

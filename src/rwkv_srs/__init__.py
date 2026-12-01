@@ -27,6 +27,7 @@ from rwkv_srs.live import (
 )
 from rwkv_srs.prediction_batch import PredictionBatch
 from rwkv_srs.review_batch import ReviewBatch
+from rwkv_srs.v2o_batch import V2oReviewBatch, V2oRowKind
 from rwkv_srs.v5o_batch import V5oReviewBatch, V5oRowKind
 
 
@@ -71,13 +72,38 @@ def gpu_device_info(operation: GpuOperation = "predict") -> dict[str, Any]:
     return rust_gpu_device_info(operation)
 
 
-def check_checkpoint_history_consistency(checkpoint: Any, reviews: Any) -> bool:
-    """Compare review history with a Rust checkpoint without loading its state."""
-    from rwkv_srs.backends.rust import (
-        check_checkpoint_history_consistency as rust_check_checkpoint_history,
+def check_checkpoint_history_consistency(
+    checkpoint: Any, reviews: Any, *, cards: Any = None, decks: Any = None
+) -> bool:
+    """Compare a snapshot with a Rust checkpoint without loading its state.
+
+    V2o needs ``cards`` and ``decks``, the tables ``rebuild_collection``
+    takes; see :func:`checkpoint_history_mismatch`.
+    """
+    return (
+        checkpoint_history_mismatch(checkpoint, reviews, cards=cards, decks=decks)
+        is None
     )
 
-    return bool(rust_check_checkpoint_history(checkpoint, reviews))
+
+def checkpoint_history_mismatch(
+    checkpoint: Any, reviews: Any, *, cards: Any = None, decks: Any = None
+) -> str | None:
+    """Say how a snapshot differs from a Rust checkpoint's history.
+
+    ``None``: it matches. ``"rows"``: the reviews differ. ``"catalog"`` (V2o
+    only): the reviews match, but ``cards`` and ``decks`` place a card with
+    committed reviews otherwise than when they were processed: another note,
+    home deck or preset, no cards row, or another order among its note's
+    cards. Reads only the checkpoint's metadata.
+    """
+    from rwkv_srs.backends.rust import (
+        checkpoint_history_mismatch as rust_checkpoint_history_mismatch,
+    )
+
+    return rust_checkpoint_history_mismatch(
+        checkpoint, reviews, cards=cards, decks=decks
+    )
 
 
 def inspect_model_artifact(model: str | Path) -> ModelArtifactInfo:
@@ -116,6 +142,8 @@ __all__ = [
     "RWKV_SRS",
     "PredictionBatch",
     "ReviewBatch",
+    "V2oReviewBatch",
+    "V2oRowKind",
     "V5oReviewBatch",
     "V5oRowKind",
     "LiveCandidateSeed",
@@ -135,6 +163,7 @@ __all__ = [
     "UndoUnavailableError",
     "backend_name",
     "check_checkpoint_history_consistency",
+    "checkpoint_history_mismatch",
     "get_interval",
     "get_probability",
     "get_probability_many",

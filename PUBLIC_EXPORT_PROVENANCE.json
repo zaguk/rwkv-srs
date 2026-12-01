@@ -1,18 +1,18 @@
 {
   "excluded_classification_counts": {
-    "internal-benchmarks": 30,
-    "internal-build-and-profile-tools": 15,
+    "internal-benchmarks": 31,
+    "internal-build-and-profile-tools": 18,
     "internal-ci": 1,
-    "internal-documentation": 36,
+    "internal-documentation": 37,
     "internal-metrics-package": 48,
     "internal-root-files": 5,
-    "internal-test-suite": 138,
+    "internal-test-suite": 157,
     "internal-torch-oracle-source": 13
   },
   "export_policy": {
     "id": "rwkv-srs-rust-python-public",
-    "sha256": "922fd9e127787a3d83aabcf7cf445546ad1ee251bc46aca51406822f298dbdfd",
-    "version": 61
+    "sha256": "fb8d2bf7a8b63c1119fc5feb3b8fe305ce9a504210d0f3d4fae45239e458488a",
+    "version": 68
   },
   "files": [
     {
@@ -36,8 +36,8 @@
     {
       "mode": "100644",
       "path": "README.md",
-      "sha256": "bd6529db07c9a13f5b1b8288814df391de58a6efc4f930328fba0b7fbb176dea",
-      "size": 14197
+      "sha256": "a92e4f2217a598de22386ac74f114244c6953523b1d779ee6ff6e1e2c5d4ca1b",
+      "size": 16055
     },
     {
       "mode": "100644",
@@ -48,38 +48,44 @@
     {
       "mode": "100644",
       "path": "THIRD_PARTY_NOTICES.md",
-      "sha256": "1981b80acdbf5fb28d0d6107973700fee77c271bd38263ab9b44b74fe8b74f5e",
+      "sha256": "95f93c4e3b27ff190cb6adf536a4905d1e3e5903ce1e4a6a13d16f61ebacb700",
       "size": 24278
     },
     {
       "mode": "100644",
       "path": "docs/PUBLIC_RELEASE.md",
-      "sha256": "8169826962cbf9d8e0cb8fa6404bec3f499555ad73e42690fb3a9b28fd5f70f5",
-      "size": 14462
+      "sha256": "8dbae790dbc1772bdd15304a89e8c7ebacbb8e54970a105158a2e1a421f5f1f2",
+      "size": 15416
     },
     {
       "mode": "100644",
       "path": "docs/RELEASE_NOTES.md",
-      "sha256": "606b8b293446786fc1f62acfd75a21873f6b41e44a6777798c30007d8433b888",
-      "size": 2986
+      "sha256": "33df14fc50696de0cc2afeefa8e1785156c6dca86e9fc8713b7cce23163b1750",
+      "size": 3281
+    },
+    {
+      "mode": "100644",
+      "path": "docs/V2O_DOWNSTREAM_INTEGRATION.md",
+      "sha256": "7a39b0fe4911eaa85692372e7d36ac880929703490e12aedc26c75fc099a6eef",
+      "size": 12615
     },
     {
       "mode": "100644",
       "path": "docs/V5O_DOWNSTREAM_INTEGRATION.md",
-      "sha256": "43d3a422fb5886dc8bbb8e7be2294a333a3cfd17045269c6cd3fda6990fd93a0",
-      "size": 15573
+      "sha256": "811b53724c9b89ec0a850da2e16b83e81edbad47505965ed1ffdc5212cfa0386",
+      "size": 15721
     },
     {
       "mode": "100644",
       "path": "pyproject.toml",
-      "sha256": "e01e8b1a363e167263f6abd675bcb994c4de27788d387a80ba58b018c2deefb8",
-      "size": 2945
+      "sha256": "583d574e903bcef9b59668a5a8d727491d5123d2b561c61e27a02a0aa7b1e28e",
+      "size": 3012
     },
     {
       "mode": "100644",
       "path": "release/public_export_policy.json",
-      "sha256": "922fd9e127787a3d83aabcf7cf445546ad1ee251bc46aca51406822f298dbdfd",
-      "size": 7256
+      "sha256": "fb8d2bf7a8b63c1119fc5feb3b8fe305ce9a504210d0f3d4fae45239e458488a",
+      "size": 8118
     },
     {
       "mode": "100644",
@@ -90,20 +96,20 @@
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/Cargo.lock",
-      "sha256": "31bda2cc74131bc611fb4554e5fe56694e5ec2e7542a8e4838bd7b218d11a1f3",
+      "sha256": "8d00a7b8cb6e98f33f1aed48d3da77e4d21f8f492b53717067ed748e01f38c8b",
       "size": 45348
     },
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/Cargo.toml",
-      "sha256": "35741022fc986c3115a281c151ec1726a654fe9d75dea80676b95be85c79e9d6",
+      "sha256": "62a87ef73aa83a69f50e514b59b5904f31bad388b71548db7e3fa291916b30f2",
       "size": 2673
     },
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/README.md",
-      "sha256": "b49181e1b8bc74523374825eddf80c46233aec17d8a363ec6a5f79da858bcada",
-      "size": 1539
+      "sha256": "67e6441cf741addd5be59bc245c9cd59d6e1ca4463fef2a243bb5a634486c339",
+      "size": 1627
     },
     {
       "mode": "100644",
@@ -138,8 +144,8 @@
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/cpu_config.rs",
-      "sha256": "fa364c2500c07c2a419d7212feca72e9b02333c1ba63c2b37fcd50a25477ac9b",
-      "size": 45360
+      "sha256": "2d7a0efe7ef8675f95916aad0c5ae6de62343ccad697ab733af65e1e91f2d1cc",
+      "size": 47961
     },
     {
       "mode": "100644",
@@ -162,14 +168,14 @@
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/lib.rs",
-      "sha256": "9a0dbbdd5039849d5b83a0e7fbd706bd6a480abc2836f41c47ae422145609d17",
-      "size": 6354
+      "sha256": "4ab0d79e45f6a94cbd492ac6be22db93f16826bddfecd2069a14c39fee123b6e",
+      "size": 6877
     },
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/model.rs",
-      "sha256": "6788abe9cc2541d02e7212540583b2b9b307b8f0c7ccbf2780954c4449ab68f7",
-      "size": 121452
+      "sha256": "b95660e824f67c13ff2a03aaddd15904d278fb8ad5968c3b1e3cb99316548fd2",
+      "size": 121902
     },
     {
       "mode": "100644",
@@ -240,8 +246,8 @@
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/model/binary_gpu/prediction_half.rs",
-      "sha256": "b19c979f5e1d5918b5f7f1aec87d3ceb40728c61ce4633c6419a95838cd37db1",
-      "size": 19432
+      "sha256": "60faa4ee1f440dad48a85c8e549b3e4f139f0b550ad63657b8dc827cfad6ed4b",
+      "size": 19488
     },
     {
       "mode": "100644",
@@ -270,14 +276,14 @@
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/model/bindings.rs",
-      "sha256": "985541556870085fa14647046851a882ae5d498c1f3baf5bbe0d5efca6482cec",
-      "size": 158977
+      "sha256": "f91c723608fd48b910da7a8a67eabd9ec9167d3415cf8625512dd3b8c3f83d51",
+      "size": 168726
     },
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/model/bulk.rs",
-      "sha256": "d56d4700d79952989987b8eb4e47127ea630b068467315dc32ca4502e3f12831",
-      "size": 141421
+      "sha256": "d4659ecf5bcccae22d74a16bcb4748dc6285fe29d81fbc037450b4f6d3dd9749",
+      "size": 141493
     },
     {
       "mode": "100644",
@@ -288,14 +294,20 @@
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/model/checkpoint_bin.rs",
-      "sha256": "b8c4767a7030a1b6bf0e85fb71c817ee7fccbb9ab0fd477ad76734f73ad264fc",
-      "size": 170897
+      "sha256": "419897717a5373158c55eae9ca5e6653d6bbee22158c4f2ec736fd41a5334841",
+      "size": 175715
     },
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/model/checkpoint_bin/atomic_output.rs",
       "sha256": "a8225e82f3a87af6c9f97393aa09a8b99ad1927de9062e8654617e4617d0ad02",
       "size": 5502
+    },
+    {
+      "mode": "100644",
+      "path": "rust/rwkv-srs-cpu/src/model/checkpoint_bin/v2o.rs",
+      "sha256": "6499af8875d855eee034213b0981b296ad1ba84844d189c81bb1d827865a2769",
+      "size": 12978
     },
     {
       "mode": "100644",
@@ -306,8 +318,8 @@
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/model/gpu.rs",
-      "sha256": "f8465a6c725d3db62d43e9b440f5d6f68c853da6aa257c929c86e5f1e7d2f911",
-      "size": 200831
+      "sha256": "e1dfc3b1305c4f6ad92e1f015900b006e1d62442ff6922b31a00e999b3688a1c",
+      "size": 205703
     },
     {
       "mode": "100644",
@@ -366,8 +378,8 @@
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/model/gpu_process_scan.rs",
-      "sha256": "4758e8d34a22f1f43f5ff19b74dc081183393d67bd8fdc5337967f26b3c96ae9",
-      "size": 250252
+      "sha256": "df824d81b78daf519e50df2711067fef7de8783ac42c22fbe625129e0ad2b103",
+      "size": 259997
     },
     {
       "mode": "100644",
@@ -408,8 +420,14 @@
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/model/live_session.rs",
-      "sha256": "a19fd0e1bc655d6ab17bb1be5bcaa94cb8bc1adc73c4e805fbabc55b343b9948",
-      "size": 137943
+      "sha256": "6cd930f5d13c91f2b77c49ffe948be64e5c41b07a3d01f038eb725991618db42",
+      "size": 146168
+    },
+    {
+      "mode": "100644",
+      "path": "rust/rwkv-srs-cpu/src/model/live_session/v2o.rs",
+      "sha256": "f293e3f015711f8defbf7204738f8ac3629b1c346665b90aff585dc9d972fa1d",
+      "size": 4781
     },
     {
       "mode": "100644",
@@ -420,20 +438,20 @@
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/model/mutation.rs",
-      "sha256": "8f66459bda5c2513498d2870bb4a0a6d4f024292bb48487931e478c4f5f4b76c",
-      "size": 11769
+      "sha256": "74debe4546ed538a52b9c7cd59499b837c26a4932b8558027fc35c06dd44c6ad",
+      "size": 15091
     },
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/model/output_heads.rs",
-      "sha256": "de313c2ba1877f4989da25195e2019a09e08ac84046312aa3339a69a12b60ada",
-      "size": 26337
+      "sha256": "08213789c1485fa9a82c5f930550050db8adbae72599f189922fa177712dcd6c",
+      "size": 26448
     },
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/model/pipeline.rs",
-      "sha256": "0962e725be8cbe7af7463a66c81102f4011d19fe5d70d3c9e5d1358874e9f595",
-      "size": 32125
+      "sha256": "6cdc6b1de49ebee04a63cdbcf26b136bb06ed234e752d62c5fd92dd47c9c8dda",
+      "size": 35112
     },
     {
       "mode": "100644",
@@ -456,8 +474,8 @@
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/model/runtime.rs",
-      "sha256": "da08e949227a3fef1c17e8a6a43e5e7fba9ee968dc6a005655d3e4a2d6ae12b9",
-      "size": 100163
+      "sha256": "90f466e3d55e6b22970656071c01938cfea8445301c21fabc5e199754c21dc39",
+      "size": 100262
     },
     {
       "mode": "100644",
@@ -468,20 +486,26 @@
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/model/state_builder.rs",
-      "sha256": "377683e95f638967525c8333fc89279d85a27fbe9e55d777ea296c738f1c59c4",
-      "size": 33273
+      "sha256": "b518f44c5ea0676aef6f68c2c811d14ef6379c6d1a813d129f0abd24c6587b44",
+      "size": 35196
     },
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/model/time_mixer.rs",
-      "sha256": "8d4f389bd326adf178dd298682380d70108defb3840aaf979861b3da8e937192",
-      "size": 248061
+      "sha256": "42516cbb2e7352bdb63d97195597d2e50c7c87c01aedc489ebb8a4eb56bd2799",
+      "size": 250974
     },
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/model/undo.rs",
-      "sha256": "ed405d3102fd0bfc8ecb5a4c149dff7c32f4484a4d3ebea6c6a39b7c270d3f42",
-      "size": 35450
+      "sha256": "6b77ca03ef917e52bf65a0d0300b0f52b6893acf8bb14e8c6ce97bc476e4564d",
+      "size": 37003
+    },
+    {
+      "mode": "100644",
+      "path": "rust/rwkv-srs-cpu/src/model/v2o_runtime.rs",
+      "sha256": "cc6677500dd94417612e8f9a0f371f49e57cb287085854bc9728bef4c8c67df7",
+      "size": 75053
     },
     {
       "mode": "100644",
@@ -534,14 +558,14 @@
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/model_weights.rs",
-      "sha256": "68bfbe768b9e6b5be5666a091fd5b90415031e4471916d6dc874aba3c468ab14",
-      "size": 21174
+      "sha256": "a07ca2a51c7085fbde9a0a61212017bfb0f79c23055e0bc2248091f31c7a6b4f",
+      "size": 23433
     },
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/ops.rs",
-      "sha256": "a2d1a9053daaf68d67d448339e36c0766d2fb5ddfe31e529f5b04ff798c70367",
-      "size": 225834
+      "sha256": "fd9e4169326e64afce63c3d9bce10d150dc7d6038506b69949e12920167c702a",
+      "size": 225989
     },
     {
       "mode": "100644",
@@ -590,6 +614,66 @@
       "path": "rust/rwkv-srs-cpu/src/tensor_io.rs",
       "sha256": "01345aefc65814f200661361430cebb20823004d5259f7357c0013364f7e9ff1",
       "size": 5931
+    },
+    {
+      "mode": "100644",
+      "path": "rust/rwkv-srs-cpu/src/v2o/catalog.rs",
+      "sha256": "fcdd9f472a9597dde779d26b76edf5ad60a69ff6e94907ae95f8fb016c4015d5",
+      "size": 19680
+    },
+    {
+      "mode": "100644",
+      "path": "rust/rwkv-srs-cpu/src/v2o/codec.rs",
+      "sha256": "184286c757786002964bb53d301d421a1b9a9cd2d9f90f0a22533cebb6ffc010",
+      "size": 12945
+    },
+    {
+      "mode": "100644",
+      "path": "rust/rwkv-srs-cpu/src/v2o/encoding.rs",
+      "sha256": "d9cdafae02d277bf73865328b341747d03c6b3de3358899b3b289d0920969944",
+      "size": 9882
+    },
+    {
+      "mode": "100644",
+      "path": "rust/rwkv-srs-cpu/src/v2o/features.rs",
+      "sha256": "577f6140f6fa2d3d66c3f395e8d5bf2c09c3d910ce30dbbafc3a3aab45bd9cfe",
+      "size": 17336
+    },
+    {
+      "mode": "100644",
+      "path": "rust/rwkv-srs-cpu/src/v2o/mod.rs",
+      "sha256": "83cfde54eb7d52ce00efeb77ccb3ebc86139b4d153a4dc2335fbb7a46523f5d3",
+      "size": 3718
+    },
+    {
+      "mode": "100644",
+      "path": "rust/rwkv-srs-cpu/src/v2o/pack.rs",
+      "sha256": "5b1cb37d626bbee512ace2c47b0e73d76e82551a99208f53fbceea5c5e0c4529",
+      "size": 1691
+    },
+    {
+      "mode": "100644",
+      "path": "rust/rwkv-srs-cpu/src/v2o/qualification.rs",
+      "sha256": "612a138e4e58f0137f7f01f6ca26c651e3921eb026b8e045dd8fbe02719bcf36",
+      "size": 14635
+    },
+    {
+      "mode": "100644",
+      "path": "rust/rwkv-srs-cpu/src/v2o/raw.rs",
+      "sha256": "35770ca34e4da2f05bd22cf6569fff2a32a0fac3c54c2e8cc0d1b85b4f3ebd1c",
+      "size": 6693
+    },
+    {
+      "mode": "100644",
+      "path": "rust/rwkv-srs-cpu/src/v2o/reconstruction.rs",
+      "sha256": "86afe7bc8076653b9113a179e60d0dc76853a22e0a99b8606c5fd8fbceeb0a5c",
+      "size": 15493
+    },
+    {
+      "mode": "100644",
+      "path": "rust/rwkv-srs-cpu/src/v2o/state.rs",
+      "sha256": "ccfd09f3685ad45a865b58c9243c28cc1191bc36f80d0b4e373ea8ce61f5c76e",
+      "size": 29499
     },
     {
       "mode": "100644",
@@ -786,8 +870,8 @@
     {
       "mode": "100644",
       "path": "rust/rwkv-srs-cpu/src/weights.rs",
-      "sha256": "b6d56ec77366e53bf6e0e5cdd1503578cad8cb306cc15800a8257906230b7e22",
-      "size": 48185
+      "sha256": "edf395e4bd30b860a27df7f79df0c6df13ec8c77cd38823578186c149301223f",
+      "size": 50690
     },
     {
       "mode": "100644",
@@ -900,26 +984,26 @@
     {
       "mode": "100644",
       "path": "scripts/rust_wheel_contract.py",
-      "sha256": "704849c378b306de9694bf4d6fecf56c80fa0c2201970bfb851f25a81d0063e1",
-      "size": 12362
+      "sha256": "3146e0797ab407e7494016de026a44174d9791d2d4dbd23e2ca222d7dc573866",
+      "size": 12432
     },
     {
       "mode": "100644",
       "path": "scripts/validate_public_release.py",
-      "sha256": "0354a89f9ef5dc6b7d3590b15a67ff5c7f30779d761ecd0ab79da8ad19948b12",
-      "size": 28613
+      "sha256": "1b84f1b4313222cc67f0d7ffff3b24320909550133f427c17673d4fc0e632b3b",
+      "size": 30709
     },
     {
       "mode": "100644",
       "path": "src/rwkv_srs/__init__.py",
-      "sha256": "e48d749005309d231f79eb2839487a311ea3eafe79af019687f249c63c61db2a",
-      "size": 4361
+      "sha256": "9add4616d4f1de07a998a8a5a792844406867c5d98a560a426a30d35f0aa53d7",
+      "size": 5373
     },
     {
       "mode": "100644",
       "path": "src/rwkv_srs/_api_core.py",
-      "sha256": "747f2ea33b9f348161d5585c2235d8572c9dc2b07dd4afbd82d68e7026c25ca5",
-      "size": 27758
+      "sha256": "2ac2b6e3ab434d55571a103343d042c8a5ebb115be9ded8f5bcfc97d260d2d80",
+      "size": 29362
     },
     {
       "mode": "100644",
@@ -941,6 +1025,12 @@
     },
     {
       "mode": "100644",
+      "path": "src/rwkv_srs/backends/_v2o.py",
+      "sha256": "cd8470f80b415ac825270c6069af34d4cff0d67746fd65d3fddc8c9e325880d9",
+      "size": 23284
+    },
+    {
+      "mode": "100644",
       "path": "src/rwkv_srs/backends/_v5o.py",
       "sha256": "fdd6c1a17109131feccb6d696e5ef80e02aa96c7bd9da4cf09d7ab9dd532cb47",
       "size": 14186
@@ -948,8 +1038,8 @@
     {
       "mode": "100644",
       "path": "src/rwkv_srs/backends/rust.py",
-      "sha256": "74c92b7f0f08355e8c618eea4edb72b7f01356a3a7f2ec38b345cfa32c833661",
-      "size": 244274
+      "sha256": "5ec4d4afefa56c49c3f38069adf5ad8ac501fac6e0850b57a0e2014c3e320226",
+      "size": 258900
     },
     {
       "mode": "100644",
@@ -968,6 +1058,12 @@
       "path": "src/rwkv_srs/review_batch.py",
       "sha256": "2530c458ddfa0880131bfaa2a707521d76d92fda0a5fc03dc0b39457acc29d42",
       "size": 4464
+    },
+    {
+      "mode": "100644",
+      "path": "src/rwkv_srs/v2o_batch.py",
+      "sha256": "8dea003ca9a2b164ba490f87152658773b8c6c27a98ceba688fad9000d1d8812",
+      "size": 7473
     },
     {
       "mode": "100644",
@@ -998,6 +1094,54 @@
       "path": "tests/fixtures/models/RWKV_trained_on_5000_10000.safetensors",
       "sha256": "0b1566d8159464fc512c8cb49525aefd3f84c9baaacdf0ea2e8d7a398729d91a",
       "size": 11112160
+    },
+    {
+      "mode": "100644",
+      "path": "tests/fixtures/models/rwkv-p-v2o-e15/CONTRACT.json",
+      "sha256": "e7a7371b2c707d462454a92617c78769ce068071b2a2a5dd0fa50d85f6f8252a",
+      "size": 1884
+    },
+    {
+      "mode": "100644",
+      "path": "tests/fixtures/models/rwkv-p-v2o-e15/PROVENANCE.md",
+      "sha256": "285d44f43f6311f60461da06fe41b486bde57d878645ab0598a4c49850678174",
+      "size": 2103
+    },
+    {
+      "mode": "100644",
+      "path": "tests/fixtures/models/rwkv-p-v2o-e15/model/tensor_manifest.json",
+      "sha256": "ab0872b93ea3da0d29b66f04ad1b0f669d955cfb9b34d98dace7caae58a8b3ec",
+      "size": 59870
+    },
+    {
+      "mode": "100644",
+      "path": "tests/fixtures/models/rwkv-p-v2o-e15/model/v2o-w1-9000e15.safetensors",
+      "sha256": "4907f5fb8e012bdc1fd3da9792a9fe796d16531a621c56a6fa284c7b92c75fec",
+      "size": 10142472
+    },
+    {
+      "mode": "100644",
+      "path": "tests/fixtures/models/rwkv-p-v2o/CONTRACT.json",
+      "sha256": "64c17170d36d32bbcf176fc1b674e55a06b8baf7256df2c4d222ba9e10095aec",
+      "size": 1875
+    },
+    {
+      "mode": "100644",
+      "path": "tests/fixtures/models/rwkv-p-v2o/PROVENANCE.md",
+      "sha256": "c78557978df47b08a861369e3ff74095c959bfe4ec0b42968f7ccc3d87f553dc",
+      "size": 1661
+    },
+    {
+      "mode": "100644",
+      "path": "tests/fixtures/models/rwkv-p-v2o/model/tensor_manifest.json",
+      "sha256": "2e8c9e7a09019587fa134ff6f51da7843a3f702185b5e2b3b5e7008c33b2a75c",
+      "size": 59867
+    },
+    {
+      "mode": "100644",
+      "path": "tests/fixtures/models/rwkv-p-v2o/model/v2o-w1-9000.safetensors",
+      "sha256": "95d22635a56b54fefabccba418a08040c96ac982b6bc7bbaee1be606c2ac5711",
+      "size": 10142472
     },
     {
       "mode": "100644",
@@ -1062,8 +1206,8 @@
     {
       "mode": "100644",
       "path": "tests/release/fixtures/PROVENANCE.json",
-      "sha256": "bb8a936ef75667991a542b129a5ecc42f037d7e18bfb44c6bf2fef9616270f4f",
-      "size": 2133
+      "sha256": "54aed2a18a56e4c9a9a54ea8a3224b58024f42bad97206b077aea9052b1c1206",
+      "size": 3213
     },
     {
       "mode": "100644",
@@ -1082,6 +1226,18 @@
       "path": "tests/release/fixtures/reviews.json",
       "sha256": "fa2f10b2772caba303044a3a85a955c5d80aac5575ae15c78b4cb42d5416aa40",
       "size": 2800
+    },
+    {
+      "mode": "100644",
+      "path": "tests/release/fixtures/v2o_e15_frozen_outputs.json",
+      "sha256": "7657ddd5c832f10d1ed3cf7be0535c45f5896f1127c0efb52fda3c4314ee7a56",
+      "size": 38879
+    },
+    {
+      "mode": "100644",
+      "path": "tests/release/fixtures/v2o_frozen_outputs.json",
+      "sha256": "04df773cabbec0ed5a4095bd53fe9c255cdf0ed9d38e0090f91539f8d2a642ed",
+      "size": 38875
     },
     {
       "mode": "100644",
@@ -1116,14 +1272,14 @@
     {
       "mode": "100644",
       "path": "tests/release/test_execution_modes.py",
-      "sha256": "4e43dd8591b09fe978257af1e4eee187cbeaa300139be97405927a2066b078f3",
+      "sha256": "653278386c5be9a9c47c650b5d45cdec2fa3c488fc58307be2a8ad7a738ed8a9",
       "size": 2785
     },
     {
       "mode": "100644",
       "path": "tests/release/test_import_contract.py",
-      "sha256": "87ae2105fc2df251ed312be2c694a02b5545d65e9223899084680e2e1e44035f",
-      "size": 10439
+      "sha256": "83e3e73e3b2537d91a97c5ff24385a1f0d270c6f6c90c68924631faf1b7ae8e9",
+      "size": 10875
     },
     {
       "mode": "100644",
@@ -1134,8 +1290,8 @@
     {
       "mode": "100644",
       "path": "tests/release/test_release_matrix_contract.py",
-      "sha256": "732afaf28a936b7977d034a18865c2c26d5d8aa00923d1ed0d3b50669632be4b",
-      "size": 2617
+      "sha256": "cbf862328efa651b342367d3f3524fcf58545b9d6eef97594add5a934f154d29",
+      "size": 2836
     },
     {
       "mode": "100644",
@@ -1148,6 +1304,12 @@
       "path": "tests/release/test_state_precision.py",
       "sha256": "7b4a6c80455db7b5e3059d09644915a9e2255cef07549356d76c6fe1d3fe7df8",
       "size": 1729
+    },
+    {
+      "mode": "100644",
+      "path": "tests/release/test_v2o_distribution.py",
+      "sha256": "8c77b7fe459ebf65ae3003fea719b83c0795f86ed3263e62713542564108df20",
+      "size": 5936
     },
     {
       "mode": "100644",
@@ -1170,8 +1332,8 @@
   ],
   "manifest_note": "File records cover every source-derived export file. This generated PUBLIC_EXPORT_PROVENANCE.json cannot self-hash.",
   "schema_version": 1,
-  "source_commit": "83d8a2b2be1c323318dd015d77f994f061faca8e",
-  "source_file_count": 192,
-  "source_files_sha256": "d9bd08335d4b08f28f25fe3efa53c25d8e7b5ef11e843bd9297e782a0dc64a43",
+  "source_commit": "fb09e6a2d8aefff2851c23a03d9e7047174fcd76",
+  "source_file_count": 219,
+  "source_files_sha256": "ae8dd8fbc8e964683db080175b2f2f4c3fa1685e8fcb9199113a72814f18d710",
   "source_repository": "rwkv-srs"
 }

@@ -13,17 +13,19 @@ use crate::gpu::py_gpu_error;
 use crate::state::{ExactReviewContext, FeatureState, MaybeId, ReviewInput};
 use crate::weights::ModelVersion;
 
+mod v2o;
 mod v5o;
 
 /// Borrow model-owned feature state without copying history into the index.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct LiveModelFeatures<'a> {
     pub(crate) v5o: Option<&'a crate::v5o::runtime::RuntimeState>,
+    pub(crate) v2o: Option<&'a super::v2o_runtime::V2oRuntimeState>,
 }
 
 impl<'a> From<Option<&'a crate::v5o::runtime::RuntimeState>> for LiveModelFeatures<'a> {
     fn from(v5o: Option<&'a crate::v5o::runtime::RuntimeState>) -> Self {
-        Self { v5o }
+        Self { v5o, v2o: None }
     }
 }
 
@@ -38,6 +40,15 @@ impl LiveModelFeatures<'_> {
                 "V5o Live rollover phase differs from committed runtime phase",
             ));
         }
+        if model == ModelVersion::V2o
+            && self
+                .v2o
+                .is_some_and(|state| Some(state.features.rollover_phase_ms()) != phase)
+        {
+            return Err(py_value_error(
+                "V2o Live rollover phase differs from committed runtime phase",
+            ));
+        }
         Ok(())
     }
 }
@@ -46,6 +57,10 @@ impl LiveModelFeatures<'_> {
 // 95% updated membership (see the ignored benchmark at the end of this file).
 const PARTIAL_REFRESH_REBUILD_NUMERATOR: usize = 19;
 const PARTIAL_REFRESH_REBUILD_DENOMINATOR: usize = 20;
+/// Old slots a partial merge compares one by one before it gallops (D25). A
+/// dense refresh places almost every entry within this many slots, where the
+/// element-by-element merge makes the fewest comparisons.
+const LINEAR_MERGE_PROBES: usize = 8;
 const UNDO_SLOT_UNRECORDED: u8 = 0;
 const UNDO_SLOT_REFRESH_DELTA: u8 = 1;
 const UNDO_SLOT_FULL_DELTA: u8 = 2;
@@ -94,8 +109,12 @@ impl LiveTargetTimestamp {
                     milliseconds: None,
                 })
             }
-            ModelVersion::V5o => {
-                let model = { "V5o" };
+            ModelVersion::V2o | ModelVersion::V5o => {
+                let model = if model_version == ModelVersion::V2o {
+                    "V2o"
+                } else {
+                    "V5o"
+                };
                 if seconds.is_some() {
                     return Err(py_value_error(format!(
                         "{model} live prediction accepts {milliseconds_field}, not {seconds_field}"
@@ -300,6 +319,14 @@ impl LiveCandidate {
             last_review_day_offset,
             exact,
         ) = match model_version {
+            ModelVersion::V2o => {
+                return v2o::candidate_from_seed(
+                    seed,
+                    target_timestamp,
+                    target_rollover_phase_ms,
+                    features.v2o,
+                );
+            }
             ModelVersion::V5o => {
                 return v5o::candidate_from_seed(
                     seed,
@@ -1222,7 +1249,7 @@ impl LivePredictionSessionState {
         let answer_timestamp_seconds = match self.model_version {
             ModelVersion::V1 => self.candidates[slot]
                 .answer_timestamp_seconds(self.target_timestamp.seconds, input.elapsed_seconds),
-            ModelVersion::V5o => {
+            ModelVersion::V2o | ModelVersion::V5o => {
                 input
                     .exact
                     .and_then(|context| context.review_finish_ms)
@@ -1878,11 +1905,20 @@ impl LivePredictionSessionState {
 
         let mut merged = std::mem::take(&mut self.ordered_slots);
         merged.clear();
+        // Element-by-element merge, as a dense refresh needs (its entries sit
+        // a slot or so apart). `remaining` keeps the full order's strict total
+        // ranking, so the old slots placed before an updated entry form a
+        // prefix of what is left: once LINEAR_MERGE_PROBES old slots in a row
+        // precede the entry, gallop to that prefix's end. An answer or undo
+        // then costs O(log n) comparisons wherever its card ranks. The result
+        // is the element-by-element merge's either way. The loop calls the
+        // comparison directly so that it inlines there; only the rarer gallop
+        // goes through a closure.
         let (mut old_index, mut updated_index) = (0, 0);
+        let mut old_run = 0;
         while old_index < remaining.len() && updated_index < updated.len() {
             let old_slot = remaining[old_index];
             let entry = &updated[updated_index];
-            let updated_slot = entry.slot;
             let comparison = compare_slot_to_rank_entry(
                 old_slot,
                 entry,
@@ -1898,9 +1934,35 @@ impl LivePredictionSessionState {
             if comparison != Ordering::Greater {
                 merged.push(old_slot);
                 old_index += 1;
+                old_run += 1;
+                if old_run == LINEAR_MERGE_PROBES {
+                    old_run = 0;
+                    let split = gallop_prefix_end(&remaining, old_index, |old_slot| {
+                        compare_slot_to_rank_entry(
+                            old_slot,
+                            entry,
+                            order,
+                            predictions,
+                            eligibilities,
+                            normal_targets,
+                            intraday_targets,
+                            tie_breakers,
+                            random_keys,
+                            candidates,
+                        ) != Ordering::Greater
+                    });
+                    merged.extend_from_slice(&remaining[old_index..split]);
+                    old_index = split;
+                    if split < remaining.len() {
+                        // remaining[split] ranks after the entry.
+                        merged.push(entry.slot);
+                        updated_index += 1;
+                    }
+                }
             } else {
-                merged.push(updated_slot);
+                merged.push(entry.slot);
                 updated_index += 1;
+                old_run = 0;
             }
         }
         merged.extend_from_slice(&remaining[old_index..]);
@@ -2246,7 +2308,7 @@ pub(crate) fn refresh_live_session(
     validate_retention_extra(retention_extra)?;
     let target_rollover_phase_ms = match state.model_version {
         ModelVersion::V1 => None,
-        ModelVersion::V5o => rollover_phase_ms,
+        ModelVersion::V2o | ModelVersion::V5o => rollover_phase_ms,
     };
 
     let membership_start = Instant::now();
@@ -2654,7 +2716,7 @@ pub(crate) fn reconcile_live_session_candidates(
             target_day_offset,
             match state.model_version {
                 ModelVersion::V1 => None,
-                ModelVersion::V5o => rollover_phase_ms,
+                ModelVersion::V2o | ModelVersion::V5o => rollover_phase_ms,
             },
             retention_extra,
         )
@@ -2707,7 +2769,7 @@ pub(crate) fn reconcile_live_session_membership(
             target_day_offset,
             match state.model_version {
                 ModelVersion::V1 => None,
-                ModelVersion::V5o => rollover_phase_ms,
+                ModelVersion::V2o | ModelVersion::V5o => rollover_phase_ms,
             },
             retention_extra,
         )
@@ -2900,6 +2962,31 @@ fn ordered_f64_key(value: f64) -> u64 {
     }
 }
 
+/// The first index at or after `start` whose slot fails `before`, where
+/// `before` holds on a prefix of `slots[start..]` and fails on the rest.
+/// Exponential probes bound the prefix end, then a binary search finds it, so
+/// a prefix of length g costs about 2 log2(g) + 1 calls instead of g + 1.
+fn gallop_prefix_end(
+    slots: &[usize],
+    start: usize,
+    mut before: impl FnMut(usize) -> bool,
+) -> usize {
+    let (mut low, mut high, mut step) = (start, slots.len(), 1);
+    // Invariant: every slot in slots[start..low] satisfies `before`.
+    while low < high {
+        let probe = (low + step - 1).min(high - 1);
+        if before(slots[probe]) {
+            low = probe + 1;
+            step = step.saturating_mul(2);
+        } else {
+            high = probe;
+            break;
+        }
+    }
+    low + slots[low..high].partition_point(|&slot| before(slot))
+}
+
+#[inline(always)]
 fn compare_slot_to_rank_entry(
     left_slot: usize,
     right: &RankEntry,
@@ -2930,6 +3017,7 @@ fn compare_slot_to_rank_entry(
     )
 }
 
+#[inline(always)]
 fn compare_key_to_rank_entry(
     left_key: RankKey,
     left_slot: usize,
@@ -2958,6 +3046,7 @@ fn predict_live_inputs(
     inputs: &[ReviewInput],
 ) -> PyResult<Vec<f64>> {
     match model_version {
+        ModelVersion::V2o => v2o::predict(rnn, features.v2o, inputs, batch_size, num_threads, mode),
         ModelVersion::V5o => v5o::predict(rnn, features.v5o, inputs, batch_size, num_threads, mode),
         ModelVersion::V1 => match mode {
             LivePredictionMode::Oracle | LivePredictionMode::Fast => predict_review_inputs_cpu(
@@ -3415,6 +3504,106 @@ mod tests {
             )
         });
         assert_eq!(state.ordered_slots, expected);
+    }
+
+    #[test]
+    fn gallop_prefix_end_finds_every_prefix_length() {
+        for len in 0..70usize {
+            let slots = (0..len).collect::<Vec<_>>();
+            for start in 0..=len {
+                for prefix_end in start..=len {
+                    let mut calls = 0usize;
+                    let found = gallop_prefix_end(&slots, start, |slot| {
+                        calls += 1;
+                        slot < prefix_end
+                    });
+                    assert_eq!(found, prefix_end, "len {len} start {start}");
+                    let gap = prefix_end - start;
+                    let bound = 2 * (usize::BITS - gap.leading_zeros()) as usize + 2;
+                    assert!(calls <= bound, "gap {gap}: {calls} calls");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn galloping_merge_matches_a_full_sort_wherever_updates_land() {
+        // Deterministic xorshift so the cases are reproducible.
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let orders = [
+            LiveOrder::RetrievabilityAscending,
+            LiveOrder::RetrievabilityDescending,
+            LiveOrder::RelativeOverdueness,
+            LiveOrder::Random,
+        ];
+        for &n in &[1usize, 2, 3, 8, 100, 1_000] {
+            for &order in &orders {
+                for case in 0..15 {
+                    // Few distinct values and tie-breakers, so ties between old
+                    // and updated slots fall back to tie-breaker and card id.
+                    let seeds = (0..n as i64)
+                        .map(|card_id| seed(card_id, 2.0, 0.8, 0.6, next() % 3))
+                        .collect::<Vec<_>>();
+                    let mut state = state(&seeds, order, 16);
+                    let value = |r: u64| match r % 12 {
+                        0 => f64::NAN,
+                        k => (k as f64) / 12.0,
+                    };
+                    let initial = (0..n).map(|_| value(next())).collect::<Vec<_>>();
+                    activate(&mut state, &initial);
+                    // One to three updates gallop; a quarter of the slots
+                    // merges element by element; one in ten switches between
+                    // the two around LINEAR_MERGE_PROBES.
+                    let count = match case % 5 {
+                        0 => 1,
+                        1 => 2.min(n),
+                        2 => 3.min(n),
+                        3 => (n / 4).max(1),
+                        _ => (n / 10).max(1),
+                    };
+                    let mut updated = Vec::new();
+                    while updated.len() < count {
+                        let slot = (next() % n as u64) as usize;
+                        if !updated.contains(&slot) {
+                            updated.push(slot);
+                        }
+                    }
+                    for (index, &slot) in updated.iter().enumerate() {
+                        // Land at the start, at the end, or anywhere.
+                        state.predictions[slot] = match (case + index) % 3 {
+                            0 => 0.0,
+                            1 => 0.99,
+                            _ => value(next()),
+                        };
+                        state.eligibilities[slot] = state.calculate_eligibility(slot);
+                    }
+                    state.merge_updated_order(&updated);
+
+                    let mut expected = (0..n).collect::<Vec<_>>();
+                    expected.sort_by(|&left, &right| {
+                        compare_slots(
+                            left,
+                            right,
+                            state.order,
+                            &state.predictions,
+                            &state.eligibilities,
+                            &state.normal_targets,
+                            &state.intraday_targets,
+                            &state.tie_breakers,
+                            &state.random_keys,
+                            &state.candidates,
+                        )
+                    });
+                    assert_eq!(state.ordered_slots, expected, "n {n} {order:?} case {case}");
+                }
+            }
+        }
     }
 
     #[test]

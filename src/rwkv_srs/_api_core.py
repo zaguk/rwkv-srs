@@ -265,9 +265,24 @@ _V5O_HISTORY_FINGERPRINT_SCHEMA = _HistoryFingerprintSchema(
 )
 
 
+# Version 2 adds a second chain over the catalog placement of each committed
+# row (``catalog_canonicalization``, ``catalog_fields`` and ``catalog_digest``
+# in the fingerprint; see ``rwkv_srs.backends._v2o``). The rows chain is
+# version 1's.
+_V2O_HISTORY_FINGERPRINT_SCHEMA = _HistoryFingerprintSchema(
+    version=2,
+    canonicalization="rwkv-p-v2o-revlog-le-v1",
+    fields=("id", "cid", "ease", "time", "type", "factor"),
+    integer_fields=frozenset(),  # V2o serialization is fixed-width LE, not JSON.
+    float_fields=frozenset(),
+)
+
+
 def _history_fingerprint_schema(model_version: str) -> _HistoryFingerprintSchema:
     if model_version == "v1":
         return _V1_HISTORY_FINGERPRINT_SCHEMA
+    if model_version == "v2o":
+        return _V2O_HISTORY_FINGERPRINT_SCHEMA
     if model_version == "v5o":
         return _V5O_HISTORY_FINGERPRINT_SCHEMA
     raise ValueError(f"Unsupported model version {model_version!r}.")
@@ -304,9 +319,23 @@ class _CheckpointCardScope:
         *,
         model_version: str = "v1",
     ) -> _CheckpointCardScope:
-        if model_version not in {"v1", "v5o"}:
+        if model_version not in {"v1", "v5o", "v2o"}:
             raise ValueError(f"Unsupported model version {model_version!r}.")
         ids: dict[str, set[int]] = {field: set() for field in _CHECKPOINT_CARD_COLUMNS}
+        if model_version == "v2o":
+            # V2o selects by card ID; the native restore resolves each card's
+            # note, deck and preset entities from the checkpoint's own state.
+            for card in cards:
+                if not isinstance(card, Mapping) or "card_id" not in card:
+                    raise ValueError("V2o cards= rows need a card_id.")
+                ids["card_id"].add(_checkpoint_required_id(card["card_id"], "card_id"))
+            return cls(
+                card_ids=frozenset(ids["card_id"]),
+                note_ids=frozenset(),
+                deck_ids=frozenset(),
+                preset_ids=frozenset(),
+                model_version=model_version,
+            )
         for card in cards:
             row = _coerce_review(card)
             _require_columns(row, _CHECKPOINT_CARD_COLUMNS)
@@ -688,6 +717,13 @@ def _fingerprint_reviews(
     digest = _INITIAL_HISTORY_DIGEST
     count = 0
     last_review_id = None
+
+    if model_version == "v2o":
+        # A V2o fingerprint also depends on the snapshot's cards and decks.
+        raise ValueError(
+            "V2o history is fingerprinted with its catalog; "
+            "use the history checks with cards= and decks=."
+        )
 
     if model_version == "v5o":
         from rwkv_srs.v5o_batch import V5oReviewBatch

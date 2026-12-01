@@ -1,0 +1,37 @@
+{
+  "canonical_version": "v2o",
+  "model_format": "srs_rwkv_v2_xabdfhijklmn_four_rating_v1",
+  "model_input_schema": "v2_xabdfhijklmn_card_summaries_166_v1",
+  "sample_schema": "v2_xabdfhijlmn_card_summary_samples_v1",
+  "objective_format": "v1_immediate_four_rating_cross_entropy_v1",
+  "feature_sha256": "3ce8ad7b000163d1a7baddcc2ab04fbfdc6c3f5d062ede58cea9202061dd4474",
+  "reconstruction_schema": "v2_xabdfh_deleted_cards_reconstructed_v1",
+  "training_variant": "v2-xabdfhijklmn-w1-9000e15",
+  "checkpoint_sha256": "7de613599ac8081bac6959598c10cfa0fca39a5da10d1b31b120b13ad64c7561",
+  "selected_phase": "decay",
+  "selected_decay_update": 37848,
+  "source_weights_sha256": "68fa37003950838a6c7456209a15acfa486c7626b6d3c512a311479c53e9d72b",
+  "stored_feature_width": 52,
+  "projected_feature_width": 70,
+  "encoded_feature_width": 166,
+  "tensor_count": 493,
+  "parameter_count": 2520580,
+  "artifacts": {
+    "model/v2o-w1-9000e15.safetensors": "4907f5fb8e012bdc1fd3da9792a9fe796d16531a621c56a6fa284c7b92c75fec",
+    "model/tensor_manifest.json": "ab0872b93ea3da0d29b66f04ad1b0f669d955cfb9b34d98dace7caae58a8b3ec"
+  },
+  "bundle": {
+    "name": "rwkv-v2-xabdfhijklmn-w1-9000e15-reference-20261126",
+    "model_card_sha256": "cb6c128517b648b80b39d8e0ec83cac2234ee59f7ff59dd084abad7842271821",
+    "weights_fp32_npz_sha256": "68fa37003950838a6c7456209a15acfa486c7626b6d3c512a311479c53e9d72b",
+    "weights_fp32_pt_sha256": "c7778dd7f6fbeb60323f4fbc87782655127d88ab20ccdabea4a472aa2b42d669",
+    "statistics_sha256": {
+      "data/v3o_query_safe_split_5m_v1/temporal_statistics_train_101_5000.json": "84b42b1dbf4cb39fc2d63116912a590f41e3feac6c18865d2c64b5597e43ba8e",
+      "data/v2_xab_creation_delay_20261005/statistics.json": "aa9e347f2fb0077810831379a93f93905d6d58ec7872009f25ec087af42d4e0b"
+    }
+  },
+  "round_trip": {
+    "npz_exact": true,
+    "torch_pt_exact": true
+  }
+}

@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "policy_id": "rwkv-srs-rust-python-public",
-  "policy_version": 61,
+  "policy_version": 68,
   "source_repository": "rwkv-srs",
-  "tracked_paths_sha256": "23b730e2c116fe08720d59abf36a0d8a73c75f90f69fa4286b6685db6c78f4da",
+  "tracked_paths_sha256": "44064b5005ac69b4238543498fc6a4063d13472c577ed4294b858cd9fee8b3e6",
   "rules": [
     {
       "id": "public-root-build",
@@ -31,6 +31,7 @@
       "paths": [
         "docs/PUBLIC_RELEASE.md",
         "docs/RELEASE_NOTES.md",
+        "docs/V2O_DOWNSTREAM_INTEGRATION.md",
         "docs/V5O_DOWNSTREAM_INTEGRATION.md"
       ]
     },
@@ -57,11 +58,13 @@
         "src/rwkv_srs/_backend.py",
         "src/rwkv_srs/_rust.py",
         "src/rwkv_srs/backends/__init__.py",
-        "src/rwkv_srs/backends/rust.py",
+        "src/rwkv_srs/backends/_v2o.py",
         "src/rwkv_srs/backends/_v5o.py",
+        "src/rwkv_srs/backends/rust.py",
         "src/rwkv_srs/live.py",
         "src/rwkv_srs/prediction_batch.py",
         "src/rwkv_srs/review_batch.py",
+        "src/rwkv_srs/v2o_batch.py",
         "src/rwkv_srs/v5o_batch.py"
       ]
     },
@@ -95,6 +98,14 @@
         "tests/fixtures/models/PROVENANCE.md",
         "tests/fixtures/models/RWKV_trained_on_101_4999.safetensors",
         "tests/fixtures/models/RWKV_trained_on_5000_10000.safetensors",
+        "tests/fixtures/models/rwkv-p-v2o/CONTRACT.json",
+        "tests/fixtures/models/rwkv-p-v2o/PROVENANCE.md",
+        "tests/fixtures/models/rwkv-p-v2o/model/tensor_manifest.json",
+        "tests/fixtures/models/rwkv-p-v2o/model/v2o-w1-9000.safetensors",
+        "tests/fixtures/models/rwkv-p-v2o-e15/CONTRACT.json",
+        "tests/fixtures/models/rwkv-p-v2o-e15/PROVENANCE.md",
+        "tests/fixtures/models/rwkv-p-v2o-e15/model/tensor_manifest.json",
+        "tests/fixtures/models/rwkv-p-v2o-e15/model/v2o-w1-9000e15.safetensors",
         "tests/fixtures/models/rwkv-p-v5o/CONTRACT.json",
         "tests/fixtures/models/rwkv-p-v5o/PROVENANCE.md",
         "tests/fixtures/models/rwkv-p-v5o/model/feature_order.json",
@@ -133,8 +144,8 @@
       "id": "internal-documentation",
       "action": "exclude",
       "paths": [
-        "docs/ANKI_ADDON_INTEGRATION.md",
         "docs/ANKI10K_DELETED_CARD_REVIEW_EXPERIMENT.md",
+        "docs/ANKI_ADDON_INTEGRATION.md",
         "docs/ARTIFACT_POLICY.md",
         "docs/BF16_LOW_MEMORY_EXPERIMENT.md",
         "docs/BUILD_AND_TEST.md",
@@ -143,7 +154,6 @@
         "docs/CPU_REPLAY_AND_PROCESS_MANY_EXPERIMENT_PLAN.md",
         "docs/FP16_GPU_EIGHT_HOUR_20261013.md",
         "docs/FP16_PREDICT_TUNING_20261012.md",
-        "docs/REPOSITORY_REVIEW_20261012.md",
         "docs/GPU_PREDICT_MANY.md",
         "docs/GPU_PREDICT_MANY_EXPERIMENTS.md",
         "docs/GPU_PROCESS_MANY_BENCHMARK.md",
@@ -158,6 +168,7 @@
         "docs/PREDICT_MANY_PERFORMANCE_ENHANCEMENTS.md",
         "docs/PROJECTS.md",
         "docs/PUBLIC_GITHUB_RELEASE_PLAN.md",
+        "docs/REPOSITORY_REVIEW_20261012.md",
         "docs/REVIEW_BATCH.md",
         "docs/RUST_ABI3_BUILD.md",
         "docs/RUST_BUILD_PROFILES.md",
@@ -166,9 +177,10 @@
         "docs/SIMD_PERFORMANCE_INVESTIGATION_PLAN.md",
         "docs/SMOKE_AND_BENCHMARKS.md",
         "docs/SUMMARY.md",
-        "docs/V5O_IMPLEMENTATION_PLAN.md",
+        "docs/V1_V5O_PERFORMANCE_PORT_AUDIT.md",
+        "docs/V2O_IMPLEMENTATION_PLAN.md",
         "docs/V5O_FP16_PARITY_20261014.md",
-        "docs/V1_V5O_PERFORMANCE_PORT_AUDIT.md"
+        "docs/V5O_IMPLEMENTATION_PLAN.md"
       ]
     },
     {
@@ -188,6 +200,8 @@
         "scripts/build_rust_pgo_wheel.py",
         "scripts/build_rust_release_extension.sh",
         "scripts/convert_rwkv_srs_weights.py",
+        "scripts/convert_v2o_weights.py",
+        "scripts/generate_v2o_release_fixture.py",
         "scripts/generate_v5o_causal_fixture.py",
         "scripts/manual_source_export.py",
         "scripts/prepare_srs_benchmark_checkout.py",
@@ -196,6 +210,7 @@
         "scripts/qualify_v5o_native.py",
         "scripts/qualify_v5o_population.py",
         "scripts/qualify_v5o_reference.py",
+        "scripts/v2o_v1_exactness.py",
         "scripts/v5o_population_reference.py"
       ]
     },
@@ -227,6 +242,7 @@
         "tests/fixtures/models/RWKV_trained_on_5000_10000.pth"
       ],
       "prefixes": [
+        "tests/fixtures/correction/",
         "tests/fixtures/data/",
         "tests/fixtures/reference/",
         "tests/integration/",
@@ -235,8 +251,8 @@
         "tests/smoke/",
         "tests/tools/",
         "tests/torch/",
-        "tests/v5o/",
-        "tests/fixtures/correction/"
+        "tests/v2o/",
+        "tests/v5o/"
       ]
     }
   ]

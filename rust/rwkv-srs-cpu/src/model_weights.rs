@@ -10,17 +10,29 @@ use crate::weights::{
     WeightValidationError, HEAD_SIZE, MODULE_CONFIGS, N_HEADS,
 };
 
+/// The four-rating network shared by V1 and V2o. V1 has the curve heads;
+/// V2o has a wider first layer and none.
 #[derive(Debug)]
 pub struct SrsRwkvRnnWeights {
     pub features2card: Features2CardWeights,
     pub rwkv_modules: Vec<Rwkv7RnnWeights>,
     pub prehead_norm: LayerNormWeights,
+    pub curves: Option<CurveHeadWeights>,
+    pub head_p: LinearWeights,
+    pub p_linear: LinearWeights,
+    /// Fast observational prediction computes the time decay exactly instead
+    /// of through V1's decay lookup table (V2o, decision D10). V1 keeps the
+    /// table.
+    pub exact_fast_time_decay: bool,
+}
+
+/// V1's retrievability-curve heads.
+#[derive(Debug)]
+pub struct CurveHeadWeights {
     pub head_ahead_logits: LinearWeights,
     pub head_w: WHeadWeights,
-    pub head_p: LinearWeights,
     pub ahead_linear: LinearWeights,
     pub w_linear: LinearWeights,
-    pub p_linear: LinearWeights,
 }
 
 impl SrsRwkvRnnWeights {
@@ -28,18 +40,41 @@ impl SrsRwkvRnnWeights {
         let LoadedWeights {
             tensors,
             validation,
-            artifact: _,
+            artifact,
         } = weights;
         if !validation.ok() {
             return Err(ModelWeightsError::Validation(Box::new(
                 WeightValidationError { report: validation },
             )));
         }
-        Self::from_tensor_map(tensors)
+        match artifact.identity.model_version {
+            ModelVersion::V1 => Self::from_tensor_map(tensors),
+            ModelVersion::V2o => Self::from_tensor_map_without_curves(tensors),
+            ModelVersion::V5o => Err(ModelWeightsError::WrongModelVersion {
+                expected: ModelVersion::V1,
+                actual: ModelVersion::V5o,
+            }),
+        }
     }
 
+    /// V1: every tensor, curve heads included.
     pub(crate) fn from_tensor_map(
         tensors: BTreeMap<String, Tensor>,
+    ) -> Result<Self, ModelWeightsError> {
+        Self::consume_tensor_map(tensors, true)
+    }
+
+    /// V2o: no curve heads; the empty schema marker is consumed.
+    pub(crate) fn from_tensor_map_without_curves(
+        mut tensors: BTreeMap<String, Tensor>,
+    ) -> Result<Self, ModelWeightsError> {
+        tensors.remove(crate::v2o::SCHEMA_MARKER);
+        Self::consume_tensor_map(tensors, false)
+    }
+
+    fn consume_tensor_map(
+        tensors: BTreeMap<String, Tensor>,
+        curves: bool,
     ) -> Result<Self, ModelWeightsError> {
         let mut tensors = TensorConsumer::new(tensors);
 
@@ -53,15 +88,24 @@ impl SrsRwkvRnnWeights {
             )?);
         }
 
+        let prehead_norm = tensors.layer_norm("prehead_norm")?;
+        let curve_heads = if curves {
+            Some(CurveHeadWeights {
+                head_ahead_logits: tensors.linear("head_ahead_logits.0", true)?,
+                head_w: WHeadWeights::consume(&mut tensors)?,
+                ahead_linear: tensors.linear("ahead_linear", true)?,
+                w_linear: tensors.linear("w_linear", true)?,
+            })
+        } else {
+            None
+        };
         let model = Self {
             features2card,
             rwkv_modules,
-            prehead_norm: tensors.layer_norm("prehead_norm")?,
-            head_ahead_logits: tensors.linear("head_ahead_logits.0", true)?,
-            head_w: WHeadWeights::consume(&mut tensors)?,
+            prehead_norm,
+            exact_fast_time_decay: !curves,
+            curves: curve_heads,
             head_p: tensors.linear("head_p.0", true)?,
-            ahead_linear: tensors.linear("ahead_linear", true)?,
-            w_linear: tensors.linear("w_linear", true)?,
             p_linear: tensors.linear("p_linear", true)?,
         };
 
@@ -77,12 +121,24 @@ impl SrsRwkvRnnWeights {
                 .map(Rwkv7RnnWeights::tensor_count)
                 .sum::<usize>()
             + self.prehead_norm.tensor_count()
-            + self.head_ahead_logits.tensor_count()
-            + self.head_w.tensor_count()
+            + self
+                .curves
+                .as_ref()
+                .map_or(0, CurveHeadWeights::tensor_count)
             + self.head_p.tensor_count()
-            + self.ahead_linear.tensor_count()
-            + self.w_linear.tensor_count()
             + self.p_linear.tensor_count()
+    }
+
+    /// The curve heads, or an error for a model without them (V2o).
+    pub fn curve_heads(&self) -> candle_core::Result<&CurveHeadWeights> {
+        self.curves
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::msg("this model has no retrievability-curve heads"))
+    }
+
+    /// Width of the encoded feature row (92 for V1, 166 for V2o).
+    pub fn feature_width(&self) -> usize {
+        self.features2card.input_linear.weight.dims()[1]
     }
 
     pub fn block_count(&self) -> usize {
@@ -90,6 +146,15 @@ impl SrsRwkvRnnWeights {
             .iter()
             .map(|module| module.blocks.len())
             .sum()
+    }
+}
+
+impl CurveHeadWeights {
+    pub fn tensor_count(&self) -> usize {
+        self.head_ahead_logits.tensor_count()
+            + self.head_w.tensor_count()
+            + self.ahead_linear.tensor_count()
+            + self.w_linear.tensor_count()
     }
 }
 

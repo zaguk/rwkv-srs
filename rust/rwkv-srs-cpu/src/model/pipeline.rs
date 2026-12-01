@@ -913,3 +913,79 @@ mod tests {
         assert_eq!(clone_count.load(Ordering::Relaxed), 2);
     }
 }
+
+/// Fast process for a front end that prepares its own encoded rows (V2o):
+/// `rows` holds (entity IDs, query features, answer features) per review in
+/// commit order. Recurrent successors stay detached in the returned mutation
+/// until the caller commits it. Returns query-row probabilities when
+/// `predict` (V1's unclamped `1 - P(Again)`), otherwise an empty vector.
+pub(super) fn process_feature_rows_pipeline(
+    rnn: &NativeRnn,
+    weights: &SrsRwkvRnnWeights,
+    rows: Vec<(ReviewIds, Vec<f32>, Vec<f32>)>,
+    num_threads: Option<usize>,
+    predict: bool,
+) -> PyResult<(Vec<f64>, PipelineMutation)> {
+    if rows.is_empty() {
+        return Ok((
+            Vec::new(),
+            PipelineMutation {
+                deterministic_undo: None,
+                states: None,
+            },
+        ));
+    }
+    if weights.rwkv_modules.len() != PIPELINE_STAGE_COUNT {
+        return Err(py_value_error(format!(
+            "fast process pipeline expected {PIPELINE_STAGE_COUNT} RWKV modules, got {}",
+            weights.rwkv_modules.len()
+        )));
+    }
+    let worker_threads = pipeline_threads(num_threads);
+    let features2card = &weights.features2card;
+    let pipeline_rows = with_rayon_threads(Some(worker_threads), move || {
+        rows.into_par_iter()
+            .enumerate()
+            .map(|(index, (ids, query, process))| {
+                let query_values =
+                    features_to_card_values(features2card, query, "pipeline_predict_features")?;
+                let process_values =
+                    features_to_card_values(features2card, process, "pipeline_process_features")?;
+                Ok(PipelineRow {
+                    index,
+                    ids,
+                    query_values,
+                    process_values,
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()
+    })?;
+    let (rows, states) = execute_pipeline(rnn, weights, pipeline_rows, num_threads)?;
+    let probabilities = if predict {
+        let row_count = rows.len();
+        let channels = rows.first().map_or(0, |row| row.query_values.len());
+        let mut query_values = Vec::with_capacity(row_count * channels);
+        for (expected, row) in rows.into_iter().enumerate() {
+            if row.index != expected {
+                return Err(py_value_error(format!(
+                    "fast process pipeline returned row {} at position {expected}",
+                    row.index
+                )));
+            }
+            query_values.extend(row.query_values);
+        }
+        let query_x = Tensor::from_vec(query_values, (row_count, channels), &Device::Cpu)
+            .map_err(py_value_error)?;
+        let mut profile = None;
+        bulk_prediction_probabilities(weights, &query_x, &mut profile).map_err(py_value_error)?
+    } else {
+        Vec::new()
+    };
+    Ok((
+        probabilities,
+        PipelineMutation {
+            deterministic_undo: None,
+            states: Some(states),
+        },
+    ))
+}

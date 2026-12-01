@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "rwkv-srs"
-version = "0.1.1"
+version = "0.1.2"
 description = "Rust-backed RWKV-SRS inference runtime"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -59,6 +59,7 @@ include = [
     { path = "scripts/build_local_artifact.py", format = "sdist" },
     { path = "scripts/generate_third_party_notices.py", format = "sdist" },
     { path = "scripts/release_manifest.py", format = "sdist" },
+    { path = "scripts/rust_wheel_contract.py", format = "sdist" },
     { path = "tests/__init__.py", format = "sdist" },
     { path = "tests/release/*.py", format = "sdist" },
     { path = "tests/release/*.md", format = "sdist" },

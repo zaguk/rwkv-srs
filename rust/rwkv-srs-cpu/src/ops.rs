@@ -1561,7 +1561,9 @@ fn time_decay_w_scalar_reference(d: f32) -> f32 {
     (-(decay.exp())).exp()
 }
 
-fn time_decay_w_scalar_fast(d: f32) -> f32 {
+/// The exact decay in its two-exponential form, exp(-e^-0.5 * sigmoid(d)),
+/// algebraically equal to the reference form. Fast kernels use it.
+pub(crate) fn time_decay_w_scalar_fast(d: f32) -> f32 {
     let sigmoid = if d >= 0.0 {
         1.0 / (1.0 + (-d).exp())
     } else {

@@ -91,6 +91,8 @@ mod binary_gpu;
 pub(crate) use binary_gpu::interleaved::InterleavedGpuBackbone;
 pub(crate) use binary_gpu::interleaved::V5oGpuPredictor;
 pub(crate) use gpu::PredictionMath;
+mod v2o_runtime;
+pub(crate) use v2o_runtime::{v2o_history_fingerprint, v2o_qualification_oracle};
 mod v5o_batch;
 mod v5o_gpu;
 pub(crate) use v5o_gpu::V5oGpuFailure;
@@ -183,6 +185,7 @@ pub struct NativeRuntime {
     deterministic: FeatureState,
     v5o_state: Option<crate::v5o::runtime::RuntimeState>,
     v5o_seed: u64,
+    v2o_state: Option<v2o_runtime::V2oRuntimeState>,
     rnn: NativeRnn,
     undo_stack: VecDeque<RuntimeUndoFrame>,
     undo_limit: usize,
@@ -231,7 +234,9 @@ impl NativeRnn {
         let loaded = load_any_rwkv_srs_weights(checkpoint_path)?;
         let model_info = loaded.artifact().clone();
         let learned_model = match model_info.identity.model_version {
-            ModelVersion::V1 => NativeLearnedModel::V1(Arc::new(
+            // V2o is V1's four-rating network without curve heads; both share
+            // the rating-network runtime.
+            ModelVersion::V1 | ModelVersion::V2o => NativeLearnedModel::V1(Arc::new(
                 SrsRwkvRnnWeights::from_loaded_weights(loaded.into_loaded_weights())?,
             )),
 
@@ -586,7 +591,7 @@ impl NativeRnn {
     }
 
     fn warm_predict_path(&mut self) -> Result<()> {
-        if self.model_version() != ModelVersion::V1 {
+        if self.model_version() == ModelVersion::V5o {
             // Construction has already materialized and validated every binary-model
             // tensor. Its Fast selector is runtime-dispatched and needs no
             // process-global warm-up or profile claim.
@@ -3271,16 +3276,19 @@ mod tests {
                     blocks: vec![zero_output_layer(0)],
                 })
                 .collect(),
+            exact_fast_time_decay: false,
             prehead_norm: unit_layer_norm(d_model),
-            head_ahead_logits: zero_linear(head_hidden, d_model, true),
-            head_w: WHeadWeights {
-                input_linear: zero_linear(d_model, d_model, true),
-                norm: unit_layer_norm(d_model),
-                output_linear: zero_linear(head_hidden, d_model, true),
-            },
+            curves: Some(crate::model_weights::CurveHeadWeights {
+                head_ahead_logits: zero_linear(head_hidden, d_model, true),
+                head_w: WHeadWeights {
+                    input_linear: zero_linear(d_model, d_model, true),
+                    norm: unit_layer_norm(d_model),
+                    output_linear: zero_linear(head_hidden, d_model, true),
+                },
+                ahead_linear: zero_linear(NUM_POINTS, head_hidden, true),
+                w_linear: zero_linear(NUM_CURVES, head_hidden, true),
+            }),
             head_p: zero_linear(head_hidden, d_model, true),
-            ahead_linear: zero_linear(NUM_POINTS, head_hidden, true),
-            w_linear: zero_linear(NUM_CURVES, head_hidden, true),
             p_linear: zero_linear(4, head_hidden, true),
         }
     }

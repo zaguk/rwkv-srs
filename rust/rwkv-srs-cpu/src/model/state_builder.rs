@@ -941,3 +941,55 @@ mod tests {
         assert_eq!(detached, BTreeMap::from([(2, vec![2]), (3, vec![3])]));
     }
 }
+
+/// Fast state-only replay for a front end that prepares its own encoded
+/// answer rows (V2o): (entity IDs, answer features) per review in commit
+/// order. No query rows are built. Successor states stay detached in the
+/// returned mutation until the caller commits it.
+pub(super) fn build_state_feature_rows(
+    rnn: &NativeRnn,
+    weights: &SrsRwkvRnnWeights,
+    rows: Vec<(ReviewIds, Vec<f32>)>,
+    num_threads: Option<usize>,
+) -> PyResult<StateBuildMutation> {
+    if rows.is_empty() {
+        return Ok(StateBuildMutation {
+            deterministic_undo: None,
+            states: None,
+        });
+    }
+    if weights.rwkv_modules.len() != STATE_BUILD_STAGE_COUNT {
+        return Err(py_value_error(format!(
+            "fast state builder expected {STATE_BUILD_STAGE_COUNT} RWKV modules, got {}",
+            weights.rwkv_modules.len()
+        )));
+    }
+    let count = rows.len();
+    let worker_threads = state_builder_threads(num_threads);
+    let features2card = &weights.features2card;
+    let state_rows = with_rayon_threads(Some(worker_threads), move || {
+        rows.into_par_iter()
+            .map(|(ids, process)| {
+                Ok(StateBuildRow {
+                    ids,
+                    process_values: features_to_card_values(
+                        features2card,
+                        process,
+                        "state_builder_process_features",
+                    )?,
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()
+    })?;
+    let execution = execute_state_pipeline(rnn, weights, state_rows, num_threads, false)?;
+    if execution.completed_rows != count {
+        return Err(py_value_error(format!(
+            "fast state builder completed {} rows for {count} inputs",
+            execution.completed_rows
+        )));
+    }
+    Ok(StateBuildMutation {
+        deterministic_undo: None,
+        states: Some(execution.states),
+    })
+}

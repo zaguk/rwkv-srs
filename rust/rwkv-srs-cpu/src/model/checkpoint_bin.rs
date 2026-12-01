@@ -25,7 +25,9 @@ use super::state::{
 use super::{NativeRnn, NativeRuntime};
 
 mod atomic_output;
+mod v2o;
 mod v5o;
+pub(super) use v2o::write_v2o_checkpoint_bin_path;
 pub(super) use v5o::{v5o_scope, write_v5o_checkpoint_bin_path};
 
 #[cfg(test)]
@@ -39,6 +41,8 @@ const LEGACY_CHECKPOINT_BIN_VERSION: u32 = 1;
 const V5O_CHECKPOINT_BIN_VERSION: u32 = 4;
 const FP16_CHECKPOINT_BIN_VERSION: u32 = 5;
 const V5O_FP16_CHECKPOINT_BIN_VERSION: u32 = 6;
+const V2O_CHECKPOINT_BIN_VERSION: u32 = 7;
+const V2O_FP16_CHECKPOINT_BIN_VERSION: u32 = 8;
 const CHECKPOINT_MODEL_IDENTITY_FIELDS: [&str; 8] = [
     "model_version",
     "model_format",
@@ -132,6 +136,23 @@ pub(super) fn write_checkpoint_bin_path(
 /// every normalized identity contributes one encoding and one recurrent state.
 /// The caller supplies metadata separately because its JSON length belongs to
 /// the Python checkpoint contract rather than the native tensor layout.
+///
+/// For V2o this is V1's layout and therefore an estimate (D34): 0.2% under on
+/// a small file and within about 0.5% on a 1 GB one, when the counts are the
+/// numbers of entities that hold recurrent state. To make it exact:
+/// - Replace the V1 deterministic per-card records and the ID encodings
+///   below by the V2o input state as `v2o::write_v2o_checkpoint_bin_path`
+///   writes it: a u64 length plus `codec::encode`'s payload. That payload
+///   grows with the catalog (cards and decks, reviewed or not), the trackers,
+///   the days with reviews, each card's history with its study days, and one
+///   identity vector per entity and stream. The four counts do not give it.
+/// - Take the counts from the runtime's own state maps, or let the caller
+///   omit them. Under V2o they are internal: only cards with a retained
+///   learn start hold card state, and deleted cards add reconstructed notes
+///   and decks, so a caller counting its collection gets them wrong by 35 to
+///   70 KB per entity.
+/// - The four state maps and the collection state are already sized exactly;
+///   V2o stores them in V1's encoding.
 pub(super) fn expected_checkpoint_bin_size(
     rnn: &NativeRnn,
     metadata_len: usize,
@@ -340,6 +361,15 @@ pub(super) fn write_merged_checkpoint_bin_path(
     runtime: &NativeRuntime,
     scope: &CheckpointScope,
 ) -> Result<()> {
+    if runtime.rnn.model_version() == ModelVersion::V2o {
+        let _ = scope; // V2o merges over its own resolved entity keys.
+        return v2o::write_merged_v2o_checkpoint_bin_path(
+            backing_path,
+            path,
+            &metadata_json,
+            runtime,
+        );
+    }
     if runtime.rnn.model_version() == ModelVersion::V5o {
         return v5o::write_merged_v5o_checkpoint_bin_path(
             backing_path,
@@ -445,6 +475,8 @@ fn write_runtime_checkpoint_bin_prevalidated<W: Write>(
     match rnn.model_version() {
         ModelVersion::V1 => write_runtime_state_bin_v2(writer, deterministic, rnn),
 
+        ModelVersion::V2o => bail!("V2o requires its complete-state checkpoint codec"),
+
         ModelVersion::V5o => bail!("V5o requires its complete-state checkpoint codec"),
     }
 }
@@ -498,6 +530,7 @@ fn validate_checkpoint_runtime_state(_deterministic: &FeatureState, rnn: &Native
             }
             Ok(())
         }
+        ModelVersion::V2o => bail!("V2o requires its complete-state checkpoint codec"),
         ModelVersion::V5o => bail!("V5o requires its complete-state checkpoint codec"),
     }
 }
@@ -580,6 +613,8 @@ fn write_merged_runtime_checkpoint_after_validated_preamble<R: Read + Seek, W: W
             write_merged_runtime_state_bin_v2(reader, writer, runtime, scope, backing_precision)
         }
 
+        ModelVersion::V2o => bail!("V2o requires its complete-state checkpoint codec"),
+
         ModelVersion::V5o => bail!("V5o requires its complete-state checkpoint codec"),
     }
 }
@@ -619,13 +654,17 @@ fn checkpoint_version_for_model(model_version: ModelVersion, precision: StatePre
         (ModelVersion::V1, StatePrecision::Fp16) => FP16_CHECKPOINT_BIN_VERSION,
         (ModelVersion::V5o, StatePrecision::Fp32) => V5O_CHECKPOINT_BIN_VERSION,
         (ModelVersion::V5o, StatePrecision::Fp16) => V5O_FP16_CHECKPOINT_BIN_VERSION,
+        (ModelVersion::V2o, StatePrecision::Fp32) => V2O_CHECKPOINT_BIN_VERSION,
+        (ModelVersion::V2o, StatePrecision::Fp16) => V2O_FP16_CHECKPOINT_BIN_VERSION,
     }
 }
 
 fn checkpoint_precision(version: u32) -> StatePrecision {
     if matches!(
         version,
-        FP16_CHECKPOINT_BIN_VERSION | V5O_FP16_CHECKPOINT_BIN_VERSION
+        FP16_CHECKPOINT_BIN_VERSION
+            | V5O_FP16_CHECKPOINT_BIN_VERSION
+            | V2O_FP16_CHECKPOINT_BIN_VERSION
     ) {
         StatePrecision::Fp16
     } else {
@@ -1325,8 +1364,12 @@ fn restore_runtime_checkpoint_bin_with_mode<R: Read + Seek>(
             | V5O_CHECKPOINT_BIN_VERSION
             | FP16_CHECKPOINT_BIN_VERSION
             | V5O_FP16_CHECKPOINT_BIN_VERSION
+            | V2O_CHECKPOINT_BIN_VERSION
+            | V2O_FP16_CHECKPOINT_BIN_VERSION
     ) {
-        bail!("unsupported Rust binary checkpoint version {version}, expected 1, 2, 4, 5, or 6");
+        bail!(
+            "unsupported Rust binary checkpoint version {version}, expected 1, 2, 4, 5, 6, 7, or 8"
+        );
     }
     let metadata_len = bin_read_usize(reader, "metadata_json")?;
     if matches!(
@@ -1335,6 +1378,13 @@ fn restore_runtime_checkpoint_bin_with_mode<R: Read + Seek>(
     ) && metadata_len > v5o::MAX_METADATA_BYTES
     {
         bail!("V5o checkpoint metadata exceeds its size bound");
+    }
+    if matches!(
+        version,
+        V2O_CHECKPOINT_BIN_VERSION | V2O_FP16_CHECKPOINT_BIN_VERSION
+    ) && metadata_len > v2o::MAX_METADATA_BYTES
+    {
+        bail!("V2o checkpoint metadata exceeds its size bound");
     }
     let metadata = bin_read_exact_vec(reader, metadata_len, "binary checkpoint metadata")?;
     validate_checkpoint_metadata(&metadata, &runtime.rnn.model_info.identity, true)?;
@@ -1347,8 +1397,24 @@ fn restore_runtime_checkpoint_bin_with_mode<R: Read + Seek>(
     ) {
         return v5o::restore_v5o(reader, runtime, scope, &metadata, precision);
     }
+    if matches!(
+        version,
+        V2O_CHECKPOINT_BIN_VERSION | V2O_FP16_CHECKPOINT_BIN_VERSION
+    ) {
+        return v2o::restore_v2o(
+            reader,
+            runtime,
+            scope,
+            &metadata,
+            precision,
+            tensor_read_mode,
+        );
+    }
     if runtime.rnn.model_version() == ModelVersion::V5o {
         bail!("V5o requires a version-4 complete-state checkpoint");
+    }
+    if runtime.rnn.model_version() == ModelVersion::V2o {
+        bail!("V2o requires a version-7 or version-8 checkpoint");
     }
     if version == LEGACY_CHECKPOINT_BIN_VERSION {
         read_runtime_state_bin_v1(reader, runtime, tensor_read_mode)?;
@@ -2626,10 +2692,30 @@ fn bin_write_f32<W: Write>(writer: &mut W, value: f32) -> Result<()> {
     bin_write_all(writer, &bytes)
 }
 
+/// Values the NaN check reads per step (D26).
+const NAN_SCAN_CHUNK: usize = 32;
+
+/// Whether any value is NaN. Each chunk's checks are combined without a
+/// per-value exit, so the compiler emits a few vector comparisons per chunk.
+/// A one-value-at-a-time loop ran at half speed in builds where it happened
+/// to straddle a 64-byte code boundary (D26).
+fn contains_nan(values: &[f32]) -> bool {
+    let mut chunks = values.chunks_exact(NAN_SCAN_CHUNK);
+    for chunk in &mut chunks {
+        if chunk
+            .iter()
+            .fold(false, |found, value| found | value.is_nan())
+        {
+            return true;
+        }
+    }
+    chunks.remainder().iter().any(|value| value.is_nan())
+}
+
 /// Preserve the format's NaN canonicalization while writing ordinary tensor
 /// payloads in one slice, including when their authoritative state is Candle.
 fn bin_write_f32_values<W: Write>(writer: &mut W, values: &[f32]) -> Result<()> {
-    if cfg!(target_endian = "little") && values.iter().all(|value| !value.is_nan()) {
+    if cfg!(target_endian = "little") && !contains_nan(values) {
         bin_write_all(writer, bytemuck::cast_slice(values))
     } else {
         for value in values {
@@ -3641,6 +3727,40 @@ mod tests {
     }
 
     #[test]
+    fn chunked_nan_scan_finds_a_nan_anywhere() {
+        for len in [0, 1, 31, 32, 33, 64, 95, 100] {
+            let clean: Vec<f32> = (0..len).map(|i| i as f32 - 40.5).collect();
+            assert!(!contains_nan(&clean), "len {len}");
+            for at in 0..len {
+                for nan in [
+                    f32::NAN,
+                    f32::from_bits(0xffc0_1234),
+                    f32::from_bits(0x7f80_0001),
+                ] {
+                    let mut values = clean.clone();
+                    values[at] = nan;
+                    assert!(contains_nan(&values), "len {len} at {at}");
+                    let mut scalar = Vec::new();
+                    for value in &values {
+                        bin_write_f32(&mut scalar, *value).unwrap();
+                    }
+                    let mut bulk = Vec::new();
+                    bin_write_f32_values(&mut bulk, &values).unwrap();
+                    assert_eq!(bulk, scalar, "len {len} at {at}");
+                }
+            }
+        }
+        let specials = [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+        ];
+        assert!(!contains_nan(&specials.repeat(13)));
+    }
+
+    #[test]
     fn expected_checkpoint_size_matches_empty_and_populated_writes() {
         let empty = empty_runtime();
         let empty_metadata = test_metadata_json(&empty);
@@ -4284,6 +4404,7 @@ mod tests {
         NativeRuntime {
             deterministic: FeatureState::with_torch_seed(5489),
             v5o_state: None,
+            v2o_state: None,
             v5o_seed: 5489,
             rnn: NativeRnn::from_checkpoint(model_path()).unwrap(),
             undo_stack: Default::default(),

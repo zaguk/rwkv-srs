@@ -1,0 +1,3351 @@
+{
+ "artifact": "v2o-w1-9000e15.safetensors",
+ "tensors": {
+  "_v2_xabdfhijklmn_card_summaries_166_v1": {
+   "dtype": "uint8",
+   "shape": [
+    0
+   ]
+  },
+  "features2card.0.bias": {
+   "dtype": "float32",
+   "shape": [
+    512
+   ]
+  },
+  "features2card.0.weight": {
+   "dtype": "float32",
+   "shape": [
+    512,
+    166
+   ]
+  },
+  "features2card.2.bias": {
+   "dtype": "float32",
+   "shape": [
+    512
+   ]
+  },
+  "features2card.2.weight": {
+   "dtype": "float32",
+   "shape": [
+    512
+   ]
+  },
+  "features2card.3.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "features2card.3.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    512
+   ]
+  },
+  "head_p.0.bias": {
+   "dtype": "float32",
+   "shape": [
+    512
+   ]
+  },
+  "head_p.0.weight": {
+   "dtype": "float32",
+   "shape": [
+    512,
+    128
+   ]
+  },
+  "p_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "p_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    512
+   ]
+  },
+  "prehead_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "prehead_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.channel_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    192,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.channel_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    192
+   ]
+  },
+  "rwkv_modules.0.blocks.0.channel_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.channel_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.channel_mixer.lerp_k": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.W_o.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.W_r.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.a_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.a_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.a_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.bonus": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    4,
+    32
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.d_lora_mlp.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.d_lora_mlp.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.d_lora_mlp.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.k_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.k_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.lora_A_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.lora_B_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.out_group_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.out_group_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.rkvdag_lerp": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.v_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.v_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.v_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    8
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.v_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.0.blocks.0.time_mixer.v_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.channel_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    192,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.channel_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    192
+   ]
+  },
+  "rwkv_modules.0.blocks.1.channel_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.channel_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.channel_mixer.lerp_k": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.W_o.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.W_r.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.a_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.a_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.a_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.bonus": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    4,
+    32
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.d_lora_mlp.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.d_lora_mlp.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.d_lora_mlp.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.k_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.k_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.lora_A_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.lora_B_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.out_group_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.out_group_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.rkvdag_lerp": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.v_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.v_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.v_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    8
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.v_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.0.blocks.1.time_mixer.v_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.channel_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    192,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.channel_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    192
+   ]
+  },
+  "rwkv_modules.0.blocks.2.channel_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.channel_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.channel_mixer.lerp_k": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.W_o.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.W_r.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.a_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.a_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.a_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.bonus": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    4,
+    32
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.d_lora_mlp.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.d_lora_mlp.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.d_lora_mlp.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.k_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.k_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.lora_A_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.lora_B_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.out_group_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.out_group_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.rkvdag_lerp": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.v_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.v_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.v_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    8
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.v_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.0.blocks.2.time_mixer.v_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.channel_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    256,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.channel_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    256
+   ]
+  },
+  "rwkv_modules.1.blocks.0.channel_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.channel_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.channel_mixer.lerp_k": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.W_o.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.W_r.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.a_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.a_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.a_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.bonus": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    4,
+    32
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.d_lora_mlp.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.d_lora_mlp.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.d_lora_mlp.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.k_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.k_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.lora_A_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.lora_B_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.out_group_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.out_group_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.rkvdag_lerp": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.v_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.v_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.v_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    8
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.v_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.1.blocks.0.time_mixer.v_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.channel_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    256,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.channel_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    256
+   ]
+  },
+  "rwkv_modules.1.blocks.1.channel_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.channel_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.channel_mixer.lerp_k": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.W_o.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.W_r.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.a_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.a_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.a_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.bonus": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    4,
+    32
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.d_lora_mlp.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.d_lora_mlp.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.d_lora_mlp.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.k_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.k_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.lora_A_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.lora_B_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.out_group_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.out_group_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.rkvdag_lerp": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.v_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.v_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.v_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    8
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.v_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.1.blocks.1.time_mixer.v_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.channel_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    256,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.channel_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    256
+   ]
+  },
+  "rwkv_modules.1.blocks.2.channel_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.channel_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.channel_mixer.lerp_k": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.W_o.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.W_r.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.a_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.a_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.a_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.bonus": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    4,
+    32
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.d_lora_mlp.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.d_lora_mlp.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.d_lora_mlp.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.k_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.k_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.lora_A_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.lora_B_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.out_group_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.out_group_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.rkvdag_lerp": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.v_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.v_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.v_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    8
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.v_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.1.blocks.2.time_mixer.v_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.channel_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    256,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.channel_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    256
+   ]
+  },
+  "rwkv_modules.1.blocks.3.channel_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.channel_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.channel_mixer.lerp_k": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.W_o.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.W_r.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.a_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.a_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.a_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.bonus": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    4,
+    32
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.d_lora_mlp.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.d_lora_mlp.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.d_lora_mlp.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.k_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.k_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.lora_A_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.lora_B_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.out_group_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.out_group_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.rkvdag_lerp": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.v_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.v_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.v_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    8
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.v_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.1.blocks.3.time_mixer.v_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.channel_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    192,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.channel_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    192
+   ]
+  },
+  "rwkv_modules.2.blocks.0.channel_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.channel_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.channel_mixer.lerp_k": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.W_o.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.W_r.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.a_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.a_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.a_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.bonus": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    4,
+    32
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.d_lora_mlp.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.d_lora_mlp.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.d_lora_mlp.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.k_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.k_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.lora_A_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.lora_B_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.out_group_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.out_group_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.rkvdag_lerp": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.v_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.v_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.v_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    8
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.v_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.2.blocks.0.time_mixer.v_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.channel_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    192,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.channel_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    192
+   ]
+  },
+  "rwkv_modules.2.blocks.1.channel_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.channel_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.channel_mixer.lerp_k": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.W_o.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.W_r.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.a_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.a_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.a_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.bonus": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    4,
+    32
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.d_lora_mlp.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.d_lora_mlp.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.d_lora_mlp.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.k_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.k_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.lora_A_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.lora_B_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.out_group_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.out_group_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.rkvdag_lerp": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.v_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.v_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.v_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    8
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.v_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.2.blocks.1.time_mixer.v_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.channel_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    256,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.channel_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    256
+   ]
+  },
+  "rwkv_modules.3.blocks.0.channel_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.channel_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.channel_mixer.lerp_k": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.W_o.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.W_r.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.a_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.a_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.a_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.bonus": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    4,
+    32
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.d_lora_mlp.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.d_lora_mlp.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.d_lora_mlp.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.k_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.k_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.lora_A_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.lora_B_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.out_group_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.out_group_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.rkvdag_lerp": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.v_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.v_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.v_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    8
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.v_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.3.blocks.0.time_mixer.v_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.channel_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    256,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.channel_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    256
+   ]
+  },
+  "rwkv_modules.3.blocks.1.channel_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.channel_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.channel_mixer.lerp_k": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.W_o.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.W_r.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.a_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.a_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.a_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.bonus": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    4,
+    32
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.d_lora_mlp.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.d_lora_mlp.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.d_lora_mlp.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.k_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.k_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.lora_A_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.lora_B_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.out_group_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.out_group_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.rkvdag_lerp": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.v_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.v_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.v_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    8
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.v_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.3.blocks.1.time_mixer.v_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.channel_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    256,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.channel_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    256
+   ]
+  },
+  "rwkv_modules.3.blocks.2.channel_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.channel_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.channel_mixer.lerp_k": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.W_o.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.W_r.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.a_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.a_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.a_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.bonus": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    4,
+    32
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.d_lora_mlp.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.d_lora_mlp.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.d_lora_mlp.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.k_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.k_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.lora_A_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.lora_B_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.out_group_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.out_group_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.rkvdag_lerp": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.v_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.v_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.v_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    8
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.v_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.3.blocks.2.time_mixer.v_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.channel_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    256,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.channel_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    256
+   ]
+  },
+  "rwkv_modules.4.blocks.0.channel_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.channel_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.channel_mixer.lerp_k": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.W_o.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.W_r.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.a_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.a_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.a_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.bonus": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    4,
+    32
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.d_lora_mlp.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.d_lora_mlp.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.d_lora_mlp.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.k_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.k_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.lora_A_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.lora_B_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.out_group_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.out_group_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.rkvdag_lerp": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.v_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.v_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.v_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    8
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.v_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.4.blocks.0.time_mixer.v_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.channel_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    256,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.channel_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    256
+   ]
+  },
+  "rwkv_modules.4.blocks.1.channel_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.channel_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.channel_mixer.lerp_k": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.W_o.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.W_r.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.a_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.a_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.a_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.bonus": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    4,
+    32
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.d_lora_mlp.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.d_lora_mlp.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.d_lora_mlp.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.k_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.k_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.lora_A_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.lora_B_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.out_group_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.out_group_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.rkvdag_lerp": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.v_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.v_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.v_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    8
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.v_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.4.blocks.1.time_mixer.v_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.channel_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    256,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.channel_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    256
+   ]
+  },
+  "rwkv_modules.4.blocks.2.channel_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.channel_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.channel_mixer.lerp_k": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.W_o.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.W_r.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.a_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.a_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.a_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.bonus": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    4,
+    32
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.d_lora_mlp.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.d_lora_mlp.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.d_lora_mlp.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.k_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.k_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.lora_A_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.lora_B_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.out_group_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.out_group_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.rkvdag_lerp": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.v_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.v_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.v_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    8
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.v_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.4.blocks.2.time_mixer.v_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.channel_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    256,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.channel_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    256
+   ]
+  },
+  "rwkv_modules.4.blocks.3.channel_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.channel_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.channel_mixer.lerp_k": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.W_k.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.W_o.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.W_r.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.W_v.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.a_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.a_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.a_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.bonus": {
+   "dtype": "float32",
+   "shape": [
+    1,
+    1,
+    4,
+    32
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.d_lora_mlp.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.d_lora_mlp.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.d_lora_mlp.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.k_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.k_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.layer_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.layer_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.lora_A_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    16,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.lora_B_g.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    16
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.out_group_norm.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.out_group_norm.weight": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.rkvdag_lerp": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    1,
+    1,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.v_lora_simple.A.weight": {
+   "dtype": "float32",
+   "shape": [
+    8,
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.v_lora_simple.B_and_lamb.bias": {
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.v_lora_simple.B_and_lamb.weight": {
+   "dtype": "float32",
+   "shape": [
+    128,
+    8
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.v_scale_linear.bias": {
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  "rwkv_modules.4.blocks.3.time_mixer.v_scale_linear.weight": {
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  }
+ }
+}

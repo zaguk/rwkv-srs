@@ -232,7 +232,7 @@ pub(super) fn srs_review_predict_forward_lightning_profiled(
     channel_state_b1c_by_module: Option<&[Vec<Tensor>]>,
     profile: Option<&mut ForwardProfile>,
 ) -> Result<Tensor> {
-    with_predict_many_lightning_approximations(|| {
+    with_predict_many_lightning_approximations_for(weights.exact_fast_time_decay, || {
         with_lightning_recurrence_approximations(|| {
             srs_review_predict_forward_lightning_profiled_inner(
                 weights,
@@ -254,7 +254,7 @@ pub(super) fn srs_review_predict_forward_lightning_modulewise<F>(
 where
     F: FnMut(usize) -> Result<(Vec<Tensor>, Vec<Tensor>, Vec<Tensor>)>,
 {
-    with_predict_many_lightning_approximations(|| {
+    with_predict_many_lightning_approximations_for(weights.exact_fast_time_decay, || {
         with_lightning_recurrence_approximations(|| {
             if weights.rwkv_modules.len() != SRS_REVIEW_STATE_MODULES {
                 bail!(
@@ -623,12 +623,13 @@ pub(super) fn srs_review_forward_profiled_options(
 
     let (out_ahead_logits, out_w) = if return_curve {
         let start = ProfileTimer::start(profile.is_some());
-        let x_w = w_head_forward_profiled(&weights.head_w, &x, &mut profile)?;
-        let out_w_logits = linear_profiled(&x_w, &weights.w_linear, &mut profile)?;
+        let curves = weights.curve_heads()?;
+        let x_w = w_head_forward_profiled(&curves.head_w, &x, &mut profile)?;
+        let out_w_logits = linear_profiled(&x_w, &curves.w_linear, &mut profile)?;
         let out_w = nn_ops::softmax(&out_w_logits, D::Minus1)?;
 
-        let ahead_hidden = linear_profiled(&x, &weights.head_ahead_logits, &mut profile)?;
-        let x_ahead = linear_profiled(&ahead_hidden.relu()?, &weights.ahead_linear, &mut profile)?;
+        let ahead_hidden = linear_profiled(&x, &curves.head_ahead_logits, &mut profile)?;
+        let x_ahead = linear_profiled(&ahead_hidden.relu()?, &curves.ahead_linear, &mut profile)?;
         if let Some(profile) = profile.as_deref_mut() {
             profile.curve_heads_ns += start.elapsed_ns();
         }

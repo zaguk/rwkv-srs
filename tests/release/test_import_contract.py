@@ -11,7 +11,7 @@ import sys
 
 import pytest
 
-EXPECTED_NATIVE_API_VERSION = 80
+EXPECTED_NATIVE_API_VERSION = 81
 FIXTURE_DIR = Path(__file__).with_name("fixtures")
 SYNTHETIC_MODEL_SHA256 = (
     "06af8329c7193896b212d63f7409587cc85d70e94679f64099196e1ffbec4dfc"
@@ -76,14 +76,16 @@ print(json.dumps({
     }
 
 
-def test_retired_v2o_api_is_absent() -> None:
+def test_v2o_api_is_the_raw_collection_contract() -> None:
+    """The original V2o was retired; the current V2o (raw-collection inputs)
+    exports its own batch type, and none of the old V2o surface returns."""
     import rwkv_srs
     import rwkv_srs._native as native
 
     for name in ("V2oReviewBatch", "V2oRowKind"):
-        assert name not in rwkv_srs.__all__
-        assert not hasattr(rwkv_srs, name)
-    assert importlib.util.find_spec("rwkv_srs.v2o_batch") is None
+        assert name in rwkv_srs.__all__
+        assert hasattr(rwkv_srs, name)
+    assert importlib.util.find_spec("rwkv_srs.v2o_batch") is not None
     assert not hasattr(native, "NativeV2oReviewBatch")
     for name in (
         "process_v2o_batch",
@@ -93,12 +95,16 @@ def test_retired_v2o_api_is_absent() -> None:
         "v2o_gpu_profile",
     ):
         assert not hasattr(native.NativeRuntime, name)
+    for name in ("v2o_rebuild_collection", "v2o_process_batch", "v2o_predict_batch"):
+        assert hasattr(native.NativeRuntime, name)
 
 
-def test_retired_v2o_models_and_checkpoints_are_rejected(
+def test_old_v2o_models_and_checkpoints_are_rejected(
     synthetic_model: Path,
     tmp_path: Path,
 ) -> None:
+    """A V1-shaped artifact labelled V2o lacks the current V2o identity
+    metadata, and the old V2o's checkpoint version 3 stays retired."""
     from rwkv_srs import RWKV_SRS, inspect_model_artifact
 
     raw = synthetic_model.read_bytes()
@@ -111,9 +117,9 @@ def test_retired_v2o_models_and_checkpoints_are_rejected(
     retired_model.write_bytes(
         len(encoded).to_bytes(8, "little") + encoded + raw[8 + header_len :]
     )
-    with pytest.raises(ValueError, match="unknown canonical_version.*v2o"):
+    with pytest.raises(ValueError, match="missing required metadata key"):
         inspect_model_artifact(retired_model)
-    with pytest.raises(ValueError, match="unknown canonical_version.*v2o"):
+    with pytest.raises(ValueError, match="missing required metadata key"):
         RWKV_SRS(model=retired_model)
 
     # Version 3 belonged exclusively to V2o. Reject it before parsing its body.

@@ -22,6 +22,12 @@ pub(super) enum PendingMutation {
     NonUndoableV1StateBuild(StateBuildMutation),
     CommittedV1Gpu,
 
+    NonUndoableV2o(super::v2o_runtime::V2oMutation),
+    RebuildV2o(super::v2o_runtime::V2oRebuild),
+    /// V2o rows the GPU scan already committed (as V1's GPU prefixes, they
+    /// cannot be rolled back; abort finalizes them).
+    CommittedV2oGpu,
+
     NonUndoableV5o(super::v5o_runtime::V5oMutation),
     RebuildV5o(super::v5o_rebuild::V5oRebuild),
     Undoable(RuntimeUndoFrame),
@@ -51,6 +57,10 @@ impl PendingMutationTransaction {
         self.token
     }
 
+    pub(super) fn has_mutation(&self) -> bool {
+        self.mutation.is_some()
+    }
+
     fn set(&mut self, mutation: PendingMutation) -> PyResult<()> {
         if self.mutation.is_some() {
             return Err(py_value_error(
@@ -63,6 +73,37 @@ impl PendingMutationTransaction {
 }
 
 impl NativeRuntime {
+    pub(super) fn install_v2o_rebuild(&mut self, rebuild: super::v2o_runtime::V2oRebuild) {
+        let transaction = self
+            .pending_mutation
+            .as_mut()
+            .expect("V2o rebuild preflight");
+        assert!(transaction.mutation.is_none(), "V2o rebuild preflight");
+        transaction.mutation = Some(PendingMutation::RebuildV2o(rebuild));
+    }
+
+    pub(super) fn install_v2o_mutation(
+        &mut self,
+        mutation: super::v2o_runtime::V2oMutation,
+        undoable: bool,
+        live: Option<super::live_session::LiveIndexUndoFrame>,
+    ) {
+        let transaction = self
+            .pending_mutation
+            .as_mut()
+            .expect("V2o transaction preflight");
+        assert!(transaction.mutation.is_none(), "V2o transaction preflight");
+        transaction.mutation = Some(if undoable {
+            PendingMutation::Undoable(RuntimeUndoFrame {
+                model: super::undo::RuntimeModelUndoFrame::V2o(mutation),
+                live,
+            })
+        } else {
+            debug_assert!(live.is_none());
+            PendingMutation::NonUndoableV2o(mutation)
+        });
+    }
+
     pub(super) fn install_v5o_rebuild(&mut self, rebuild: super::v5o_rebuild::V5oRebuild) {
         let transaction = self
             .pending_mutation
@@ -134,6 +175,15 @@ impl NativeRuntime {
         };
         transaction.set(PendingMutation::NonUndoableV1StateBuild(mutation))?;
         Ok(true)
+    }
+
+    pub(super) fn install_committed_v2o_gpu(&mut self) {
+        let transaction = self
+            .pending_mutation
+            .as_mut()
+            .expect("V2o transaction preflight");
+        assert!(transaction.mutation.is_none(), "V2o transaction preflight");
+        transaction.mutation = Some(PendingMutation::CommittedV2oGpu);
     }
 
     pub(super) fn defer_committed_v1_gpu_mutation(&mut self) -> PyResult<bool> {
@@ -209,6 +259,20 @@ impl NativeRuntime {
                 self.undo_stack.clear();
             }
 
+            PendingMutation::NonUndoableV2o(mut mutation) => {
+                mutation.commit(&mut self.rnn);
+                self.undo_stack.clear();
+            }
+            PendingMutation::CommittedV2oGpu => {
+                self.gpu_process_committed_rows = 0;
+                self.gpu_process_output = (Vec::new(), None, None);
+                self.undo_stack.clear();
+            }
+            PendingMutation::RebuildV2o(_rebuild) => {
+                self.loaded_scope = None;
+                self.undo_stack.clear();
+            }
+
             PendingMutation::NonUndoableV5o(mutation) => {
                 mutation.patch_gpu(&mut self.rnn, self.v5o_state.as_ref());
                 self.undo_stack.clear();
@@ -244,7 +308,10 @@ impl NativeRuntime {
             };
         };
         transaction.require_token(token)?;
-        if matches!(transaction.mutation, Some(PendingMutation::CommittedV1Gpu)) {
+        if matches!(
+            transaction.mutation,
+            Some(PendingMutation::CommittedV1Gpu | PendingMutation::CommittedV2oGpu)
+        ) {
             // V1's scan executor intentionally publishes successful internal
             // GPU prefixes. They cannot be rolled back without retaining the
             // full device history, so abort finalizes that native prefix and
@@ -274,8 +341,8 @@ impl NativeRuntime {
             PendingMutation::NonUndoableV1StateBuild(mut mutation) => {
                 mutation.abort(&mut self.deterministic);
             }
-            PendingMutation::CommittedV1Gpu => {
-                unreachable!("committed V1 GPU mutation handled before rollback")
+            PendingMutation::CommittedV1Gpu | PendingMutation::CommittedV2oGpu => {
+                unreachable!("committed GPU mutation handled before rollback")
             }
 
             PendingMutation::Undoable(frame) => {
@@ -285,6 +352,7 @@ impl NativeRuntime {
                         &mut self.rnn,
                         &mut self.deterministic,
                         &mut self.v5o_state,
+                        &mut self.v2o_state,
                     )
                     .map_err(py_value_error)?;
                 if let Some(live) = live {
@@ -295,6 +363,21 @@ impl NativeRuntime {
                         })?
                         .rollback_unpublished(live)?;
                 }
+            }
+            PendingMutation::NonUndoableV2o(mutation) => {
+                mutation
+                    .restore(&mut self.rnn, &mut self.v2o_state)
+                    .map_err(py_value_error)?;
+            }
+            PendingMutation::RebuildV2o(rebuild) => {
+                // A GPU replay leaves its states deferred in the scan: drop
+                // them with the GPU caches, or the next synchronization
+                // would write the aborted replay over the restored maps.
+                self.rnn.gpu_process_scan = None;
+                self.rnn.invalidate_gpu();
+                super::v2o_runtime::RecurrentMaps::default().put_back(&mut self.rnn);
+                rebuild.previous_maps.put_back(&mut self.rnn);
+                self.v2o_state = rebuild.previous_state;
             }
             PendingMutation::NonUndoableV5o(mutation) => {
                 mutation.restore(&mut self.rnn, &mut self.v5o_state)?;

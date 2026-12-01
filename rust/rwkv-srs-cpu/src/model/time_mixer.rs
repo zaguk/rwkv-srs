@@ -82,6 +82,13 @@ thread_local! {
 
 thread_local! {
     static PREDICT_MANY_LIGHTNING_APPROXIMATIONS_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Inside a Fast prediction scope, compute the time decay exactly (no
+    /// lookup table). Entered only for models that request it (V2o).
+    static PREDICT_MANY_EXACT_TIME_DECAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn predict_many_exact_time_decay() -> bool {
+    PREDICT_MANY_EXACT_TIME_DECAY.with(std::cell::Cell::get)
 }
 struct PredictManyLightningActivityGuard {
     previous: bool,
@@ -246,6 +253,7 @@ pub(super) fn predict_many_lightning_tanh_scalar(value: f32, approximate: bool) 
 pub(super) struct TimeMixerActivationPolicy {
     direct: bool,
     approximate: bool,
+    decay_approximate: bool,
 }
 
 #[inline]
@@ -254,6 +262,7 @@ pub(super) fn time_mixer_activation_policy() -> TimeMixerActivationPolicy {
     TimeMixerActivationPolicy {
         direct: direct_time_mixer_activation_scalars_enabled() && !approximate,
         approximate,
+        decay_approximate: approximate && !predict_many_exact_time_decay(),
     }
 }
 
@@ -288,9 +297,20 @@ pub(super) fn time_mixer_time_decay_w_scalar(
 ) -> f32 {
     if activation_policy.direct {
         time_decay_w_scalar(value)
+    } else if activation_policy.approximate && !activation_policy.decay_approximate {
+        exact_lightning_time_decay(value)
     } else {
-        predict_many_lightning_time_decay_w_scalar(value, activation_policy.approximate)
+        predict_many_lightning_time_decay_w_scalar(value, activation_policy.decay_approximate)
     }
+}
+
+/// The exact decay inside a Fast prediction scope that requested it (V2o,
+/// D10): the Fast kernels' two-exponential form whatever the process CPU
+/// profile, so a Fast call in an Oracle-profile process does not fall back to
+/// the four-transcendental reference form.
+#[inline]
+fn exact_lightning_time_decay(value: f32) -> f32 {
+    crate::ops::time_decay_w_scalar_fast(value)
 }
 
 pub(super) fn predict_many_lightning_time_decay_w_b1c(d: &Tensor) -> Result<Tensor> {
@@ -309,6 +329,12 @@ pub(super) fn predict_many_lightning_time_decay_w_b1c(d: &Tensor) -> Result<Tens
     let d_data = f32_tensor_data(d)?;
     let d_values = d_data.as_slice()?;
     let mut w_values = Vec::with_capacity(d_values.len());
+    if predict_many_exact_time_decay() {
+        for d in d_values {
+            w_values.push(exact_lightning_time_decay(*d));
+        }
+        return Tensor::from_vec(w_values, (batch_size, 1usize, channels), d.device());
+    }
     let direct_lut_loop = predict_many_lightning_direct_decay_lut_loop_enabled();
     if direct_lut_loop {
         if let Some(lut) = predict_many_lightning_decay_lut() {
@@ -347,9 +373,27 @@ pub(super) fn predict_many_lightning_lora_effective_rank(lora_dim: usize) -> usi
         .unwrap_or(lora_dim)
 }
 
+#[cfg(test)]
 pub(super) fn with_predict_many_lightning_approximations<T>(
     f: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
+    with_time_mixer_prediction_scope(true, f)
+}
+
+/// A Fast prediction scope; `exact_time_decay` replaces the decay lookup
+/// table by the exact decay for the scope (restored afterwards).
+pub(super) fn with_predict_many_lightning_approximations_for<T>(
+    exact_time_decay: bool,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let previous = PREDICT_MANY_EXACT_TIME_DECAY.with(|flag| flag.replace(exact_time_decay));
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PREDICT_MANY_EXACT_TIME_DECAY.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(previous);
     with_time_mixer_prediction_scope(true, f)
 }
 
@@ -6448,11 +6492,36 @@ mod approximation_scope_tests {
     use super::*;
 
     #[test]
+    fn exact_time_decay_scope_keeps_other_approximations_and_restores() -> Result<()> {
+        let value = 0.37f32;
+        with_predict_many_lightning_approximations_for(true, || {
+            let policy = time_mixer_activation_policy();
+            assert!(policy.approximate && !policy.decay_approximate);
+            assert_eq!(
+                time_mixer_time_decay_w_scalar(value, policy).to_bits(),
+                crate::ops::time_decay_w_scalar_fast(value).to_bits()
+            );
+            Ok(())
+        })?;
+        assert!(!predict_many_exact_time_decay());
+        with_predict_many_lightning_approximations_for(false, || {
+            let policy = time_mixer_activation_policy();
+            assert!(policy.approximate && policy.decay_approximate);
+            assert_eq!(
+                time_mixer_time_decay_w_scalar(value, policy).to_bits(),
+                predict_many_lightning_time_decay_w_scalar(value, true).to_bits()
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
     fn activation_policy_is_local_but_can_be_copied_to_workers() -> Result<()> {
         assert!(!predict_many_lightning_active());
         let exact = TimeMixerActivationPolicy {
             direct: false,
             approximate: false,
+            decay_approximate: false,
         };
         with_predict_many_lightning_approximations(|| {
             let approximate = time_mixer_activation_policy();

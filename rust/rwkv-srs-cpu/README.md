@@ -1,7 +1,8 @@
 # rwkv-srs-cpu Rust Backend
 
-This crate implements the native CPU and optional wgpu backend for the V1 and
-V5o model architectures. The retained V5o weights are V5o-a.
+This crate implements the native CPU and optional wgpu backend for the V1, V5o
+and V2o models. V2o runs V1's network on inputs that the crate derives from raw
+Anki data. The retained V5o weights are V5o-a, which is deprecated.
 
 Use it through the Python wrapper in `src/rwkv_srs`; this is not a standalone
 public Rust API. The public source tree contains the Rust runtime and Python

@@ -78,6 +78,7 @@ from rwkv_srs.live import (
 )
 from rwkv_srs.prediction_batch import PredictionBatch
 from rwkv_srs.review_batch import ReviewBatch
+from rwkv_srs.v2o_batch import V2oReviewBatch
 from rwkv_srs.v5o_batch import V5oReviewBatch
 
 DEFAULT_PREDICT_THREADS = _DEFAULT_RUST_SCALAR_THREADS
@@ -122,7 +123,7 @@ except ImportError as exc:  # pragma: no cover
         "rust/rwkv-srs-cpu/Cargo.toml` for local debug builds."
     ) from exc
 
-_EXPECTED_NATIVE_API_VERSION = 80
+_EXPECTED_NATIVE_API_VERSION = 81
 
 try:
     _LOADED_NATIVE_API_VERSION = int(_native.native_api_version())
@@ -159,22 +160,54 @@ def gpu_available(operation: GpuOperation = "predict") -> bool:
     return True
 
 
-def check_checkpoint_history_consistency(
+def _require_no_catalog(cards: Any, decks: Any) -> None:
+    if cards is not None or decks is not None:
+        raise ValueError(
+            "cards= and decks= belong to V2o history checks; V1 and V5o rows "
+            "carry their own note, deck and preset IDs."
+        )
+
+
+def checkpoint_history_mismatch(
     checkpoint: str | Path,
-    reviews: Iterable[ReviewInput] | ReviewBatch | V5oReviewBatch,
-) -> bool:
-    """Return whether reviews match the history represented by a checkpoint.
+    reviews: Iterable[ReviewInput] | ReviewBatch | V5oReviewBatch | V2oReviewBatch,
+    *,
+    cards: Iterable[Mapping[str, Any]] | None = None,
+    decks: Iterable[Mapping[str, Any]] | None = None,
+) -> Literal["rows", "catalog"] | None:
+    """Return how a snapshot differs from a checkpoint's history, or ``None``.
+
+    ``"rows"``: the reviews are not the ones the checkpoint processed.
+
+    ``"catalog"`` (V2o only): the reviews are the same, but ``cards`` and
+    ``decks`` place a card with committed reviews otherwise than when they
+    were processed (see :meth:`RWKV_SRS.history_mismatch`). V2o needs
+    ``cards`` and ``decks``, the tables ``rebuild_collection`` takes; V1 and
+    V5o rows carry their note, deck and preset IDs themselves and report
+    every difference as ``"rows"``.
 
     This reads only the Rust checkpoint's bounded JSON metadata. It does not
     construct a model runtime or load recurrent state. V1 can keep parsing and
     hashing in :class:`~rwkv_srs.ReviewBatch`; V5o mapping rows use their
-    distinct timestamp-aware canonicalization in this facade.
+    distinct timestamp-aware canonicalization in this facade, and V2o hashes
+    natively.
     """
     metadata = _load_checkpoint_dict(checkpoint)
     fingerprint = metadata.get("history_fingerprint")
     if fingerprint is None:
         raise ValueError("This checkpoint does not contain a history fingerprint.")
     model_version = _checkpoint_model_version(metadata)
+    if model_version == "v2o":
+        from rwkv_srs.backends import _v2o
+
+        last_review_id, count, digest = _v2o.checkpoint_history(metadata)
+        return _v2o.history_mismatch(
+            (count, last_review_id, digest, _v2o.checkpoint_catalog_digest(metadata)),
+            reviews,
+            cards,
+            decks,
+        )
+    _require_no_catalog(cards, decks)
     if model_version == "v5o":
         from rwkv_srs.backends import _v5o
 
@@ -183,22 +216,21 @@ def check_checkpoint_history_consistency(
             expected_processed_review_count,
             expected_digest,
         ) = _v5o.checkpoint_history(metadata)
-    else:
-        _validate_fingerprint_metadata(fingerprint, model_version=model_version)
-        expected_last_review_id = fingerprint["last_review_id"]
-        expected_processed_review_count = int(fingerprint["processed_review_count"])
-        expected_digest = str(fingerprint["digest"])
-    if model_version in {"v5o"}:
         actual = _fingerprint_reviews(
             cast(Iterable[ReviewInput], reviews),
             limit=expected_processed_review_count,
             model_version=model_version,
         )
-        return (
+        matches = (
             actual["digest"] == expected_digest
             and actual["processed_review_count"] == expected_processed_review_count
             and actual["last_review_id"] == expected_last_review_id
         )
+        return None if matches else "rows"
+    _validate_fingerprint_metadata(fingerprint, model_version=model_version)
+    expected_last_review_id = fingerprint["last_review_id"]
+    expected_processed_review_count = int(fingerprint["processed_review_count"])
+    expected_digest = str(fingerprint["digest"])
     batch = (
         reviews
         if isinstance(reviews, ReviewBatch)
@@ -206,10 +238,28 @@ def check_checkpoint_history_consistency(
             islice(cast(Iterable[ReviewInput], reviews), expected_processed_review_count)
         )
     )
-    return batch._matches_history_fingerprint(
+    matches = batch._matches_history_fingerprint(
         digest=expected_digest,
         processed_review_count=expected_processed_review_count,
         last_review_id=expected_last_review_id,
+    )
+    return None if matches else "rows"
+
+
+def check_checkpoint_history_consistency(
+    checkpoint: str | Path,
+    reviews: Iterable[ReviewInput] | ReviewBatch | V5oReviewBatch | V2oReviewBatch,
+    *,
+    cards: Iterable[Mapping[str, Any]] | None = None,
+    decks: Iterable[Mapping[str, Any]] | None = None,
+) -> bool:
+    """Return whether a snapshot matches the history represented by a checkpoint.
+
+    See :func:`checkpoint_history_mismatch`, which also says what differs.
+    """
+    return (
+        checkpoint_history_mismatch(checkpoint, reviews, cards=cards, decks=decks)
+        is None
     )
 
 
@@ -258,6 +308,11 @@ _MODEL_CAPABILITY_CONTRACTS = {
         feature_width=92,
         supports_curves=True,
         output_kind="retrievability_curve_and_rating_probabilities",
+    ),
+    "v2o": ModelCapabilities(
+        feature_width=166,
+        supports_curves=False,
+        output_kind="immediate_pass_probability",
     ),
     "v5o": ModelCapabilities(
         feature_width=275,
@@ -543,6 +598,8 @@ _RUST_CHECKPOINT_BIN_VERSION = 2
 _V5O_RUST_CHECKPOINT_BIN_VERSION = 4
 _FP16_RUST_CHECKPOINT_BIN_VERSION = 5
 _V5O_FP16_RUST_CHECKPOINT_BIN_VERSION = 6
+_V2O_RUST_CHECKPOINT_BIN_VERSION = 7
+_V2O_FP16_RUST_CHECKPOINT_BIN_VERSION = 8
 _PROCESS_REVIEW_PAYLOAD_MAGIC = b"RWSRSP01"
 _PROCESS_REVIEW_PAYLOAD_HEADER = struct.Struct("<8sQ")
 _PROCESS_REVIEW_PAYLOAD_RECORD = struct.Struct("<qqqqqqqqdddqdd")
@@ -1379,8 +1436,9 @@ class RWKV_SRS:
     immutable option must be selected explicitly when reloading FP16 state. GPU
     prediction mirror precision is separate from canonical state storage.
 
-    ``gpu_prediction_math="fp16"`` opts V1/V5o GPU predictions, including Live
-    refreshes, into optimized half arithmetic. Omission uses FP32 by default;
+    ``gpu_prediction_math="fp16"`` opts V1, V2o and V5o GPU predictions,
+    including Live refreshes, into optimized half arithmetic (V2o runs V1's
+    kernels). Omission uses FP32 by default;
     explicit ``"fp32"`` also overrides private diagnostic environment selectors.
     The selection is immutable and independent of ``state_precision``. GPU
     initialization tries optimized FP16, compatible FP16, then FP32 kernels;
@@ -1579,6 +1637,14 @@ class RWKV_SRS:
         *,
         operation: str,
     ) -> int | None:
+        if self.model_version == "v2o":
+            # V2o owns its rollover phase (set by rebuild_collection).
+            phase = self._rnn._native_runtime.v2o_rollover_phase_ms()
+            if phase is None:
+                raise ValueError(f"V2o {operation} requires a collection (rebuild_collection).")
+            if value is not None and _validate_rollover_phase_ms(value) != phase:
+                raise ValueError("V2o rollover_phase_ms differs from the runtime's phase.")
+            return phase
         if self.model_version in {"v5o"}:
             if value is None:
                 raise ValueError(
@@ -1606,7 +1672,7 @@ class RWKV_SRS:
         milliseconds_name = (
             "initial_target_timestamp_ms" if initial else "target_timestamp_ms"
         )
-        if self.model_version in {"v5o"}:
+        if self.model_version in {"v5o", "v2o"}:
             if target_timestamp_seconds is not None:
                 raise ValueError(
                     f"{self.model_version.upper()} Live prediction accepts {milliseconds_name}, "
@@ -1634,7 +1700,7 @@ class RWKV_SRS:
         initial: bool,
     ) -> float:
         name = "initial_target_day_offset" if initial else "target_day_offset"
-        if self.model_version != "v5o":
+        if self.model_version not in {"v5o", "v2o"}:
             if value is None:
                 raise ValueError(f"{self.model_version.upper()} Live requires {name}.")
             return _finite_float(value, name)
@@ -1642,7 +1708,7 @@ class RWKV_SRS:
         day = (timestamp_ms - phase) // 86_400_000
         if value is not None and _finite_float(value, name) != day:
             raise ValueError(
-                f"V5o {name} must equal the day derived from target_timestamp_ms."
+                f"{self.model_version.upper()} {name} must equal the day derived from target_timestamp_ms."
             )
         return float(day)
 
@@ -1781,6 +1847,16 @@ class RWKV_SRS:
         num_threads: int | None = None,
     ) -> float:
         """Return the immediate success probability without modifying state."""
+        if self.model_version == "v2o":
+            from rwkv_srs.backends import _v2o
+
+            return _v2o.predict_one(
+                self,
+                review,
+                num_threads=_native_num_threads(
+                    num_threads, default=DEFAULT_PREDICT_THREADS
+                ),
+            )
         if self.model_version == "v5o":
             from rwkv_srs.backends import _v5o
 
@@ -1843,6 +1919,19 @@ class RWKV_SRS:
         calls coalesce within each partition. Predictions never mutate V5o's
         recurrent state, compact correction memory, or history fingerprint.
         """
+        if self.model_version == "v2o":
+            from rwkv_srs.backends import _v2o
+
+            return _v2o.predict_many(
+                self,
+                reviews,
+                batch_size=batch_size,
+                num_threads=_native_num_threads(
+                    num_threads, default=DEFAULT_PREDICT_MANY_THREADS
+                ),
+                mode="oracle" if mode is None else mode,
+                fallback_mode=fallback_mode,
+            )
         if self.model_version == "v5o":
             from rwkv_srs.backends import _v5o
 
@@ -1966,6 +2055,18 @@ class RWKV_SRS:
         performance surface.
         """
         validated_mode = _validate_execution_mode(mode)
+        if self.model_version == "v2o":
+            from rwkv_srs.backends import _v2o
+
+            return _v2o.predict_many_f32(
+                self,
+                reviews,
+                batch_size=batch_size,
+                num_threads=_native_num_threads(
+                    num_threads, default=DEFAULT_PREDICT_MANY_THREADS
+                ),
+                mode=validated_mode,
+            )
         if self.model_version == "v5o":
             from rwkv_srs.backends import _v5o
 
@@ -2182,6 +2283,17 @@ class RWKV_SRS:
             return_curves,
             operation="process",
         )
+        if self.model_version == "v2o":
+            from rwkv_srs.backends import _v2o
+
+            return _v2o.process_one(
+                self,
+                review,
+                undoable=False,
+                num_threads=_native_num_threads(
+                    num_threads, default=DEFAULT_PROCESS_THREADS
+                ),
+            )
         if self.model_version == "v5o":
             from rwkv_srs.backends import _v5o
 
@@ -2239,6 +2351,17 @@ class RWKV_SRS:
             return_curves,
             operation="undoable_process",
         )
+        if self.model_version == "v2o":
+            from rwkv_srs.backends import _v2o
+
+            return _v2o.process_one(
+                self,
+                review,
+                undoable=True,
+                num_threads=_native_num_threads(
+                    num_threads, default=DEFAULT_PROCESS_THREADS
+                ),
+            )
         if self.model_version == "v5o":
             from rwkv_srs.backends import _v5o
 
@@ -2368,6 +2491,21 @@ class RWKV_SRS:
         portability; a larger ``batch_size`` remains a valid upper bound.
         """
         self._require_no_active_live_session("process_many")
+        if self.model_version == "v2o":
+            from rwkv_srs.backends import _v2o
+
+            self._resolve_return_curves(return_curves, operation="process_many")
+            return _v2o.process_many(
+                self,
+                reviews,
+                output=True,
+                batch_size=batch_size,
+                mode=mode,
+                num_threads=_native_num_threads(
+                    num_threads, default=DEFAULT_PROCESS_MANY_THREADS
+                ),
+                fallback_mode=fallback_mode,
+            )
         if self.model_version == "v5o":
             from rwkv_srs.backends import _v5o
 
@@ -2426,6 +2564,87 @@ class RWKV_SRS:
             return_curves=return_curves,
             num_threads=num_threads,
             bulk_layered=bulk_layered,
+        )
+
+    def rebuild_collection(
+        self,
+        revlog: Iterable[Mapping[str, Any]] | V2oReviewBatch,
+        *,
+        cards: Iterable[Mapping[str, Any]],
+        decks: Iterable[Mapping[str, Any]],
+        rollover_phase_ms: int,
+        mode: ExecutionMode | None = None,
+        num_threads: int | None = None,
+    ) -> int:
+        """Replace all V2o state by a replay of a complete collection snapshot.
+
+        ``revlog`` holds every raw revlog row (``id``, ``cid``, ``ease``,
+        ``time``, ``type``, ``factor``; any order, ease-0 and cram rows
+        included). A row whose ``id`` or ``cid`` is zero or negative is
+        ignored, here and in the processing calls, as an ease-0 row is.
+        ``cards`` is the complete cards table (``card_id``,
+        ``note_id``, home ``deck_id``) and ``decks`` the decks table
+        (``deck_id``, ``preset_id``). Cards with revlog rows but no cards row
+        are deleted cards; they get reconstructed notes, decks and presets.
+        ``rollover_phase_ms`` is the day-rollover phase in [0, 86400000).
+
+        This reproduces the reference model's inputs exactly. It is how a V2o
+        runtime is first populated, and it can be repeated later to remove
+        the drift of incremental catalog changes. The replacement is atomic and
+        not undoable; it clears undo history. Returns the number of raw rows.
+        """
+        self._require_no_active_live_session("rebuild_collection")
+        if self.model_version != "v2o":
+            raise ValueError("rebuild_collection requires a V2o model.")
+        from rwkv_srs.backends import _v2o
+
+        return _v2o.rebuild_collection(
+            self,
+            revlog,
+            cards=cards,
+            decks=decks,
+            rollover_phase_ms=rollover_phase_ms,
+            mode=mode,
+            num_threads=_native_num_threads(
+                num_threads, default=DEFAULT_PROCESS_MANY_THREADS
+            ),
+        )
+
+    def update_catalog(
+        self,
+        *,
+        cards: Iterable[Mapping[str, Any]] = (),
+        decks: Iterable[Mapping[str, Any]] = (),
+        deleted_card_ids: Iterable[int] = (),
+    ) -> None:
+        """Apply V2o catalog changes for later reviews (V1-style: nothing is replayed).
+
+        Upsert ``cards`` (``card_id``, ``note_id``, home ``deck_id``) and
+        ``decks`` (``deck_id``, ``preset_id``), and note deleted cards. A
+        deleted card that has revlog rows keeps its state, its note, deck and
+        preset and its predictions until the next ``rebuild_collection``, as
+        in V1; one with no revlog rows leaves the catalog at once. New cards
+        must be added before their first review is processed; a revlog row of
+        a card outside the catalog is treated as a deleted card's. Committed
+        state is never rewritten. Clears undo history.
+
+        A card moved to a deck, preset or note without reviews stays
+        predictable, as in V1: until its next review creates that state,
+        single and batch predictions and Live Sessions treat it as empty.
+
+        A change to a card that has committed reviews (its note, deck or
+        preset, its deletion, an earlier card of its note) leaves the state
+        different from a rebuilt one. ``check_history_consistency`` with the
+        new tables is false from then on, before and after this call, until
+        ``rebuild_collection``.
+        """
+        self._require_no_active_live_session("update_catalog")
+        if self.model_version != "v2o":
+            raise ValueError("update_catalog requires a V2o model.")
+        from rwkv_srs.backends import _v2o
+
+        _v2o.update_catalog(
+            self, cards=cards, decks=decks, deleted_card_ids=deleted_card_ids
         )
 
     def rebuild_retained_history(
@@ -2514,6 +2733,19 @@ class RWKV_SRS:
         batch bounds are split while CPU modes retain their existing defaults.
         """
         self._require_no_active_live_session("build_state_only")
+        if self.model_version == "v2o":
+            from rwkv_srs.backends import _v2o
+
+            return _v2o.process_many(
+                self,
+                reviews,
+                output=False,
+                batch_size=batch_size,
+                mode=mode,
+                num_threads=_native_num_threads(
+                    num_threads, default=DEFAULT_PROCESS_MANY_THREADS
+                ),
+            )
         if self.model_version == "v5o":
             from rwkv_srs.backends import _v5o
 
@@ -2931,6 +3163,17 @@ class RWKV_SRS:
             raise UndoUnavailableError(
                 "live process_answer is disabled because undo_limit=0."
             )
+        if self.model_version == "v2o":
+            from rwkv_srs.backends import _v2o
+
+            return _v2o.process_live_answer(
+                self,
+                token,
+                review,
+                facade=facade,
+                requeue=requeue_after_prediction,
+                num_threads=num_threads,
+            )
         if self.model_version == "v5o":
             from rwkv_srs.backends import _v5o
 
@@ -3326,41 +3569,81 @@ class RWKV_SRS:
             self.processed_review_count += len(rows)
         self.last_review_id = next_last_review_id
 
-    def check_history_consistency(
+    def history_mismatch(
         self,
-        reviews: Iterable[ReviewInput] | ReviewBatch | V5oReviewBatch,
-    ) -> bool:
-        """Return whether reviews match the prefix represented by this state.
+        reviews: Iterable[ReviewInput] | ReviewBatch | V5oReviewBatch | V2oReviewBatch,
+        *,
+        cards: Iterable[Mapping[str, Any]] | None = None,
+        decks: Iterable[Mapping[str, Any]] | None = None,
+    ) -> Literal["rows", "catalog"] | None:
+        """Return how a snapshot differs from this state's history, or ``None``.
 
-        A V1 :class:`~rwkv_srs.ReviewBatch` keeps parsing, canonicalization,
-        and chained SHA-256 work in Rust. Ordinary iterables use the matching
-        versioned Python canonicalization; V5o rejects the V1 fixed record.
+        ``"rows"``: the reviews are not the prefix this state processed.
+
+        ``"catalog"`` (V2o only): the reviews are the same, but ``cards`` and
+        ``decks`` place a card with committed reviews otherwise than when
+        those reviews were processed, so the state is not the one
+        ``rebuild_collection`` builds from this snapshot. What counts for
+        such a card: its note, its home deck, that deck's preset, whether it
+        has a cards row at all, and its order among its note's cards (an
+        earlier card of the note was added or removed). It stays that way
+        after ``update_catalog`` until a rebuild. V2o needs ``cards`` and
+        ``decks``, the tables ``rebuild_collection`` takes. Other cards and
+        decks, and deck parents, do not matter.
+
+        V1 and V5o rows carry their note, deck and preset IDs, so every
+        difference is ``"rows"``. A V1 :class:`~rwkv_srs.ReviewBatch` keeps
+        parsing, canonicalization and chained SHA-256 work in Rust. Ordinary
+        iterables use the matching versioned Python canonicalization; V5o
+        rejects the V1 fixed record. V2o hashes natively.
         """
         if self._history_digest is None:
             raise ValueError("This checkpoint does not contain a history fingerprint.")
+        if self.model_version == "v2o":
+            from rwkv_srs.backends import _v2o
+
+            return _v2o.history_mismatch(
+                _v2o.runtime_history(self), reviews, cards, decks
+            )
+        _require_no_catalog(cards, decks)
         expected = self._history_fingerprint_dict()
         assert expected is not None
         if self.model_version == "v5o":
             actual = _fingerprint_reviews(
                 reviews, limit=self.processed_review_count, model_version="v5o"
             )
-            return actual == expected
+            return None if actual == expected else "rows"
         if isinstance(reviews, ReviewBatch):
-            return reviews._matches_history_fingerprint(
+            matches = reviews._matches_history_fingerprint(
                 digest=str(expected["digest"]),
                 processed_review_count=int(expected["processed_review_count"]),
                 last_review_id=expected["last_review_id"],
             )
+            return None if matches else "rows"
         actual = _fingerprint_reviews(
             reviews,
             limit=self.processed_review_count,
             model_version=self.model_version,
         )
-        return (
+        matches = (
             actual["digest"] == expected["digest"]
             and actual["processed_review_count"] == expected["processed_review_count"]
             and actual["last_review_id"] == expected["last_review_id"]
         )
+        return None if matches else "rows"
+
+    def check_history_consistency(
+        self,
+        reviews: Iterable[ReviewInput] | ReviewBatch | V5oReviewBatch | V2oReviewBatch,
+        *,
+        cards: Iterable[Mapping[str, Any]] | None = None,
+        decks: Iterable[Mapping[str, Any]] | None = None,
+    ) -> bool:
+        """Return whether a snapshot matches the prefix represented by this state.
+
+        See :meth:`history_mismatch`, which also says what differs.
+        """
+        return self.history_mismatch(reviews, cards=cards, decks=decks) is None
 
     def save_checkpoint(self, path: str | Path) -> None:
         """Write resumable state using this runtime's card/note precision.
@@ -3395,6 +3678,15 @@ class RWKV_SRS:
         state. V1 represents missing identities with its established sentinels;
         V5o retains missing note state per card and shared missing deck/preset
         state without placing synthetic IDs in selective-scope identity sets.
+
+        For V2o the result is V1's calculation and is an estimate, within
+        about 0.5% when the counts are the numbers of cards, notes, decks and
+        presets that hold recurrent state. V2o's file stores its own input
+        state in place of V1's per-card records, and its entity counts are
+        internal (a card holds state only after a learning start; deleted
+        cards add reconstructed notes and decks). The native
+        ``expected_checkpoint_bin_size`` documents what an exact V2o
+        calculation needs.
         """
         counts = {
             "card_count": _native_usize(card_count, "card_count"),
@@ -3439,6 +3731,16 @@ class RWKV_SRS:
             self._backing_checkpoint_path = Path(path).resolve()
 
     def _checkpoint_metadata_json(self) -> bytes:
+        if self.model_version == "v2o":
+            native = self._rnn._native_runtime.v2o_history_metadata()
+            if native[:3] != (
+                self.processed_review_count,
+                self.last_review_id,
+                self._history_digest,
+            ):
+                raise RuntimeError(
+                    "Cannot serialize V2o checkpoint: facade/native history metadata disagree."
+                )
         if self.model_version == "v5o":
             native = self._rnn._native_runtime.v5o_history_metadata()
             if native != (
@@ -3454,6 +3756,11 @@ class RWKV_SRS:
                 _FP16_RUST_CHECKPOINT_BIN_VERSION
                 if self.state_precision == "fp16"
                 else _RUST_CHECKPOINT_BIN_VERSION
+            ),
+            "v2o": (
+                _V2O_FP16_RUST_CHECKPOINT_BIN_VERSION
+                if self.state_precision == "fp16"
+                else _V2O_RUST_CHECKPOINT_BIN_VERSION
             ),
             "v5o": (
                 _V5O_FP16_RUST_CHECKPOINT_BIN_VERSION
@@ -3502,7 +3809,7 @@ class RWKV_SRS:
         if self._history_digest is None:
             return None
         schema = self._history_fingerprint_schema
-        return {
+        fingerprint = {
             "version": schema.version,
             "algorithm": _HISTORY_FINGERPRINT_ALGORITHM,
             "canonicalization": schema.canonicalization,
@@ -3511,6 +3818,13 @@ class RWKV_SRS:
             "processed_review_count": self.processed_review_count,
             "digest": self._history_digest,
         }
+        if self.model_version == "v2o":
+            from rwkv_srs.backends import _v2o
+
+            # The facade mirrors the rows chain; the catalog chain lives in
+            # the native history alone.
+            return _v2o.history_fingerprint(fingerprint, _v2o.runtime_history(self)[3])
+        return fingerprint
 
     def _undo_metadata_snapshot(self) -> dict[str, Any]:
         return {
@@ -3658,6 +3972,13 @@ class RWKV_SRS:
             last_review_id, processed_review_count, history_digest = (
                 _v5o.checkpoint_history(checkpoint)
             )
+        if model_version == "v2o":
+            from rwkv_srs.backends import _v2o
+
+            last_review_id, processed_review_count, history_digest = (
+                _v2o.checkpoint_history(checkpoint)
+            )
+            catalog_digest = _v2o.checkpoint_catalog_digest(checkpoint)
         requested_scope = (
             None
             if requested_cards is None
@@ -3699,7 +4020,7 @@ class RWKV_SRS:
             else:
                 raise ValueError("Checkpoint is missing model_id/model_path metadata.")
 
-        if model_version not in {"v5o"}:
+        if model_version not in {"v5o", "v2o"}:
             last_review_id = checkpoint.get(
                 "last_review_id",
                 checkpoint.get("last_review_th", None),
@@ -3739,6 +4060,17 @@ class RWKV_SRS:
                 if native != (processed_review_count, last_review_id, history_digest):
                     raise ValueError(
                         "V5o checkpoint history differs from authoritative native state."
+                    )
+            if model_version == "v2o":
+                native = rnn._native_runtime.v2o_history_metadata()
+                if native != (
+                    processed_review_count,
+                    last_review_id,
+                    history_digest,
+                    catalog_digest,
+                ):
+                    raise ValueError(
+                        "V2o checkpoint history differs from authoritative native state."
                     )
         except BaseException:
             # A constructor failure must not leak an unsendable runtime or its
@@ -5864,6 +6196,8 @@ def _resolve_rust_model(model: str | Path | None) -> tuple[str | None, Path]:
 
 
 _REPOSITORY_MODEL_PATHS = {
+    "rwkv-p-v2o": Path("rwkv-p-v2o/model/v2o-w1-9000.safetensors"),
+    "rwkv-p-v2o-e15": Path("rwkv-p-v2o-e15/model/v2o-w1-9000e15.safetensors"),
     "rwkv-p-v5o": Path("rwkv-p-v5o/model/v5o-a.safetensors"),
 }
 
@@ -5936,18 +6270,25 @@ def _load_checkpoint_bin_metadata(path: Path) -> dict[str, Any]:
             _V5O_RUST_CHECKPOINT_BIN_VERSION,
             _FP16_RUST_CHECKPOINT_BIN_VERSION,
             _V5O_FP16_RUST_CHECKPOINT_BIN_VERSION,
+            _V2O_RUST_CHECKPOINT_BIN_VERSION,
+            _V2O_FP16_RUST_CHECKPOINT_BIN_VERSION,
         }:
             raise ValueError(
                 "Unsupported Rust binary checkpoint version "
-                f"{version}; expected 1, 2, 4, 5, or 6."
+                f"{version}; expected 1, 2, 4, 5, 6, 7, or 8."
             )
         metadata_len = int.from_bytes(f.read(8), "little")
         if (
             version
-            in {_V5O_RUST_CHECKPOINT_BIN_VERSION, _V5O_FP16_RUST_CHECKPOINT_BIN_VERSION}
+            in {
+                _V5O_RUST_CHECKPOINT_BIN_VERSION,
+                _V5O_FP16_RUST_CHECKPOINT_BIN_VERSION,
+                _V2O_RUST_CHECKPOINT_BIN_VERSION,
+                _V2O_FP16_RUST_CHECKPOINT_BIN_VERSION,
+            }
             and metadata_len > 1024 * 1024
         ):
-            raise ValueError("V5o checkpoint metadata exceeds its size bound.")
+            raise ValueError("Checkpoint metadata exceeds its size bound.")
         metadata_remaining = path.stat().st_size - f.tell()
         if metadata_len > metadata_remaining:
             raise ValueError("Rust binary checkpoint metadata is truncated.")
@@ -5967,7 +6308,11 @@ def _load_checkpoint_bin_metadata(path: Path) -> dict[str, Any]:
     expected_precision = (
         "fp16"
         if version
-        in {_FP16_RUST_CHECKPOINT_BIN_VERSION, _V5O_FP16_RUST_CHECKPOINT_BIN_VERSION}
+        in {
+            _FP16_RUST_CHECKPOINT_BIN_VERSION,
+            _V5O_FP16_RUST_CHECKPOINT_BIN_VERSION,
+            _V2O_FP16_RUST_CHECKPOINT_BIN_VERSION,
+        }
         else "fp32"
     )
     if checkpoint.get("state_precision", "fp32") != expected_precision:
@@ -5978,6 +6323,11 @@ def _load_checkpoint_bin_metadata(path: Path) -> dict[str, Any]:
     if (model_version == "v5o") != (
         version
         in {_V5O_RUST_CHECKPOINT_BIN_VERSION, _V5O_FP16_RUST_CHECKPOINT_BIN_VERSION}
+    ):
+        raise ValueError("Checkpoint model version differs from its binary container.")
+    if (model_version == "v2o") != (
+        version
+        in {_V2O_RUST_CHECKPOINT_BIN_VERSION, _V2O_FP16_RUST_CHECKPOINT_BIN_VERSION}
     ):
         raise ValueError("Checkpoint model version differs from its binary container.")
     return checkpoint

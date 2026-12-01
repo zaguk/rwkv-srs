@@ -18,9 +18,10 @@ the foundation of this project.
 
 **AI-authorship disclaimer:** This entire RWKV-SRS project—including its
 adaptation, Rust implementation, Python bindings, tests, tooling,
-documentation, and subsequent development—was coded by OpenAI's Codex under
-human direction. This statement does not supersede the attribution above for
-the original RWKV source on which the project was based.
+documentation, and subsequent development—was coded by AI under human
+direction: by OpenAI's Codex through release 0.1.1, and by Anthropic's Claude
+since then (V2o and release 0.1.2). This statement does not supersede the
+attribution above for the original RWKV source on which the project was based.
 
 Third-party attributions and exact locked dependency license texts are recorded
 in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and
@@ -29,8 +30,8 @@ in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and
 > The API and checkpoint format are still pre-1.0. Pin an exact package version
 > and retain checkpoint backups while integrating it.
 
-See the [0.1.1 release notes](docs/RELEASE_NOTES.md) for V5o-a support,
-precision options, checkpoint changes, and the scope of local validation.
+See the [0.1.2 release notes](docs/RELEASE_NOTES.md) for V2o, the deprecation
+of V5o-a, and upgrade requirements.
 
 ## Models
 
@@ -45,9 +46,10 @@ runtime = RWKV_SRS(model="/path/to/model.safetensors")
 
 The repository retains two runtime-supported V1 Safetensors models under
 `tests/fixtures/models/`, with hashes and origin recorded beside them, and
-`rwkv-p-v5o/`, containing V5o-a. V5o-a is experimental, with a reported marginal
-LogLoss improvement over V1 (less than 1% relative reduction), and is intended
-to be superseded by a future model.
+`rwkv-p-v5o/`, containing V5o-a. **V5o-a is deprecated: V2o supersedes it, and
+a future release will remove it.** It remains available and unchanged in this
+release. It was experimental, with a reported marginal LogLoss improvement
+over V1 (less than 1% relative reduction).
 V1 and V5o support readable CPU Oracle, portable/custom-SIMD CPU Fast, and
 optional GPU execution.
 Select V5o-a with `RWKV_SRS(model="rwkv-p-v5o", cpu_mode="fast")` in a source
@@ -61,6 +63,20 @@ canonical processing state and checkpoints default to FP32, with optional
 FP16 card/note storage.
 See the [V5o integration guide](docs/V5O_DOWNSTREAM_INTEGRATION.md) for the
 input contract, precision choices, and limitations.
+V2o (`RWKV_SRS(model="rwkv-p-v2o")`, native API 81+) supersedes V5o-a. It runs
+V1's network on 166 inputs that it derives itself from raw Anki data: pass
+revlog rows (`id`, `cid`, `ease`, `time`, `type`, `factor`), the cards and
+decks tables and the day-rollover phase to `rebuild_collection()` once, then
+process answers as they happen and apply catalog changes with
+`update_catalog()`. Resets, deletions and moves are accepted incrementally, as
+for V1. `check_history_consistency()` and `history_mismatch()` take the same
+rows and tables and report when the reviews differ from the processed ones, or
+when a reviewed card was moved, deleted or reordered within its note or its
+deck's preset changed. Oracle, Fast and GPU modes are supported; it has no curve heads. Its model set
+has two weight sets of one training run: `rwkv-p-v2o` (10 base epochs) and
+`rwkv-p-v2o-e15` (15 base epochs), with the same inputs and code, each in its
+own directory under `tests/fixtures/models/`. See the
+[V2o integration guide](docs/V2O_DOWNSTREAM_INTEGRATION.md).
 All repository models are excluded from generic wheels and source
 distributions. Downstream applications may deliberately copy a supported model
 under `rwkv_srs/pretrained/`; named lookup then works without requiring their
@@ -106,18 +122,25 @@ Omitting `seed` selects the native deterministic seed `5489`.
 V1 uses scheduler-context rows and supports retrievability curves. V5o uses
 integer-millisecond query/answer rows and predicts an immediate Pass probability;
 an initial answer without a pre-answer query returns `None`, and curve requests
-are rejected. Each model has its own input and checkpoint contract.
+are rejected. V2o uses raw revlog rows with the collection's cards and decks
+tables and also predicts an immediate Pass probability; rows that are not
+model reviews (first reviews, ease-0, cram and dropped rows) return `None`,
+and curve requests are rejected. Each model has its own input and checkpoint
+contract.
 
 Use `cpu_mode="fast"` for scalar Fast execution and as the default for mutating
 batch calls. Pass `mode="fast"` or `mode="gpu"` explicitly to `predict_many()`;
 its default remains Oracle. `ReviewBatch` and `PredictionBatch` provide V1
-transport, while `V5oReviewBatch` provides V5o mapping, columnar, and buffer input.
+transport, `V5oReviewBatch` provides V5o mapping, columnar, and buffer input,
+and `V2oReviewBatch` carries V2o revlog rows and prediction queries.
 See the [V5o integration guide](docs/V5O_DOWNSTREAM_INTEGRATION.md) for exact
-fields, retained-history rebuilds, Live Session clocks, undo, and packaging.
+fields, retained-history rebuilds, Live Session clocks, undo, and packaging,
+and the [V2o integration guide](docs/V2O_DOWNSTREAM_INTEGRATION.md) for V2o's
+fields, lifecycle, history checks and checkpoints.
 
 ### Optional FP16 card/note storage
 
-Both V1 and V5o accept an immutable, per-runtime storage choice:
+V1, V5o and V2o accept an immutable, per-runtime storage choice:
 
 ```python
 runtime = RWKV_SRS(
@@ -151,7 +174,8 @@ readout. V5o processing, its internal feedback predictions, and stored state are
 unchanged.
 
 `process()`, `process_many()`, `build_state_only()`, undo, checkpoint loading,
-and Live Sessions honor the same choice. V5o retained-history rebuilds do too.
+and Live Sessions honor the same choice. V5o retained-history rebuilds and
+V2o's `rebuild_collection()` do too.
 Scalar processing remains CPU; batch processing can select `mode="gpu"`.
 GPU prediction caches have a separate existing capability-driven policy and
 may already use FP16 with the default runtime. Explicit FP16 state storage
@@ -173,9 +197,12 @@ with RWKV_SRS(checkpoint="full.bin", state_precision="fp16") as runtime:
 `runtime.state_storage_info()` reports canonical tensor payload bytes and FP16
 entity counts by stream; this diagnostic synchronizes deferred GPU state first.
 
-### Optional FP16 GPU prediction math (V1 and V5o)
+### Optional FP16 GPU prediction math
 
-Both models can independently opt into half-precision arithmetic for GPU predictions:
+V1, V5o and V2o can independently opt into half-precision arithmetic for GPU
+predictions. V2o runs V1's kernels; its
+[integration guide](docs/V2O_DOWNSTREAM_INTEGRATION.md) gives the measured
+differences.
 
 ```python
 with RWKV_SRS(
@@ -249,7 +276,8 @@ change CPU detection or native code generation.
 On Linux or macOS:
 
 ```bash
-python3 -m pip install ".[rust-build]"
+# Build tools: Maturin, and Zig for the portable Linux build.
+python3 -m pip install "maturin[zig]>=1.9,<2"
 
 # Portable release-ci output for distribution on this OS/architecture.
 python3 scripts/build_local_artifact.py release --artifact both
@@ -261,7 +289,8 @@ python3 scripts/build_local_artifact.py native --artifact both
 On Windows PowerShell:
 
 ```powershell
-py -3.11 -m pip install ".[rust-build]"
+# Build tool: Maturin.
+py -3.11 -m pip install "maturin>=1.9,<2"
 
 # Portable release-ci wheel and extracted .pyd.
 py -3.11 .\scripts\build_local_artifact.py `

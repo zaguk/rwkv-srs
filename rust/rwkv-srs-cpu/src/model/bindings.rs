@@ -720,6 +720,7 @@ impl NativeRuntime {
             deterministic: FeatureState::with_torch_seed(torch_seed),
             v5o_state: None,
             v5o_seed: torch_seed,
+            v2o_state: None,
             rnn,
             undo_stack: Default::default(),
             undo_limit,
@@ -740,7 +741,10 @@ impl NativeRuntime {
             checkpoint_bin::restore_checkpoint_bin_path(&path, &mut runtime, scope.as_ref())
                 .map_err(py_value_error)?;
         }
-        if runtime.rnn.model_version() != crate::weights::ModelVersion::V5o {
+        if !matches!(
+            runtime.rnn.model_version(),
+            crate::weights::ModelVersion::V5o | crate::weights::ModelVersion::V2o
+        ) {
             runtime.loaded_scope = scope;
         }
         runtime.rnn.warm_predict_path().map_err(py_value_error)?;
@@ -977,6 +981,183 @@ impl NativeRuntime {
         })
     }
 
+    /// Whole-history replay. `output` also returns the replay's query
+    /// probabilities; `identity` and `baselines` inject frozen draws for
+    /// qualification against reference fixtures.
+    #[pyo3(signature = (revlog, cards, decks, rollover_phase_ms, mode, num_threads=None, output=false, identity=None, baselines=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn v2o_rebuild_collection(
+        &mut self,
+        py: Python<'_>,
+        revlog: &[u8],
+        cards: &[u8],
+        decks: &[u8],
+        rollover_phase_ms: i64,
+        mode: &str,
+        num_threads: Option<usize>,
+        output: bool,
+        identity: Option<
+            std::collections::HashMap<usize, std::collections::HashMap<i64, Vec<f32>>>,
+        >,
+        baselines: Option<Vec<i64>>,
+    ) -> PyResult<(u64, Option<i64>, String, Option<Vec<f32>>)> {
+        let revlog = super::v2o_runtime::parse_revlog(revlog)?;
+        let cards = super::v2o_runtime::parse_cards(cards)?;
+        let decks = super::v2o_runtime::parse_decks(decks)?;
+        let identity = if identity.is_some() || baselines.is_some() {
+            Some(crate::v2o::qualification::identity_table(
+                identity, baselines, 0,
+            )?)
+        } else {
+            None
+        };
+        // Like V1's bindings, pass num_threads to the parallel sections
+        // instead of running the whole call inside a pool.
+        super::runtime::validate_num_threads(num_threads)?;
+        py.allow_threads(|| {
+            let ((count, last, digest), predictions) = self.v2o_rebuild_impl(
+                revlog,
+                cards,
+                decks,
+                rollover_phase_ms,
+                mode,
+                output,
+                identity,
+                num_threads,
+            )?;
+            Ok((count, last, digest, predictions))
+        })
+    }
+
+    /// `fully_resident` selects the GPU scan's fully resident state, as V1's
+    /// facade does for large calls.
+    #[pyo3(signature = (rows, output, undoable, mode, num_threads=None, fully_resident=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn v2o_process_batch(
+        &mut self,
+        py: Python<'_>,
+        rows: &[u8],
+        output: bool,
+        undoable: bool,
+        mode: &str,
+        num_threads: Option<usize>,
+        fully_resident: bool,
+    ) -> PyResult<(Vec<Option<f32>>, u64, Option<i64>, String)> {
+        let rows = super::v2o_runtime::parse_revlog(rows)?;
+        super::runtime::validate_num_threads(num_threads)?;
+        py.allow_threads(|| {
+            self.v2o_process_impl(rows, output, undoable, mode, fully_resident, num_threads)
+        })
+    }
+
+    #[pyo3(signature = (queries, mode, num_threads=None, batch_size=192))]
+    fn v2o_predict_batch(
+        &mut self,
+        py: Python<'_>,
+        queries: &[u8],
+        mode: &str,
+        num_threads: Option<usize>,
+        batch_size: usize,
+    ) -> PyResult<Vec<f32>> {
+        let queries = super::v2o_runtime::parse_queries(queries)?;
+        py.allow_threads(|| {
+            super::runtime::validate_num_threads(num_threads)?;
+            self.v2o_predict_impl(&queries, mode, batch_size, num_threads)
+        })
+    }
+
+    #[pyo3(signature = (card_id, target_timestamp_ms, num_threads=None))]
+    fn v2o_predict_one(
+        &mut self,
+        py: Python<'_>,
+        card_id: i64,
+        target_timestamp_ms: i64,
+        num_threads: Option<usize>,
+    ) -> PyResult<f32> {
+        super::runtime::validate_num_threads(num_threads)?;
+        py.allow_threads(|| self.v2o_predict_one_impl(card_id, target_timestamp_ms, num_threads))
+    }
+
+    /// `predict_many_f32` transport: little-endian f32 probabilities.
+    #[pyo3(signature = (queries, mode, num_threads=None, batch_size=96))]
+    fn v2o_predict_batch_f32<'py>(
+        &mut self,
+        py: Python<'py>,
+        queries: &[u8],
+        mode: &str,
+        num_threads: Option<usize>,
+        batch_size: usize,
+    ) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
+        let queries = super::v2o_runtime::parse_queries(queries)?;
+        let values = py.allow_threads(|| {
+            super::runtime::validate_num_threads(num_threads)?;
+            self.v2o_predict_impl(&queries, mode, batch_size, num_threads)
+        })?;
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        Ok(pyo3::types::PyBytes::new_bound(py, &bytes))
+    }
+
+    fn v2o_update_catalog(
+        &mut self,
+        py: Python<'_>,
+        cards: &[u8],
+        decks: &[u8],
+        deleted: &[u8],
+    ) -> PyResult<()> {
+        let cards = super::v2o_runtime::parse_cards(cards)?;
+        let decks = super::v2o_runtime::parse_decks(decks)?;
+        if deleted.len() % 8 != 0 {
+            return Err(py_value_error(
+                "deleted card IDs must be little-endian int64",
+            ));
+        }
+        let deleted = deleted
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes(c.try_into().expect("8-byte chunk")))
+            .collect();
+        // The card statics of the whole catalog are recomputed: release the
+        // GIL, as the other V2o state changes do.
+        py.allow_threads(|| self.v2o_update_catalog_impl(cards, decks, deleted))
+    }
+
+    #[pyo3(signature = (token, row, requeue_after_prediction=false, num_threads=None))]
+    fn v2o_live_process_answer(
+        &mut self,
+        py: Python<'_>,
+        token: u64,
+        row: &[u8],
+        requeue_after_prediction: bool,
+        num_threads: Option<usize>,
+    ) -> PyResult<(Option<f32>, u64, u64, Option<i64>, String)> {
+        let rows = super::v2o_runtime::parse_revlog(row)?;
+        if rows.len() != 1 {
+            return Err(py_value_error(
+                "V2o Live process_answer requires exactly one revlog row",
+            ));
+        }
+        py.allow_threads(|| {
+            super::runtime::validate_num_threads(num_threads)?;
+            self.v2o_live_process_answer_impl(token, rows[0], requeue_after_prediction, num_threads)
+        })
+    }
+
+    fn v2o_rollover_phase_ms(&self) -> PyResult<Option<i64>> {
+        if self.rnn.model_version() != crate::weights::ModelVersion::V2o {
+            return Err(py_value_error("this operation requires a V2o model"));
+        }
+        Ok(self
+            .v2o_state
+            .as_ref()
+            .map(|state| state.features.rollover_phase_ms()))
+    }
+
+    fn v2o_history_metadata(&self) -> PyResult<(u64, Option<i64>, String, String)> {
+        self.v2o_history_metadata_impl()
+    }
+
     fn v5o_history_metadata(&self) -> PyResult<(u64, Option<i64>, String)> {
         if self.rnn.model_version() != crate::weights::ModelVersion::V5o
             || self.pending_mutation.is_some()
@@ -1052,7 +1233,12 @@ impl NativeRuntime {
         }
         let seeds = live_candidate_seeds_from_py(candidates, self.rnn.model_version())?;
         if let Some(scope) = self.loaded_scope.as_ref() {
-            validate_live_seed_scope(scope, &seeds, self.rnn.model_version())?;
+            validate_live_seed_scope(
+                scope,
+                &seeds,
+                self.rnn.model_version(),
+                self.v2o_state.as_ref(),
+            )?;
         }
         let target_timestamp = LiveTargetTimestamp::from_api(
             self.rnn.model_version(),
@@ -1080,6 +1266,7 @@ impl NativeRuntime {
             profiling,
             LiveModelFeatures {
                 v5o: self.v5o_state.as_ref(),
+                v2o: self.v2o_state.as_ref(),
             },
         )?;
         let _initial_profile = py.allow_threads(|| {
@@ -1089,6 +1276,7 @@ impl NativeRuntime {
                 &mut self.deterministic,
                 LiveModelFeatures {
                     v5o: self.v5o_state.as_ref(),
+                    v2o: self.v2o_state.as_ref(),
                 },
             )
         })?;
@@ -1222,6 +1410,7 @@ impl NativeRuntime {
                 deterministic,
                 LiveModelFeatures {
                     v5o: self.v5o_state.as_ref(),
+                    v2o: self.v2o_state.as_ref(),
                 },
                 target_timestamp,
                 target_day_offset,
@@ -1253,6 +1442,11 @@ impl NativeRuntime {
         if self.rnn.model_version() == crate::weights::ModelVersion::V5o {
             return Err(py_value_error(
                 "V5o Live answers require v5o_live_process_answer",
+            ));
+        }
+        if self.rnn.model_version() == crate::weights::ModelVersion::V2o {
+            return Err(py_value_error(
+                "V2o Live answers require v2o_live_process_answer",
             ));
         }
         if self.undo_limit == 0 {
@@ -1352,7 +1546,12 @@ impl NativeRuntime {
         py.allow_threads(|| {
             frame
                 .model
-                .restore(&mut self.rnn, &mut self.deterministic, &mut self.v5o_state)
+                .restore(
+                    &mut self.rnn,
+                    &mut self.deterministic,
+                    &mut self.v5o_state,
+                    &mut self.v2o_state,
+                )
                 .map_err(py_value_error)?;
             state.restore_undo(live_frame)
         })?;
@@ -1403,7 +1602,12 @@ impl NativeRuntime {
         self.live_session_ref(token)?;
         let seeds = live_candidate_seeds_from_py(candidates, self.rnn.model_version())?;
         if let Some(scope) = self.loaded_scope.as_ref() {
-            validate_live_seed_scope(scope, &seeds, self.rnn.model_version())?;
+            validate_live_seed_scope(
+                scope,
+                &seeds,
+                self.rnn.model_version(),
+                self.v2o_state.as_ref(),
+            )?;
         }
         let (live_session, undo_stack) = (&mut self.live_session, &mut self.undo_stack);
         let state = live_session.as_mut().expect("live session checked above");
@@ -1415,6 +1619,7 @@ impl NativeRuntime {
             &seeds,
             LiveModelFeatures {
                 v5o: self.v5o_state.as_ref(),
+                v2o: self.v2o_state.as_ref(),
             },
             undo,
         )
@@ -1429,7 +1634,12 @@ impl NativeRuntime {
         self.live_session_ref(token)?;
         let seeds = live_candidate_seeds_from_py(candidates, self.rnn.model_version())?;
         if let Some(scope) = self.loaded_scope.as_ref() {
-            validate_live_seed_scope(scope, &seeds, self.rnn.model_version())?;
+            validate_live_seed_scope(
+                scope,
+                &seeds,
+                self.rnn.model_version(),
+                self.v2o_state.as_ref(),
+            )?;
         }
         let Self {
             live_session,
@@ -1447,6 +1657,7 @@ impl NativeRuntime {
                 deterministic,
                 LiveModelFeatures {
                     v5o: self.v5o_state.as_ref(),
+                    v2o: self.v2o_state.as_ref(),
                 },
             )
         })?;
@@ -1495,8 +1706,9 @@ impl NativeRuntime {
         };
         let scope_validation_start = Instant::now();
         let model_version = self.rnn.model_version();
+        let v2o_state = self.v2o_state.as_ref();
         let scope_result = self.loaded_scope.as_ref().map_or(Ok(()), |scope| {
-            py.allow_threads(|| validate_live_seed_scope(scope, &seeds, model_version))
+            py.allow_threads(|| validate_live_seed_scope(scope, &seeds, model_version, v2o_state))
         });
         let scope_validation_ns = scope_validation_start.elapsed().as_nanos();
         if let Err(error) = scope_result {
@@ -1529,6 +1741,7 @@ impl NativeRuntime {
                 deterministic,
                 LiveModelFeatures {
                     v5o: self.v5o_state.as_ref(),
+                    v2o: self.v2o_state.as_ref(),
                 },
                 target_timestamp,
                 target_day_offset,
@@ -1622,8 +1835,11 @@ impl NativeRuntime {
         };
         let scope_validation_start = Instant::now();
         let model_version = self.rnn.model_version();
+        let v2o_state = self.v2o_state.as_ref();
         let scope_result = self.loaded_scope.as_ref().map_or(Ok(()), |scope| {
-            py.allow_threads(|| validate_live_seed_scope(scope, &changed_candidates, model_version))
+            py.allow_threads(|| {
+                validate_live_seed_scope(scope, &changed_candidates, model_version, v2o_state)
+            })
         });
         let scope_validation_ns = scope_validation_start.elapsed().as_nanos();
         if let Err(error) = scope_result {
@@ -1657,6 +1873,7 @@ impl NativeRuntime {
                 deterministic,
                 LiveModelFeatures {
                     v5o: self.v5o_state.as_ref(),
+                    v2o: self.v2o_state.as_ref(),
                 },
                 target_timestamp,
                 target_day_offset,
@@ -2364,8 +2581,10 @@ impl NativeRuntime {
         &mut self,
         py: Python<'py>,
     ) -> PyResult<NativeGpuProcessProgressPyOutput> {
-        self.rnn
-            .require_v1_model("NativeRuntime.take_gpu_process_progress")?;
+        if self.rnn.model_version() != crate::weights::ModelVersion::V2o {
+            self.rnn
+                .require_v1_model("NativeRuntime.take_gpu_process_progress")?;
+        }
         let committed_rows = std::mem::take(&mut self.gpu_process_committed_rows);
         let (probabilities, ahead, weights) =
             std::mem::replace(&mut self.gpu_process_output, (Vec::new(), None, None));
@@ -2377,8 +2596,10 @@ impl NativeRuntime {
     }
 
     fn take_gpu_process_committed_rows(&mut self) -> PyResult<usize> {
-        self.rnn
-            .require_v1_model("NativeRuntime.take_gpu_process_committed_rows")?;
+        if self.rnn.model_version() != crate::weights::ModelVersion::V2o {
+            self.rnn
+                .require_v1_model("NativeRuntime.take_gpu_process_committed_rows")?;
+        }
         Ok(std::mem::take(&mut self.gpu_process_committed_rows))
     }
 
@@ -3093,7 +3314,12 @@ impl NativeRuntime {
             .ok_or_else(|| py_value_error("no undoable process is available"))?;
         undo_frame
             .model
-            .restore(&mut self.rnn, &mut self.deterministic, &mut self.v5o_state)
+            .restore(
+                &mut self.rnn,
+                &mut self.deterministic,
+                &mut self.v5o_state,
+                &mut self.v2o_state,
+            )
             .map_err(py_value_error)?;
         Ok(self.undo_stack.len())
     }
@@ -3139,7 +3365,10 @@ impl NativeRuntime {
                 .ok_or_else(|| py_value_error("V5o GPU executor did not initialize"));
         }
 
-        self.rnn.require_v1_model("initialize_gpu")?;
+        // V2o runs on V1's network and uses the same GPU caches.
+        if self.rnn.model_version() != crate::weights::ModelVersion::V2o {
+            self.rnn.require_v1_model("initialize_gpu")?;
+        }
         synchronize_gpu_process_state_with_state(&mut self.rnn).map_err(py_gpu_error)?;
         self.rnn.release_gpu_process_cache();
         self.rnn.ensure_gpu().map_err(py_gpu_unavailable_error)?;
@@ -3153,7 +3382,10 @@ impl NativeRuntime {
             return self.rnn.v5o_gpu_profile(py);
         }
 
-        self.rnn.require_v1_model("GPU prediction profiling")?;
+        // V2o runs on V1's network and uses the same GPU caches.
+        if self.rnn.model_version() != crate::weights::ModelVersion::V2o {
+            self.rnn.require_v1_model("GPU prediction profiling")?;
+        }
         self.rnn.gpu_profile_pydict(py)
     }
 
@@ -3169,7 +3401,10 @@ impl NativeRuntime {
             return Ok(profile);
         }
 
-        self.rnn.require_v1_model("initialize_gpu_process")?;
+        // V2o runs on V1's network and uses the same GPU caches.
+        if self.rnn.model_version() != crate::weights::ModelVersion::V2o {
+            self.rnn.require_v1_model("initialize_gpu_process")?;
+        }
         self.rnn
             .ensure_gpu_process_scan()
             .map_err(py_gpu_unavailable_error)?;
@@ -3183,7 +3418,10 @@ impl NativeRuntime {
             return self.rnn.v5o_gpu_profile(py);
         }
 
-        self.rnn.require_v1_model("GPU process profiling")?;
+        // V2o runs on V1's network and uses the same GPU caches.
+        if self.rnn.model_version() != crate::weights::ModelVersion::V2o {
+            self.rnn.require_v1_model("GPU process profiling")?;
+        }
         self.rnn.gpu_process_profile_pydict(py)
     }
 
@@ -3417,6 +3655,13 @@ impl NativeRuntime {
                     .map_err(py_value_error)
             });
         }
+        if self.rnn.model_version() == crate::weights::ModelVersion::V2o {
+            return py.allow_threads(|| {
+                self.v2o_sync_gpu_process()?;
+                checkpoint_bin::write_v2o_checkpoint_bin_path(&path, &metadata_json, self)
+                    .map_err(py_value_error)
+            });
+        }
         checkpoint_bin::write_checkpoint_bin_path(
             &path,
             metadata_json,
@@ -3583,7 +3828,17 @@ fn validate_live_seed_scope(
     scope: &checkpoint_bin::CheckpointScope,
     seeds: &[LiveCandidateSeedNative],
     model_version: crate::weights::ModelVersion,
+    v2o_state: Option<&super::v2o_runtime::V2oRuntimeState>,
 ) -> PyResult<()> {
+    if model_version == crate::weights::ModelVersion::V2o {
+        // V2o seeds contain only card identity, and the scope holds internal
+        // entity keys (a reset card's key is not its card ID). The committed
+        // state resolves each card's keys, as it does for V2o queries; V1's
+        // placeholder IDs are never scope inputs.
+        let state = v2o_state
+            .ok_or_else(|| py_value_error("V2o Live candidate requires retained answer state"))?;
+        return state.require_live_scope(seeds.iter().map(|seed| seed.row.card_id));
+    }
     for seed in seeds {
         if model_version == crate::weights::ModelVersion::V5o {
             // V5o seeds contain only card identity. Candidate construction
@@ -3669,9 +3924,12 @@ fn live_candidate_seed_review_from_mapping(
         integral_type,
         LiveCardIdLocation::Candidate(index),
     )?;
-    if model_version == crate::weights::ModelVersion::V5o {
+    if matches!(
+        model_version,
+        crate::weights::ModelVersion::V5o | crate::weights::ModelVersion::V2o
+    ) {
         if card_id < 0 {
-            return Err(py_value_error("V5o card_id must be nonnegative"));
+            return Err(py_value_error("card_id must be nonnegative"));
         }
         // V5o candidate seeds carry identity only. Native committed state owns
         // metadata and exact prior anchors; operation arguments own query time.

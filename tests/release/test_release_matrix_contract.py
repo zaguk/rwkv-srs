@@ -65,8 +65,11 @@ def test_public_workflow_freezes_six_target_v1_v5o_execution_matrix() -> None:
         encoding="utf-8"
     )
     assert "test_downstream_packaged_repository_model_resolves" in validator
-    assert '"downstream_packaged_v5o"' in validator
+    # The downstream overlay runs both binary models' packaged tests.
+    assert '"downstream_packaged_v5o or downstream_packaged_v2o"' in validator
+    assert '"tests/release/test_v2o_distribution.py"' in validator
     assert 'env.pop("RWKV_SRS_DISABLE_SIMD", None)' in validator
-    assert '"rwkv_srs/v2o_batch.py"' not in wheel_contract
+    assert '"rwkv_srs/v2o_batch.py"' in wheel_contract
+    assert '"rwkv_srs/backends/_v2o.py"' in wheel_contract
     assert '"rwkv_srs/v5o_batch.py"' in wheel_contract
     assert '"rwkv_srs/backends/_v5o.py"' in wheel_contract

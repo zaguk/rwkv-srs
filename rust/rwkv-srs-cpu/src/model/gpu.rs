@@ -110,6 +110,9 @@ const WORKGROUP_BYTES_PER_ROW: usize =
 pub(super) enum GpuPredictionFeatures<'a> {
     Rows(&'a [Vec<f32>]),
     Flat(&'a [f32]),
+    /// Flat rows of another model's packed input width (V2o: 166 inputs
+    /// padded with zeros to 168).
+    Strided(&'a [f32], usize),
 }
 
 impl<'a> GpuPredictionFeatures<'a> {
@@ -117,6 +120,15 @@ impl<'a> GpuPredictionFeatures<'a> {
         match self {
             Self::Rows(rows) => rows.len(),
             Self::Flat(values) => values.len() / FEATURE_DIM,
+            Self::Strided(values, stride) => values.len() / stride,
+        }
+    }
+
+    /// Values per uploaded row.
+    pub(super) fn stride(self) -> usize {
+        match self {
+            Self::Rows(_) | Self::Flat(_) => FEATURE_DIM,
+            Self::Strided(_, stride) => stride,
         }
     }
 
@@ -129,6 +141,10 @@ impl<'a> GpuPredictionFeatures<'a> {
             Self::Flat(values) => ensure!(
                 values.len().is_multiple_of(FEATURE_DIM),
                 "flat GPU features must contain complete {FEATURE_DIM}-value rows"
+            ),
+            Self::Strided(values, stride) => ensure!(
+                stride > 0 && values.len().is_multiple_of(stride),
+                "strided GPU features must contain complete {stride}-value rows"
             ),
             Self::Rows(rows) => {
                 for (row_index, row) in rows.iter().enumerate() {
@@ -147,6 +163,7 @@ impl<'a> GpuPredictionFeatures<'a> {
         match self {
             Self::Rows(rows) => &rows[index],
             Self::Flat(values) => &values[index * FEATURE_DIM..(index + 1) * FEATURE_DIM],
+            Self::Strided(values, stride) => &values[index * stride..(index + 1) * stride],
         }
     }
 
@@ -160,34 +177,42 @@ impl<'a> GpuPredictionFeatures<'a> {
                 let (left, right) = values.split_at(midpoint * FEATURE_DIM);
                 (Self::Flat(left), Self::Flat(right))
             }
+            Self::Strided(values, stride) => {
+                let (left, right) = values.split_at(midpoint * stride);
+                (Self::Strided(left, stride), Self::Strided(right, stride))
+            }
         }
     }
 
     fn fp32_upload(self, padded_rows: usize) -> Cow<'a, [f32]> {
-        if let Self::Flat(values) = self {
-            if values.len() == padded_rows * FEATURE_DIM {
+        let stride = self.stride();
+        if let Self::Flat(values) | Self::Strided(values, _) = self {
+            if values.len() == padded_rows * stride {
                 return Cow::Borrowed(values);
             }
         }
-        let mut values = Vec::with_capacity(padded_rows * FEATURE_DIM);
+        let mut values = Vec::with_capacity(padded_rows * stride);
         for index in 0..self.len() {
             values.extend_from_slice(self.row(index));
         }
-        values.resize(padded_rows * FEATURE_DIM, 0.0);
+        values.resize(padded_rows * stride, 0.0);
         Cow::Owned(values)
     }
 
     fn fp16_upload(self, padded_rows: usize, bulk: bool) -> Vec<f16> {
+        let stride = self.stride();
         if !bulk {
-            let mut values = Vec::with_capacity(padded_rows * FEATURE_DIM);
+            let mut values = Vec::with_capacity(padded_rows * stride);
             for index in 0..self.len() {
                 values.extend(self.row(index).iter().copied().map(f16::from_f32));
             }
-            values.resize(padded_rows * FEATURE_DIM, f16::ZERO);
+            values.resize(padded_rows * stride, f16::ZERO);
             return values;
         }
         match self {
-            Self::Flat(source) => bulk_half_feature_upload(source, padded_rows * FEATURE_DIM),
+            Self::Flat(source) | Self::Strided(source, _) => {
+                bulk_half_feature_upload(source, padded_rows * stride)
+            }
             Self::Rows(rows) => {
                 let mut values = vec![f16::ZERO; padded_rows * FEATURE_DIM];
                 for (destination, source) in values.chunks_exact_mut(FEATURE_DIM).zip(rows) {
@@ -197,6 +222,54 @@ impl<'a> GpuPredictionFeatures<'a> {
             }
         }
     }
+}
+
+/// Inputs wider than V1's 92 (V2o) do not fit the 128-value `x` row, so the
+/// feature rows load into the 512-value `tmp1` row instead and the first
+/// projection reads from there. `tmp1` is free until that projection's layer
+/// norm, and the packed weights carry zero rows for the padding inputs. V1's
+/// shader text is untouched.
+fn widen_single_row_feature_prologue(source: String, stride: usize) -> Result<String> {
+    replace_exactly(
+        source,
+        &[
+            (
+                "        if (index >= 92u) { break; }\n        x[small_base + index] = Math(feature_rows[row * 92u + index]);",
+                format!("        if (index >= {stride}u) {{ break; }}\n        tmp1[large_base + index] = Math(feature_rows[row * {stride}u + index]);"),
+            ),
+            (
+                "    linear_x(BUF_TMP0, 92u, 512u, /*__FEATURES_INPUT_W__*/u",
+                format!("    linear_tmp1(BUF_TMP0, {stride}u, 512u, /*__FEATURES_INPUT_W__*/u"),
+            ),
+        ],
+    )
+}
+
+fn widen_shared_rows_feature_prologue(source: String, stride: usize) -> Result<String> {
+    replace_exactly(
+        source,
+        &[
+            (
+                "        if (index >= 92u) { break; }\n        x[index] = Math(feature_rows[row0 * 92u + index]);\n        x[SMALL_STRIDE + index] = Math(feature_rows[row1 * 92u + index]);",
+                format!("        if (index >= {stride}u) {{ break; }}\n        tmp1[index] = Math(feature_rows[row0 * {stride}u + index]);\n        tmp1[LARGE_STRIDE + index] = Math(feature_rows[row1 * {stride}u + index]);"),
+            ),
+            (
+                "    shared_linear_x(BUF_TMP0_SILU, 92u, 512u, /*__FEATURES_INPUT_W__*/u",
+                format!("    shared_linear_tmp1(BUF_TMP0_SILU, {stride}u, 512u, /*__FEATURES_INPUT_W__*/u"),
+            ),
+        ],
+    )
+}
+
+fn replace_exactly(mut source: String, replacements: &[(&str, String)]) -> Result<String> {
+    for (old, new) in replacements {
+        ensure!(
+            source.matches(old).count() == 1,
+            "GPU shader template changed: feature prologue not found"
+        );
+        source = source.replacen(old, new, 1);
+    }
+    Ok(source)
 }
 
 /// Flat feature transport shared by V1 and V5o. The caller supplies any trailing
@@ -814,6 +887,9 @@ struct PackedModel {
     values: Vec<f16>,
     full_precision_values: Vec<f32>,
     normalization_values: Vec<f32>,
+    /// Uploaded values per feature row: the input width rounded up to the
+    /// four-coordinate packing (92 for V1, 168 for V2o's 166 inputs).
+    feature_stride: usize,
     features_input: PackedLinear,
     features_norm: PackedNorm,
     features_output: PackedLinear,
@@ -827,6 +903,7 @@ struct PackedModel {
 /// from the owned packed buffers so other model schedules can reuse the same
 /// qualified arithmetic kernels without cloning weights or shader templates.
 pub(super) struct PredictionShaderLayout {
+    pub(super) feature_stride: usize,
     pub(super) features_input: PackedLinear,
     pub(super) features_norm: PackedNorm,
     pub(super) features_output: PackedLinear,
@@ -843,8 +920,14 @@ impl PackedModel {
             weights.rwkv_modules.len()
         );
         let mut packer = WeightPacker::default();
+        let input_width = weights.features2card.input_linear.weight.dims()[1];
+        let feature_stride = input_width.next_multiple_of(4);
+        ensure!(
+            input_width == FEATURE_DIM || feature_stride <= 512,
+            "GPU predictor supports at most 512 inputs, got {input_width}"
+        );
         let features_input =
-            packer.linear(&weights.features2card.input_linear, FEATURE_DIM, 512)?;
+            packer.linear(&weights.features2card.input_linear, input_width, 512)?;
         let features_norm = packer.norm(&weights.features2card.norm, 512)?;
         let features_output = packer.linear(&weights.features2card.output_linear, 512, CHANNELS)?;
         let mut layers = Vec::with_capacity(weights.rwkv_modules.len());
@@ -867,6 +950,7 @@ impl PackedModel {
             values: packer.values,
             full_precision_values: packer.full_precision_values,
             normalization_values: packer.normalization_values,
+            feature_stride,
             features_input,
             features_norm,
             features_output,
@@ -885,6 +969,7 @@ impl PackedModel {
         kernel: PredictionKernel,
     ) -> Result<String> {
         PredictionShaderLayout {
+            feature_stride: self.feature_stride,
             features_input: self.features_input,
             features_norm: self.features_norm,
             features_output: self.features_output,
@@ -928,6 +1013,9 @@ impl PredictionShaderLayout {
         kernel: PredictionKernel,
     ) -> Result<String> {
         let mut source = include_str!("gpu_predict.wgsl").to_owned();
+        if self.feature_stride != FEATURE_DIM {
+            source = widen_single_row_feature_prologue(source, self.feature_stride)?;
+        }
         let workgroup_size = match kernel {
             PredictionKernel::SingleRow => rows_per_group * lanes_per_row,
             PredictionKernel::SharedRows2 => 128,
@@ -1062,6 +1150,9 @@ fn linear_{name}(
                 "shared-row predictor requires two rows and 128 projection lanes"
             );
             let mut shared = include_str!("gpu_predict_shared_rows.wgsl").to_owned();
+            if self.feature_stride != FEATURE_DIM {
+                shared = widen_shared_rows_feature_prologue(shared, self.feature_stride)?;
+            }
             let cooperative = precision.cooperative_heads();
             for (marker, value) in [
                 (
@@ -2398,6 +2489,8 @@ fn half_shared_rows_min_rows(precision: GpuPrecision, configured: Option<&str>) 
 
 pub(super) struct GpuPredictor {
     context: GpuContext,
+    /// Values per uploaded feature row (`PackedModel::feature_stride`).
+    feature_stride: usize,
     precision: GpuPrecision,
     requested_math: Option<PredictionMath>,
     math_fallback_reason: Option<String>,
@@ -2639,6 +2732,7 @@ impl GpuPredictor {
         let initialization_ns = initialization_start.elapsed().as_nanos();
         let mut predictor = Self {
             context,
+            feature_stride: packed.feature_stride,
             precision,
             requested_math,
             math_fallback_reason,
@@ -2790,6 +2884,12 @@ impl GpuPredictor {
     ) -> Result<PendingGpuPrediction> {
         let total_start = Instant::now();
         features.validate()?;
+        ensure!(
+            features.stride() == self.feature_stride,
+            "GPU feature rows hold {} values; this model's predictor expects {}",
+            features.stride(),
+            self.feature_stride
+        );
         ensure!(
             features.len() == ids.len(),
             "feature and identity row counts do not match"
@@ -3042,7 +3142,7 @@ impl GpuPredictor {
             std::mem::size_of::<f16>()
         };
         let transient_bytes = padded_rows
-            .checked_mul(FEATURE_DIM)
+            .checked_mul(features.stride())
             .and_then(|values| values.checked_mul(feature_bytes_per_value))
             .and_then(|bytes| bytes.checked_add(padded_rows * 5 * std::mem::size_of::<u32>()))
             .and_then(|bytes| bytes.checked_add(output_size))
@@ -3843,16 +3943,27 @@ impl NativeRnn {
         &mut self,
         inputs: &[crate::state::ReviewInput],
     ) -> Result<()> {
+        self.begin_gpu_prediction_pipeline_with(|| {
+            inputs
+                .iter()
+                .map(crate::state::FeatureState::normalized_review_ids)
+                .collect::<Vec<_>>()
+        })
+    }
+
+    /// As `begin_gpu_prediction_pipeline`, for callers that already hold the
+    /// entity IDs (V2o).
+    pub(super) fn begin_gpu_prediction_pipeline_with(
+        &mut self,
+        ids: impl FnOnce() -> Vec<ReviewIds>,
+    ) -> Result<()> {
         if self.gpu.is_none()
             && std::env::var("RWKV_SRS_V1_GPU_REQUESTED_STATES").as_deref() != Ok("0")
         {
             // Reserve initial complete membership before bounded dispatches.
             // Otherwise a large first call would repeatedly grow/copy arenas
             // while earlier chunks are in flight. Warm calls need no ID copy.
-            let ids = inputs
-                .iter()
-                .map(crate::state::FeatureState::normalized_review_ids)
-                .collect::<Vec<_>>();
+            let ids = ids();
             self.gpu = Some(GpuPredictor::new(self, Some(&ids))?);
         } else {
             self.ensure_gpu_for_prediction(&[])?;

@@ -1,4 +1,10 @@
-use std::{cell::Cell, sync::OnceLock};
+use std::{
+    cell::Cell,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    },
+};
 
 pub(crate) const CPU_PROFILE_ENV_VAR: &str = "RWKV_SRS_CPU_PROFILE";
 pub(crate) const SIMD_BACKEND_ENV_VAR: &str = "RWKV_SRS_SIMD_BACKEND";
@@ -208,6 +214,14 @@ thread_local! {
     static FORCE_ORACLE_CPU_CONFIG: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Active `with_oracle_cpu_config` scopes on all threads. A thread's
+/// `FORCE_ORACLE_CPU_CONFIG` is set only inside its own scopes, after its own
+/// increment, so while this is zero no thread's flag is set and
+/// `cpu_config()` skips the thread-local read. Kernels read CPU flags through
+/// `cpu_config()` thousands of times per prediction, and in a shared library
+/// each thread-local read is a `__tls_get_addr` call.
+static ORACLE_CPU_CONFIG_SCOPES: AtomicUsize = AtomicUsize::new(0);
+
 struct OracleCpuConfigGuard {
     previous: bool,
 }
@@ -215,6 +229,7 @@ struct OracleCpuConfigGuard {
 impl Drop for OracleCpuConfigGuard {
     fn drop(&mut self) {
         FORCE_ORACLE_CPU_CONFIG.with(|enabled| enabled.set(self.previous));
+        ORACLE_CPU_CONFIG_SCOPES.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -765,12 +780,24 @@ fn finite_f32_at_least(
     (value.is_finite() && value >= minimum).then_some(value)
 }
 
+#[inline]
 fn cpu_config() -> &'static CpuRuntimeConfig {
-    if FORCE_ORACLE_CPU_CONFIG.with(Cell::get) {
+    // A thread always observes its own increment (one atomic's modification
+    // order), so inside a scope this thread still reads its flag.
+    if ORACLE_CPU_CONFIG_SCOPES.load(Ordering::Relaxed) != 0 && oracle_cpu_config_forced() {
         ORACLE_CPU_CONFIG.get_or_init(|| CpuRuntimeConfig::from_profile(CpuProfile::Oracle))
     } else {
         CPU_CONFIG.get_or_init(CpuRuntimeConfig::from_env)
     }
+}
+
+/// Out of line so that the thread-local address is computed only when a scope
+/// is active: inlined, the compiler hoists `__tls_get_addr` above the
+/// counter test into every kernel that reads a CPU flag.
+#[cold]
+#[inline(never)]
+fn oracle_cpu_config_forced() -> bool {
+    FORCE_ORACLE_CPU_CONFIG.with(Cell::get)
 }
 
 /// Run one readable Oracle operation independently of the process-wide V1
@@ -782,6 +809,7 @@ fn cpu_config() -> &'static CpuRuntimeConfig {
 /// initialized first. The override is thread-local and panic-safe; the scalar
 /// forward performs no cross-thread work.
 pub(crate) fn with_oracle_cpu_config<T>(f: impl FnOnce() -> T) -> T {
+    ORACLE_CPU_CONFIG_SCOPES.fetch_add(1, Ordering::Relaxed);
     let previous = FORCE_ORACLE_CPU_CONFIG.with(|enabled| enabled.replace(true));
     let _guard = OracleCpuConfigGuard { previous };
     f()
@@ -1206,6 +1234,38 @@ mod tests {
         assert!(!config.bulk.lane_parallel);
         assert!(config.lightning.parallel_batches);
         assert!(config.lightning.modulewise_state_pack);
+    }
+
+    #[test]
+    fn oracle_scope_count_covers_every_set_flag_and_survives_unwind() {
+        // Other tests may hold scopes concurrently: the counts are lower bounds.
+        let inside = with_oracle_cpu_config(|| {
+            assert!(ORACLE_CPU_CONFIG_SCOPES.load(Ordering::Relaxed) >= 1);
+            with_oracle_cpu_config(|| {
+                assert!(ORACLE_CPU_CONFIG_SCOPES.load(Ordering::Relaxed) >= 2);
+                assert_eq!(cpu_config().profile, CpuProfile::Oracle);
+            });
+            assert_eq!(cpu_config().profile, CpuProfile::Oracle);
+            7
+        });
+        assert_eq!(inside, 7);
+        let unwound = std::panic::catch_unwind(|| {
+            with_oracle_cpu_config::<()>(|| panic!("unwind through the scope"))
+        });
+        assert!(unwound.is_err());
+        assert!(!FORCE_ORACLE_CPU_CONFIG.with(Cell::get));
+        // A thread that never enters a scope reads the process config, and
+        // the count never goes negative (it would wrap to a huge value).
+        std::thread::spawn(|| {
+            assert!(!FORCE_ORACLE_CPU_CONFIG.with(Cell::get));
+            assert!(ORACLE_CPU_CONFIG_SCOPES.load(Ordering::Relaxed) < usize::MAX / 2);
+            assert!(std::ptr::eq(
+                cpu_config(),
+                CPU_CONFIG.get_or_init(CpuRuntimeConfig::from_env)
+            ));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

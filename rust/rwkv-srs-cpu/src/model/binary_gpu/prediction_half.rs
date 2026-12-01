@@ -53,6 +53,7 @@ pub(super) fn shader_source(
     packed_carry: bool,
 ) -> Result<String> {
     let mut source = PredictionShaderLayout {
+        feature_stride: super::super::gpu::FEATURE_DIM,
         features_input: packed.features_input,
         features_norm: packed.features_norm,
         features_output: packed.features_output,

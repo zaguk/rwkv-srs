@@ -3325,6 +3325,7 @@ pub(super) fn bulk_curve_outputs(
     process_x: &Tensor,
     profile: &mut Option<&mut RuntimeProfile>,
 ) -> CandleResult<(Vec<Tensor2List>, Vec<Tensor2List>)> {
+    let curves = weights.curve_heads()?;
     if bulk_curve_heads_batch_enabled() {
         if let Some(outputs) = bulk_curve_outputs_batched_row_exact(weights, process_x, profile)? {
             return Ok(outputs);
@@ -3344,7 +3345,7 @@ pub(super) fn bulk_curve_outputs(
 
         let start = ProfileTimer::start(profile.is_some());
         let x_w = w_head_forward_profiled(
-            &weights.head_w,
+            &curves.head_w,
             &x,
             &mut profile
                 .as_deref_mut()
@@ -3352,7 +3353,7 @@ pub(super) fn bulk_curve_outputs(
         )?;
         let out_w_logits = linear_profiled(
             &x_w,
-            &weights.w_linear,
+            &curves.w_linear,
             &mut profile
                 .as_deref_mut()
                 .map(|profile| &mut profile.process_forward),
@@ -3360,14 +3361,14 @@ pub(super) fn bulk_curve_outputs(
         let out_w = nn_ops::softmax(&out_w_logits, D::Minus1)?;
         let ahead_hidden = linear_profiled(
             &x,
-            &weights.head_ahead_logits,
+            &curves.head_ahead_logits,
             &mut profile
                 .as_deref_mut()
                 .map(|profile| &mut profile.process_forward),
         )?;
         let ahead = linear_profiled(
             &ahead_hidden.relu()?,
-            &weights.ahead_linear,
+            &curves.ahead_linear,
             &mut profile
                 .as_deref_mut()
                 .map(|profile| &mut profile.process_forward),
@@ -3399,6 +3400,7 @@ fn bulk_curve_outputs_batched_row_exact(
     process_x: &Tensor,
     profile: &mut Option<&mut RuntimeProfile>,
 ) -> CandleResult<Option<(Vec<Tensor2List>, Vec<Tensor2List>)>> {
+    let curves = weights.curve_heads()?;
     let (rows, _) = process_x.dims2()?;
     if rows == 0 {
         return Ok(Some((Vec::new(), Vec::new())));
@@ -3416,37 +3418,37 @@ fn bulk_curve_outputs_batched_row_exact(
         .map(|profile| &mut profile.process_forward);
     let Some(x_w_hidden) = linear_profiled_rowwise_native_exact(
         &x,
-        &weights.head_w.input_linear,
+        &curves.head_w.input_linear,
         &mut forward_profile,
     )?
     else {
         return Ok(None);
     };
     let x_w_hidden = x_w_hidden.relu()?;
-    let x_w = layer_norm(&x_w_hidden, &weights.head_w.norm)?;
+    let x_w = layer_norm(&x_w_hidden, &curves.head_w.norm)?;
     let Some(x_w) = linear_profiled_rowwise_native_exact(
         &x_w,
-        &weights.head_w.output_linear,
+        &curves.head_w.output_linear,
         &mut forward_profile,
     )?
     else {
         return Ok(None);
     };
     let Some(out_w_logits) =
-        linear_profiled_rowwise_native_exact(&x_w, &weights.w_linear, &mut forward_profile)?
+        linear_profiled_rowwise_native_exact(&x_w, &curves.w_linear, &mut forward_profile)?
     else {
         return Ok(None);
     };
     let out_w = nn_ops::softmax(&out_w_logits, D::Minus1)?;
     let Some(ahead_hidden) =
-        linear_profiled_rowwise_native_exact(&x, &weights.head_ahead_logits, &mut forward_profile)?
+        linear_profiled_rowwise_native_exact(&x, &curves.head_ahead_logits, &mut forward_profile)?
     else {
         return Ok(None);
     };
     let ahead_hidden = ahead_hidden.relu()?;
     let Some(ahead) = linear_profiled_rowwise_native_exact(
         &ahead_hidden,
-        &weights.ahead_linear,
+        &curves.ahead_linear,
         &mut forward_profile,
     )?
     else {

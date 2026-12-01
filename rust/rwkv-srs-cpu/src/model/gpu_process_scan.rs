@@ -449,6 +449,11 @@ struct ArenaTransfer {
 struct PackedScanModel {
     values: Vec<f32>,
     normalization_values: Vec<f32>,
+    /// Values per feature row (92 for V1; 168 for V2o's 166 inputs).
+    feature_stride: usize,
+    /// Whether curve heads were packed (V1). Without them only immediate
+    /// probabilities and state are available.
+    has_curves: bool,
     layer_metadata: Vec<GpuLayerMeta>,
     module_layer_offsets: Vec<usize>,
     features_input: PackedLinear,
@@ -472,8 +477,14 @@ impl PackedScanModel {
             "GPU scan processor requires five RWKV modules"
         );
         let mut packer = WeightPacker::default();
+        let input_width = weights.features2card.input_linear.weight.dims()[1];
+        let feature_stride = input_width.next_multiple_of(4);
+        ensure!(
+            feature_stride <= 512,
+            "GPU scan processor supports at most 512 inputs, got {input_width}"
+        );
         let features_input =
-            packer.linear(&weights.features2card.input_linear, FEATURE_DIM, 512)?;
+            packer.linear(&weights.features2card.input_linear, input_width, 512)?;
         let features_norm = packer.norm(&weights.features2card.norm, 512)?;
         let features_output = packer.linear(&weights.features2card.output_linear, 512, CHANNELS)?;
 
@@ -497,18 +508,39 @@ impl PackedScanModel {
         );
 
         let prehead_norm = packer.norm(&weights.prehead_norm, CHANNELS)?;
-        let head_ahead = packer.linear(&weights.head_ahead_logits, CHANNELS, 512)?;
-        let head_w_input = packer.linear(&weights.head_w.input_linear, CHANNELS, CHANNELS)?;
-        let head_w_norm = packer.norm(&weights.head_w.norm, CHANNELS)?;
-        let head_w_output = packer.linear(&weights.head_w.output_linear, CHANNELS, 512)?;
+        // Packing order is unchanged for V1. A model without curve heads (V2o)
+        // packs none; its shader never reaches the curve branch, whose offsets
+        // are then unused placeholders.
+        let unused_linear = PackedLinear { weight: 0, bias: 0 };
+        let unused_norm = PackedNorm { weight: 0, bias: 0 };
+        let curves = weights.curves.as_ref();
+        let head_ahead = match curves {
+            Some(curves) => packer.linear(&curves.head_ahead_logits, CHANNELS, 512)?,
+            None => unused_linear,
+        };
+        let (head_w_input, head_w_norm, head_w_output) = match curves {
+            Some(curves) => (
+                packer.linear(&curves.head_w.input_linear, CHANNELS, CHANNELS)?,
+                packer.norm(&curves.head_w.norm, CHANNELS)?,
+                packer.linear(&curves.head_w.output_linear, CHANNELS, 512)?,
+            ),
+            None => (unused_linear, unused_norm, unused_linear),
+        };
         let head_p = packer.linear(&weights.head_p, CHANNELS, 512)?;
-        let ahead_linear = packer.linear(&weights.ahead_linear, 512, CHANNELS)?;
-        let w_linear = packer.linear(&weights.w_linear, 512, CHANNELS)?;
+        let (ahead_linear, w_linear) = match curves {
+            Some(curves) => (
+                packer.linear(&curves.ahead_linear, 512, CHANNELS)?,
+                packer.linear(&curves.w_linear, 512, CHANNELS)?,
+            ),
+            None => (unused_linear, unused_linear),
+        };
         let p_linear = packer.linear(&weights.p_linear, 512, 4)?;
 
         Ok(Self {
             values: packer.full_precision_values,
             normalization_values: packer.normalization_values,
+            feature_stride,
+            has_curves: curves.is_some(),
             layer_metadata,
             module_layer_offsets,
             features_input,
@@ -537,6 +569,31 @@ impl PackedScanModel {
 
     fn head_shader_source(&self) -> Result<String> {
         let mut source = include_str!("gpu_process_heads.wgsl").to_owned();
+        if self.feature_stride != FEATURE_DIM {
+            // Wider inputs (V2o) load into the 512-value tmp1 row, which is
+            // free until the first projection's layer norm; V1's text is
+            // untouched.
+            for (old, new) in [
+                (
+                    "const FEATURE_DIM: u32 = 92u;".to_owned(),
+                    format!("const FEATURE_DIM: u32 = {}u;", self.feature_stride),
+                ),
+                (
+                    "        x[index] = feature_rows[row * FEATURE_DIM + index];".to_owned(),
+                    "        tmp1[index] = feature_rows[row * FEATURE_DIM + index];".to_owned(),
+                ),
+                (
+                    "    linear_x(\n        BUF_TMP0,\n        FEATURE_DIM,".to_owned(),
+                    "    linear_tmp1(\n        BUF_TMP0,\n        FEATURE_DIM,".to_owned(),
+                ),
+            ] {
+                ensure!(
+                    source.matches(old.as_str()).count() == 1,
+                    "GPU process head template changed: feature prologue not found"
+                );
+                source = source.replacen(old.as_str(), &new, 1);
+            }
+        }
         source = source.replace(
             "/*__LINEAR_FUNCTIONS__*/",
             &linear_functions(&[
@@ -3408,8 +3465,12 @@ impl GpuProcessScan {
         let setup_start = Instant::now();
 
         ensure!(
-            features.len() == rows * FEATURE_DIM,
+            features.len() == rows * self.packed.feature_stride,
             "GPU scan flat feature row count mismatch"
+        );
+        ensure!(
+            self.packed.has_curves || !mode.returns_curves(),
+            "this model has no curve heads"
         );
         let row_bytes = rows * CHANNELS * size_of::<f32>();
         let transform_bytes = max_transforms.max(1) * TRANSFORM_ELEMENTS * size_of::<f32>();
@@ -5489,6 +5550,16 @@ fn max_safe_process_prefix(
     chunk_reviews: usize,
     mode: GpuProcessScanMode,
 ) -> usize {
+    max_safe_process_prefix_with_stride(ids, limits, chunk_reviews, mode, FEATURE_DIM)
+}
+
+fn max_safe_process_prefix_with_stride(
+    ids: &[ReviewIds],
+    limits: ProcessResourceLimits,
+    chunk_reviews: usize,
+    mode: GpuProcessScanMode,
+    feature_stride: usize,
+) -> usize {
     debug_assert!(chunk_reviews > 0);
     let state_layer_bytes = STATE_LAYER_ELEMENTS * size_of::<f32>();
     if 4 * state_layer_bytes > limits.max_storage_buffer_bytes {
@@ -5500,7 +5571,7 @@ fn max_safe_process_prefix(
     let mut max_reviews = ids.len().min(limits.max_workgroups / rows_per_review);
     for bytes_per_review in [
         rows_per_review * CHANNELS * size_of::<f32>(),
-        rows_per_review * FEATURE_DIM * size_of::<f32>(),
+        rows_per_review * feature_stride * size_of::<f32>(),
         CHANNELS * size_of::<f32>(),
     ] {
         max_reviews = max_reviews.min(limits.max_storage_buffer_bytes / bytes_per_review);
@@ -6591,4 +6662,157 @@ fn test(@builtin(global_invocation_id) id: vec3<u32>) {{
             }
         );
     }
+}
+
+/// GPU processing of rows a front end has already encoded (V2o). Per review,
+/// `features` holds the query row then the answer row (`predict`), or the
+/// answer row alone (state only), each of the model's packed input width.
+/// As in V1, successful chunks are committed as they complete: `committed`
+/// counts committed reviews and `probabilities` their query probabilities,
+/// also when an error is returned.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn process_feature_rows_gpu_scan(
+    rnn: &mut NativeRnn,
+    ids: &[ReviewIds],
+    features: &[f32],
+    predict: bool,
+    defer_cpu_state: bool,
+    fully_resident_state: bool,
+    committed: &mut usize,
+    probabilities: &mut Vec<f64>,
+) -> PyResult<()> {
+    *committed = 0;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mode = if predict {
+        GpuProcessScanMode::Predictions
+    } else {
+        GpuProcessScanMode::StateOnly
+    };
+    rnn.invalidate_gpu();
+    let mut processor = match rnn.gpu_process_scan.take() {
+        Some(processor) => processor,
+        None => GpuProcessScan::new(rnn).map_err(py_gpu_unavailable_error)?,
+    };
+    let stride = processor.packed.feature_stride;
+    let row_values = mode.rows_per_review() * stride;
+    if features.len() != ids.len() * row_values {
+        rnn.gpu_process_scan = Some(processor);
+        return Err(py_value_error("GPU feature rows do not match the reviews"));
+    }
+    processor.process_calls += 1;
+    let fully_resident_requested =
+        processor.should_use_fully_resident_state(defer_cpu_state, fully_resident_state);
+    let mut fully_resident_active = fully_resident_requested;
+    if mode == GpuProcessScanMode::StateOnly {
+        processor.state_only_calls += 1;
+    }
+    if fully_resident_requested {
+        processor.fully_resident_calls += 1;
+    }
+    processor.last_requested_reviews = ids.len() as u64;
+    processor.last_process_batches = 0;
+    processor.last_mode = mode;
+    processor.last_fully_resident = fully_resident_requested;
+    processor.last_fully_resident_commit_ns = 0;
+    let result = (|| -> PyResult<()> {
+        let resource_limits =
+            ProcessResourceLimits::from_context(&processor.context).map_err(py_value_error)?;
+        let chunk_reviews = scan_chunk_reviews().map_err(py_value_error)?;
+        let mut offset = 0usize;
+        while offset < ids.len() {
+            let remaining = &ids[offset..];
+            let safe_prefix = max_safe_process_prefix_with_stride(
+                remaining,
+                resource_limits,
+                chunk_reviews,
+                mode,
+                stride,
+            );
+            if safe_prefix == 0 {
+                return Err(py_gpu_unavailable(
+                    "one GPU process review exceeds this adapter's buffer or dispatch limits",
+                ));
+            }
+            let mut attempt = safe_prefix.min(remaining.len());
+            let mut final_cleanup_attempted = false;
+            if attempt < remaining.len() {
+                processor.adaptive_splits += 1;
+            }
+            loop {
+                let end = offset + attempt;
+                match processor.process(
+                    rnn,
+                    ids[offset..end].to_vec(),
+                    features[offset * row_values..end * row_values].to_vec(),
+                    mode,
+                    defer_cpu_state,
+                    fully_resident_active,
+                ) {
+                    Ok(batch_output) => {
+                        offset = end;
+                        *committed = offset;
+                        probabilities.extend(batch_output.0);
+                        processor.process_batches += 1;
+                        if mode == GpuProcessScanMode::StateOnly {
+                            processor.state_only_batches += 1;
+                        }
+                        if fully_resident_active {
+                            processor.fully_resident_batches += 1;
+                        }
+                        processor.last_process_batches += 1;
+                        break;
+                    }
+                    Err(error) if is_gpu_out_of_memory(&error) && fully_resident_active => {
+                        processor.oom_retries += 1;
+                        processor.resident_oom_recoveries += 1;
+                        processor
+                            .buffers
+                            .clear_transient_preserving_resident(&processor.context)
+                            .map_err(py_gpu_error)?;
+                        processor.synchronize_cpu_state(rnn).map_err(py_gpu_error)?;
+                        processor.buffers = ProcessBufferCache::new();
+                        processor.fully_resident_disabled_after_oom = true;
+                        processor.last_fully_resident = false;
+                        fully_resident_active = false;
+                    }
+                    Err(error) if is_gpu_out_of_memory(&error) && attempt > 1 => {
+                        processor.oom_retries += 1;
+                        processor.adaptive_splits += 1;
+                        processor
+                            .buffers
+                            .clear_transient_preserving_resident(&processor.context)
+                            .map_err(py_gpu_error)?;
+                        attempt = (attempt / 2).max(1);
+                    }
+                    Err(error) if is_gpu_out_of_memory(&error) && !final_cleanup_attempted => {
+                        processor.oom_retries += 1;
+                        final_cleanup_attempted = true;
+                        processor
+                            .buffers
+                            .clear_transient_preserving_resident(&processor.context)
+                            .map_err(py_gpu_error)?;
+                        if processor.resident_states.iter().any(Option::is_some)
+                            || processor.fully_resident_states.iter().any(Option::is_some)
+                        {
+                            processor.resident_oom_recoveries += 1;
+                            processor.synchronize_cpu_state(rnn).map_err(py_gpu_error)?;
+                            processor.buffers = ProcessBufferCache::new();
+                        }
+                        processor
+                            .context
+                            .device
+                            .poll(wgpu::PollType::wait_indefinitely())
+                            .context("GPU resident-state OOM recovery did not complete")
+                            .map_err(py_gpu_error)?;
+                    }
+                    Err(error) => return Err(py_gpu_error(error)),
+                }
+            }
+        }
+        Ok(())
+    })();
+    rnn.gpu_process_scan = Some(processor);
+    result
 }
