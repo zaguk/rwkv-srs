@@ -25,9 +25,9 @@ def _native_review_batch_type() -> Any:
 class ReviewBatch:
     """Immutable native process rows for high-throughput history ingestion.
 
-    This compact record is the frozen V1 transport. V5o callers use
-    :class:`~rwkv_srs.V5oReviewBatch`, whose separate versioned schema retains
-    exact timestamp context.
+    This compact record is the frozen V1 transport. V2o and V3o callers use
+    :class:`~rwkv_srs.V2oReviewBatch`, whose separate schema holds raw revlog
+    rows or exact-time queries.
 
     ``ReviewBatch(reviews)`` parses ordinary mapping rows once in Rust. For a
     columnar producer, :meth:`from_buffer` accepts contiguous fixed records in

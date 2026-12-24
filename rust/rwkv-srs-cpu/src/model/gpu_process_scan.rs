@@ -3,7 +3,7 @@
 //! The accepted CPU fast and oracle paths do not call into this module.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::size_of;
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
@@ -29,8 +29,7 @@ use crate::gpu::{
 use crate::model_weights::SrsRwkvRnnWeights;
 use crate::ops::f32_tensor_data;
 use crate::state::{FeatureState, ReviewInput};
-
-mod variable_rows;
+use crate::weights::{MemoryUpdate, StreamKind};
 
 pub(super) type GpuScanProcessOutput = (Vec<f64>, Option<Vec<f32>>, Option<Vec<f32>>);
 
@@ -145,13 +144,11 @@ pub(super) enum GpuTimestampStage {
     FinishChannel,
     TopologyScatter,
     OutputHeads,
-    RecurrentLayer,
     StateValidation,
-    ResidentPublication,
 }
 
 impl GpuTimestampStage {
-    pub(super) const COUNT: usize = 14;
+    pub(super) const COUNT: usize = 12;
     pub(super) const ALL: [Self; Self::COUNT] = [
         Self::FeatureEncoding,
         Self::StateTransfer,
@@ -164,9 +161,7 @@ impl GpuTimestampStage {
         Self::FinishChannel,
         Self::TopologyScatter,
         Self::OutputHeads,
-        Self::RecurrentLayer,
         Self::StateValidation,
-        Self::ResidentPublication,
     ];
 
     pub(super) fn label(self) -> &'static str {
@@ -182,14 +177,12 @@ impl GpuTimestampStage {
             Self::FinishChannel => "finish_channel",
             Self::TopologyScatter => "scatter",
             Self::OutputHeads => "heads",
-            Self::RecurrentLayer => "recurrent_layer",
             Self::StateValidation => "state_validation",
-            Self::ResidentPublication => "resident_publication",
         }
     }
 }
 
-/// Shared timestamp transport for the V1 and binary-model replay executors.
+/// Timestamp transport of the replay executor.
 /// Disabled profiling returns before allocating CPU or device storage.
 pub(super) struct GpuTimestampProfile {
     query_set: wgpu::QuerySet,
@@ -201,15 +194,7 @@ pub(super) struct GpuTimestampProfile {
 
 impl GpuTimestampProfile {
     fn new(context: &GpuContext, segments: usize) -> Result<Option<Self>> {
-        Self::new_enabled(context, segments, scan_profile_enabled())
-    }
-
-    pub(super) fn new_enabled(
-        context: &GpuContext,
-        segments: usize,
-        enabled: bool,
-    ) -> Result<Option<Self>> {
-        if !enabled || !context.timestamp_queries || segments == 0 {
+        if !scan_profile_enabled() || !context.timestamp_queries || segments == 0 {
             return Ok(None);
         }
         let query_count = timestamp_query_capacity(segments)?;
@@ -246,33 +231,6 @@ impl GpuTimestampProfile {
 
     pub(super) fn bytes(&self) -> usize {
         self.next_query as usize * size_of::<u64>()
-    }
-
-    pub(super) fn validate_complete(&self) -> Result<()> {
-        ensure!(
-            self.next_query == self.query_capacity,
-            "GPU timestamp pass count differs from its precomputed plan"
-        );
-        Ok(())
-    }
-
-    pub(super) fn pass_writes(
-        profile: &mut Option<Self>,
-        stage: GpuTimestampStage,
-    ) -> Result<Option<wgpu::ComputePassTimestampWrites<'_>>> {
-        let Some(profile) = profile.as_mut() else {
-            return Ok(None);
-        };
-        ensure!(
-            profile.next_query + 2 <= profile.query_capacity,
-            "GPU timestamp pass count exceeded its precomputed capacity"
-        );
-        let (begin, end) = profile.pair(stage);
-        Ok(Some(wgpu::ComputePassTimestampWrites {
-            query_set: &profile.query_set,
-            beginning_of_pass_write_index: Some(begin),
-            end_of_pass_write_index: Some(end),
-        }))
     }
 
     pub(super) fn resolve_into(
@@ -345,18 +303,11 @@ impl GpuTimestampTotals {
         Ok(result)
     }
 
-    pub(super) fn add(&mut self, other: &Self) {
-        for index in 0..GpuTimestampStage::COUNT {
-            self.nanoseconds[index] += other.nanoseconds[index];
-            self.pass_counts[index] += other.pass_counts[index];
-        }
-    }
-
     fn scan_summary(&self) -> String {
         let fields = GpuTimestampStage::ALL
             .into_iter()
-            // Preserve V1's existing 11-field diagnostic text. Binary-only
-            // stages appear only if one of those passes was actually measured.
+            // Preserve the existing 11-field diagnostic text. State validation
+            // appears only if one of its passes was actually measured.
             .filter(|stage| (*stage as usize) < 11 || self.pass_counts[*stage as usize] != 0)
             .map(|stage| {
                 format!(
@@ -456,6 +407,14 @@ struct PackedScanModel {
     has_curves: bool,
     layer_metadata: Vec<GpuLayerMeta>,
     module_layer_offsets: Vec<usize>,
+    /// The streams in `rwkv_modules` order.
+    kinds: Vec<ModuleKind>,
+    /// Runs of consecutive visits to one stream, in execution order:
+    /// `(stream, first layer, layers)`. A stacked layout has one run per
+    /// stream; in a round robin every visit is its own run.
+    runs: Vec<(usize, usize, usize)>,
+    /// The memory update of the model's time-mixing layers.
+    memory_update: MemoryUpdate,
     features_input: PackedLinear,
     features_norm: PackedNorm,
     features_output: PackedLinear,
@@ -472,9 +431,10 @@ struct PackedScanModel {
 
 impl PackedScanModel {
     fn from_weights(weights: &SrsRwkvRnnWeights) -> Result<Self> {
+        let kinds = ModuleKind::of_layout(weights.layout.kinds);
         ensure!(
-            weights.rwkv_modules.len() == 5,
-            "GPU scan processor requires five RWKV modules"
+            weights.rwkv_modules.len() == kinds.len() && matches!(kinds.len(), 5 | 6),
+            "GPU scan processor requires five RWKV modules, or six with a block stream"
         );
         let mut packer = WeightPacker::default();
         let input_width = weights.features2card.input_linear.weight.dims()[1];
@@ -501,11 +461,21 @@ impl PackedScanModel {
                 ));
             }
         }
+        // The shaders are written for five streams of 16 layers. Another
+        // layout (V3o) gets its own text from `stream_shader`.
         ensure!(
-            layer_metadata.len() == 16,
+            layer_metadata.len() == 16 || kinds.len() != 5,
             "GPU scan shader requires 16 total RWKV layers, got {}",
             layer_metadata.len()
         );
+        for (kind, module) in kinds.iter().zip(&weights.rwkv_modules) {
+            ensure!(
+                kind.layers() == module.blocks.len(),
+                "GPU scan processor expects {} layers in stream {kind:?}, got {}",
+                kind.layers(),
+                module.blocks.len()
+            );
+        }
 
         let prehead_norm = packer.norm(&weights.prehead_norm, CHANNELS)?;
         // Packing order is unchanged for V1. A model without curve heads (V2o)
@@ -543,6 +513,9 @@ impl PackedScanModel {
             has_curves: curves.is_some(),
             layer_metadata,
             module_layer_offsets,
+            runs: visit_runs(&weights.visits),
+            memory_update: weights.layout.memory_update,
+            kinds,
             features_input,
             features_norm,
             features_output,
@@ -565,6 +538,112 @@ impl PackedScanModel {
     ) -> Result<String> {
         scan_module_shader_source(transform_workgroup_size)
             .map(|source| state_shader(source, precision))
+            .and_then(|source| self.stream_shader(source))
+            .and_then(|source| {
+                self.memory_update_shader(
+                    source,
+                    "            let deformed = tmp0[K_OFFSET + channel] / k_norm * k_scale;\n            \
+                     let a = tmp1[A_OFFSET + channel];\n",
+                    "            let erase_root = sqrt(tmp1[A_OFFSET + channel]);\n            \
+                     tmp0[R_OFFSET + channel] *= erase_root;\n            \
+                     let deformed = tmp0[K_OFFSET + channel] / k_norm * k_scale * erase_root;\n            \
+                     let a = 1.0;\n",
+                )
+            })
+    }
+
+    fn fused_shader_source(
+        &self,
+        precision: crate::state_precision::StatePrecision,
+    ) -> Result<String> {
+        self.stream_shader(state_shader(
+            include_str!("gpu_process_fused_projections.wgsl").to_owned(),
+            precision,
+        ))
+        .and_then(|source| {
+            // The erase strength is still in `w_rows` at this step; the decay
+            // replaces it afterwards.
+            self.memory_update_shader(
+                source,
+                "                let deformed = k_rows[row_index] / k_norm * k_scale;\n                \
+                 k_deformed_rows[row_index] = deformed;\n                \
+                 k_rows[row_index] = deformed * w_rows[row_index];\n",
+                "                let erase_root = sqrt(w_rows[row_index]);\n                \
+                 r_rows[row_index] *= erase_root;\n                \
+                 let deformed = k_rows[row_index] / k_norm * k_scale * erase_root;\n                \
+                 k_deformed_rows[row_index] = deformed;\n                \
+                 k_rows[row_index] = deformed;\n",
+            )
+        })
+    }
+
+    /// The shader text for this model's memory update. The shaders compute
+    /// RWKV-7's update from the rows' receptance `r`, key `a kd` and deformed
+    /// key `kd`. Given `sqrt(a) r` for the receptance and `c = sqrt(a) kd`
+    /// for both keys, the same text computes the symmetric erase: a row's
+    /// transition `diag(w) - c c^T`, its write `v c^T`, the read-out with
+    /// `sqrt(a) r`, and an unchanged bonus term, since `(sqrt(a) r) c =
+    /// r (a kd)` in every channel. So only the step that normalizes the key
+    /// (`old`) differs, and V1's and V2o's text is untouched.
+    fn memory_update_shader(&self, source: String, old: &str, new: &str) -> Result<String> {
+        match self.memory_update {
+            MemoryUpdate::Rwkv7 => Ok(source),
+            MemoryUpdate::SymmetricErase => {
+                ensure!(
+                    source.matches(old).count() == 1,
+                    "GPU scan shader template changed: {old:?} not found once"
+                );
+                Ok(source.replacen(old, new, 1))
+            }
+        }
+    }
+
+    /// Whether every stream keeps its own value residual between its visits:
+    /// some stream's layers are not consecutive (V3o).
+    fn interleaved(&self) -> bool {
+        self.runs.len() != self.kinds.len()
+    }
+
+    /// The shader text for this model's streams. V1 and V2o (five streams, 16
+    /// layers) keep the text as it is. Another layout sizes the layer table to
+    /// its layers and stores a block stream's committed state like card and
+    /// note state.
+    fn stream_shader(&self, source: String) -> Result<String> {
+        let block = self
+            .kinds
+            .iter()
+            .position(|kind| matches!(kind, ModuleKind::Block));
+        if self.layer_metadata.len() == 16 && block.is_none() {
+            return Ok(source);
+        }
+        let mut replacements = vec![(
+            "    layers: array<LayerMeta, 16>,".to_owned(),
+            format!(
+                "    layers: array<LayerMeta, {}>,",
+                self.layer_metadata.len()
+            ),
+        )];
+        let half_streams = "(stream_index == 0u || stream_index == 2u)";
+        if let (Some(block), true) = (block, source.contains(half_streams)) {
+            ensure!(
+                matches!(self.kinds[0], ModuleKind::Card)
+                    && matches!(self.kinds[2], ModuleKind::Note),
+                "GPU scan shader expects the card stream first and the note stream third"
+            );
+            replacements.push((
+                half_streams.to_owned(),
+                format!("(stream_index == 0u || stream_index == 2u || stream_index == {block}u)"),
+            ));
+        }
+        let mut source = source;
+        for (old, new) in replacements {
+            ensure!(
+                source.matches(old.as_str()).count() == 1,
+                "GPU scan shader template changed: {old:?} not found once"
+            );
+            source = source.replacen(old.as_str(), &new, 1);
+        }
+        Ok(source)
     }
 
     fn head_shader_source(&self) -> Result<String> {
@@ -631,14 +710,26 @@ impl PackedScanModel {
         ] {
             source = source.replace(placeholder, &value.to_string());
         }
-        ensure_no_placeholders(source)
+        ensure_no_placeholders(source).and_then(|source| self.stream_shader(source))
     }
 }
 
-/// Build the model-independent RWKV-7 associative recurrence shader used by
-/// both V1 processing and binary-model's typed resident-state executor. The learned
-/// layer metadata/weights remain model-specific buffers; only the recurrence
-/// scheduling machinery is shared.
+/// Group a row's visits into runs of consecutive layers of one stream.
+fn visit_runs(visits: &[(usize, usize)]) -> Vec<(usize, usize, usize)> {
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    for &(stream, layer) in visits {
+        match runs.last_mut() {
+            Some((last, first, layers)) if *last == stream && *first + *layers == layer => {
+                *layers += 1;
+            }
+            _ => runs.push((stream, layer, 1)),
+        }
+    }
+    runs
+}
+
+/// Build the model-independent RWKV-7 associative recurrence shader. The
+/// learned layer metadata/weights are model-specific buffers.
 pub(super) fn scan_module_shader_source(transform_workgroup_size: usize) -> Result<String> {
     let mut source = include_str!("gpu_process_scan.wgsl").to_owned();
     let transform_lanes_per_row = transform_workgroup_size / CHANNELS;
@@ -761,33 +852,6 @@ struct ProcessPipelines {
     arena_transfer_bind_group_layout: wgpu::BindGroupLayout,
 }
 
-/// Model-independent subset of V1's accepted associative-scan pipelines.
-///
-/// binary-model supplies its own feature projection, binary head, typed topology, and
-/// sharded authoritative state arena. Sharing this exact module core keeps the
-/// expensive RWKV-7 recurrence organized identically without coupling either
-/// model's public state or output contract to the other.
-pub(super) struct AssociativeScanPipelines {
-    pub(super) gather: wgpu::ComputePipeline,
-    pub(super) scatter: wgpu::ComputePipeline,
-    pub(super) prepare_layer: wgpu::ComputePipeline,
-    pub(super) prepare_layer_fused_rows: wgpu::ComputePipeline,
-    pub(super) build_transforms: wgpu::ComputePipeline,
-    pub(super) build_transforms_state_only: wgpu::ComputePipeline,
-    pub(super) scan_transforms: wgpu::ComputePipeline,
-    pub(super) replay_chunks: wgpu::ComputePipeline,
-    pub(super) replay_chunks_state_only: wgpu::ComputePipeline,
-    pub(super) finish_time: wgpu::ComputePipeline,
-    pub(super) finish_channel: wgpu::ComputePipeline,
-    pub(super) finish_channel_fused_rows: wgpu::ComputePipeline,
-    pub(super) module_bind_group_layout: wgpu::BindGroupLayout,
-    pub(super) dispatch_bind_group_layout: wgpu::BindGroupLayout,
-    pub(super) topology_bind_group_layout: wgpu::BindGroupLayout,
-    pub(super) transform_workgroup_size: usize,
-    pub(super) precise_decay: bool,
-    pub(super) independent_replay_heads: bool,
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 struct CpuStateSyncProfile {
     calls: u64,
@@ -864,8 +928,8 @@ pub(super) struct GpuProcessScan {
     metadata_buffer: wgpu::Buffer,
     buffers: ProcessBufferCache,
     deferred_states: DeferredProcessStates,
-    resident_states: [Option<ResidentModuleState>; 5],
-    fully_resident_states: [Option<FullyResidentModuleState>; 5],
+    resident_states: [Option<ResidentModuleState>; MAX_STREAMS],
+    fully_resident_states: [Option<FullyResidentModuleState>; MAX_STREAMS],
     transform_workgroup_size: usize,
     fused_row_batched_prepare: bool,
     fused_row_batched_channel: bool,
@@ -908,7 +972,7 @@ pub(super) struct GpuProcessScan {
 
 impl GpuProcessScan {
     pub(super) fn new(rnn: &NativeRnn) -> Result<Self> {
-        let weights = rnn.v1_weights()?;
+        let weights = rnn.v1_weights();
         let context = GpuContext::new(GpuOperation::Process)?;
         ensure!(
             context.limits.max_storage_buffers_per_shader_stage >= 19,
@@ -1055,10 +1119,12 @@ impl GpuProcessScan {
         )?;
         dict.set_item(
             "state_storage",
-            if self.state_precision == crate::state_precision::StatePrecision::Fp16 {
+            if self.state_precision != crate::state_precision::StatePrecision::Fp16 {
+                "float32"
+            } else if self.packed.kinds.len() == 5 {
                 "card-note-f16-other-f32"
             } else {
-                "float32"
+                "card-note-block-f16-other-f32"
             },
         )?;
         dict.set_item("weight_storage", "float32")?;
@@ -1332,10 +1398,7 @@ impl ProcessPipelines {
                 let fused_shader = compile_shader(
                     context,
                     "rwkv-srs fused row-batched projections",
-                    state_shader(
-                        include_str!("gpu_process_fused_projections.wgsl").to_owned(),
-                        precision,
-                    ),
+                    packed.fused_shader_source(precision)?,
                 )?;
                 let prepare = compute_pipeline(
                     context,
@@ -1588,312 +1651,6 @@ impl ProcessPipelines {
     }
 }
 
-impl AssociativeScanPipelines {
-    /// Compile the same recurrence/scan/fused-projection shaders selected by
-    /// V1, but leave feature encoding, output heads, and state transport to the
-    /// caller. Trying the adapter-qualified workgroup sizes in V1's order also
-    /// preserves its cross-vendor fallback behavior.
-    pub(super) fn new(context: &GpuContext) -> Result<Self> {
-        Self::new_for_rows(context, false, false, false, Default::default())
-    }
-
-    pub(super) fn new_variable_rows(
-        context: &GpuContext,
-        precise_decay: bool,
-        independent_replay_heads: bool,
-        precision: crate::state_precision::StatePrecision,
-    ) -> Result<Self> {
-        Self::new_for_rows(
-            context,
-            true,
-            precise_decay,
-            independent_replay_heads,
-            precision,
-        )
-    }
-
-    fn new_for_rows(
-        context: &GpuContext,
-        variable_rows: bool,
-        precise_decay: bool,
-        independent_replay_heads: bool,
-        precision: crate::state_precision::StatePrecision,
-    ) -> Result<Self> {
-        ensure!(
-            context.limits.max_storage_buffers_per_shader_stage >= 19,
-            "GPU exposes only {} storage buffers per shader stage; associative scan needs 19",
-            context.limits.max_storage_buffers_per_shader_stage
-        );
-        ensure!(
-            context.limits.max_compute_invocations_per_workgroup >= 256,
-            "GPU compute workgroups are too small for associative scan"
-        );
-        let mut failures = Vec::new();
-        for transform_workgroup_size in transform_workgroup_sizes(context)? {
-            match Self::new_with_workgroup(
-                context,
-                transform_workgroup_size,
-                variable_rows,
-                precise_decay,
-                independent_replay_heads,
-                precision,
-            ) {
-                Ok(pipelines) => return Ok(pipelines),
-                Err(error) => failures.push(format!(
-                    "{transform_workgroup_size} transform lanes: {error:#}"
-                )),
-            }
-        }
-        bail!(
-            "GPU could not compile the shared associative-scan pipelines: {}",
-            failures.join("; ")
-        )
-    }
-
-    fn new_with_workgroup(
-        context: &GpuContext,
-        transform_workgroup_size: usize,
-        variable_rows: bool,
-        precise_decay: bool,
-        independent_replay_heads: bool,
-        precision: crate::state_precision::StatePrecision,
-    ) -> Result<Self> {
-        let module_bind_group_layout =
-            context
-                .device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("rwkv-srs shared scan module resources"),
-                    entries: &(0..19)
-                        .map(|binding| wgpu::BindGroupLayoutEntry {
-                            binding,
-                            visibility: wgpu::ShaderStages::COMPUTE,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Storage {
-                                    read_only: matches!(binding, 0 | 1 | 12 | 13 | 14 | 15),
-                                },
-                                has_dynamic_offset: false,
-                                min_binding_size: None,
-                            },
-                            count: None,
-                        })
-                        .collect::<Vec<_>>(),
-                });
-        let dispatch_bind_group_layout =
-            context
-                .device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("rwkv-srs shared scan dispatch parameters"),
-                    entries: &[wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    }],
-                });
-        let module_pipeline_layout =
-            context
-                .device
-                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("rwkv-srs shared scan module pipeline layout"),
-                    bind_group_layouts: &[
-                        Some(&module_bind_group_layout),
-                        Some(&dispatch_bind_group_layout),
-                    ],
-                    immediate_size: 0,
-                });
-        let module_shader = compile_shader(
-            context,
-            "rwkv-srs shared associative scan",
-            state_shader(
-                if variable_rows {
-                    variable_rows::shader_source(
-                        transform_workgroup_size,
-                        precise_decay,
-                        independent_replay_heads,
-                    )?
-                } else {
-                    scan_module_shader_source(transform_workgroup_size)?
-                },
-                precision,
-            ),
-        )?;
-        let prepare_layer = compute_pipeline(
-            context,
-            &module_shader,
-            "prepare_layer",
-            Some(&module_pipeline_layout),
-        )?;
-        let build_transforms = compute_pipeline(
-            context,
-            &module_shader,
-            "build_chunk_transforms",
-            Some(&module_pipeline_layout),
-        )?;
-        let build_transforms_state_only = compute_pipeline(
-            context,
-            &module_shader,
-            "build_chunk_transforms_state_only",
-            Some(&module_pipeline_layout),
-        )?;
-        let scan_transforms = compute_pipeline(
-            context,
-            &module_shader,
-            "scan_chunk_transforms",
-            Some(&module_pipeline_layout),
-        )?;
-        let replay_chunks = compute_pipeline(
-            context,
-            &module_shader,
-            "replay_chunks",
-            Some(&module_pipeline_layout),
-        )?;
-        let replay_chunks_state_only = compute_pipeline(
-            context,
-            &module_shader,
-            "replay_chunks_state_only",
-            Some(&module_pipeline_layout),
-        )?;
-        let finish_time = compute_pipeline(
-            context,
-            &module_shader,
-            "finish_time_mixer",
-            Some(&module_pipeline_layout),
-        )?;
-        let finish_channel = compute_pipeline(
-            context,
-            &module_shader,
-            "finish_channel_mixer",
-            Some(&module_pipeline_layout),
-        )?;
-        let fused_shader = compile_shader(
-            context,
-            "rwkv-srs shared fused row-batched projections",
-            state_shader(
-                if variable_rows {
-                    variable_rows::fused_shader_source(precise_decay)?
-                } else {
-                    include_str!("gpu_process_fused_projections.wgsl").to_owned()
-                },
-                precision,
-            ),
-        )?;
-        let prepare_layer_fused_rows = compute_pipeline(
-            context,
-            &fused_shader,
-            "prepare_layer_fused_rows",
-            Some(&module_pipeline_layout),
-        )?;
-        let finish_channel_fused_rows = compute_pipeline(
-            context,
-            &fused_shader,
-            "finish_channel_mixer_fused_rows",
-            Some(&module_pipeline_layout),
-        )?;
-
-        let topology_bind_group_layout =
-            context
-                .device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("rwkv-srs shared scan topology resources"),
-                    entries: &[
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 0,
-                            visibility: wgpu::ShaderStages::COMPUTE,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Storage { read_only: false },
-                                has_dynamic_offset: false,
-                                min_binding_size: None,
-                            },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 1,
-                            visibility: wgpu::ShaderStages::COMPUTE,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Storage { read_only: false },
-                                has_dynamic_offset: false,
-                                min_binding_size: None,
-                            },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 2,
-                            visibility: wgpu::ShaderStages::COMPUTE,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                                has_dynamic_offset: false,
-                                min_binding_size: None,
-                            },
-                            count: None,
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 3,
-                            visibility: wgpu::ShaderStages::COMPUTE,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Uniform,
-                                has_dynamic_offset: false,
-                                min_binding_size: None,
-                            },
-                            count: None,
-                        },
-                    ],
-                });
-        let topology_pipeline_layout =
-            context
-                .device
-                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("rwkv-srs shared scan topology pipeline layout"),
-                    bind_group_layouts: &[Some(&topology_bind_group_layout)],
-                    immediate_size: 0,
-                });
-        let topology_shader = compile_shader(
-            context,
-            "rwkv-srs shared scan topology",
-            include_str!("gpu_process_topology.wgsl").to_owned(),
-        )?;
-        let gather = compute_pipeline(
-            context,
-            &topology_shader,
-            "gather",
-            Some(&topology_pipeline_layout),
-        )?;
-        let scatter = compute_pipeline(
-            context,
-            &topology_shader,
-            "scatter",
-            Some(&topology_pipeline_layout),
-        )?;
-        context
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .context("shared associative scan pipeline compilation failed")?;
-        Ok(Self {
-            gather,
-            scatter,
-            prepare_layer,
-            prepare_layer_fused_rows,
-            build_transforms,
-            build_transforms_state_only,
-            scan_transforms,
-            replay_chunks,
-            replay_chunks_state_only,
-            finish_time,
-            finish_channel,
-            finish_channel_fused_rows,
-            module_bind_group_layout,
-            dispatch_bind_group_layout,
-            topology_bind_group_layout,
-            transform_workgroup_size,
-            precise_decay,
-            independent_replay_heads,
-        })
-    }
-}
-
 fn compile_shader(
     context: &GpuContext,
     label: &'static str,
@@ -1939,34 +1696,51 @@ fn compute_pipeline(
     Ok(pipeline)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum ModuleKind {
     Card,
     Deck,
     Note,
+    /// A creation block (V3o).
+    Block,
     Preset,
     Global,
 }
 
+/// The most streams a model has (V3o's six).
+const MAX_STREAMS: usize = 6;
+
 impl ModuleKind {
+    /// Committed card and note state follows `state_precision`, and a block
+    /// stream's with them (as `visits::stream_uses_state_precision`).
     fn half_storage(self, precision: crate::state_precision::StatePrecision) -> bool {
         precision == crate::state_precision::StatePrecision::Fp16
-            && matches!(self, Self::Card | Self::Note)
+            && matches!(self, Self::Card | Self::Note | Self::Block)
     }
 
-    const ALL: [Self; 5] = [
-        Self::Card,
-        Self::Deck,
-        Self::Note,
-        Self::Preset,
-        Self::Global,
-    ];
+    /// The streams of a layout, in `rwkv_modules` order.
+    fn of_layout(kinds: &[StreamKind]) -> Vec<Self> {
+        kinds
+            .iter()
+            .map(|kind| match kind {
+                StreamKind::Card => Self::Card,
+                StreamKind::Deck => Self::Deck,
+                StreamKind::Note => Self::Note,
+                StreamKind::Block => Self::Block,
+                StreamKind::Preset => Self::Preset,
+                StreamKind::User => Self::Global,
+            })
+            .collect()
+    }
 
-    fn key(self, ids: ReviewIds) -> Option<i64> {
+    /// The row's entity key in this stream. `block` is the row's creation
+    /// block, which only a layout with a block stream supplies.
+    fn key(self, ids: ReviewIds, block: Option<i64>) -> Option<i64> {
         match self {
             Self::Card => Some(ids.0),
             Self::Deck => Some(ids.2),
             Self::Note => Some(ids.1),
+            Self::Block => Some(block.expect("block key")),
             Self::Preset => Some(ids.3),
             Self::Global => None,
         }
@@ -1977,6 +1751,7 @@ impl ModuleKind {
             Self::Card => rnn.card_states.get(&key.expect("card key")),
             Self::Deck => rnn.deck_states.get(&key.expect("deck key")),
             Self::Note => rnn.note_states.get(&key.expect("note key")),
+            Self::Block => rnn.block_states.get(&key.expect("block key")),
             Self::Preset => rnn.preset_states.get(&key.expect("preset key")),
             Self::Global => rnn.global_state.as_ref(),
         }
@@ -1987,6 +1762,8 @@ impl ModuleKind {
             Self::Card => rnn.flat_cpu_state.card_states.get(&key.expect("card key")),
             Self::Deck => rnn.flat_cpu_state.deck_states.get(&key.expect("deck key")),
             Self::Note => rnn.flat_cpu_state.note_states.get(&key.expect("note key")),
+            // Block memories have no flat CPU form.
+            Self::Block => None,
             Self::Preset => rnn
                 .flat_cpu_state
                 .preset_states
@@ -2000,6 +1777,7 @@ impl ModuleKind {
             Self::Card => 3,
             Self::Deck => 4,
             Self::Note => 2,
+            Self::Block => 2,
             Self::Preset => 3,
             Self::Global => 4,
         }
@@ -2327,6 +2105,7 @@ struct DeferredProcessStates {
     card: HashMap<i64, Box<[f32]>>,
     deck: HashMap<i64, Box<[f32]>>,
     note: HashMap<i64, Box<[f32]>>,
+    block: HashMap<i64, Box<[f32]>>,
     preset: HashMap<i64, Box<[f32]>>,
     global: Option<Box<[f32]>>,
 }
@@ -2336,6 +2115,7 @@ impl DeferredProcessStates {
         self.card.is_empty()
             && self.deck.is_empty()
             && self.note.is_empty()
+            && self.block.is_empty()
             && self.preset.is_empty()
             && self.global.is_none()
     }
@@ -2344,6 +2124,7 @@ impl DeferredProcessStates {
         self.card.len()
             + self.deck.len()
             + self.note.len()
+            + self.block.len()
             + self.preset.len()
             + usize::from(self.global.is_some())
     }
@@ -2353,6 +2134,7 @@ impl DeferredProcessStates {
             ModuleKind::Card => self.card.get(&key.expect("card key")).map(AsRef::as_ref),
             ModuleKind::Deck => self.deck.get(&key.expect("deck key")).map(AsRef::as_ref),
             ModuleKind::Note => self.note.get(&key.expect("note key")).map(AsRef::as_ref),
+            ModuleKind::Block => self.block.get(&key.expect("block key")).map(AsRef::as_ref),
             ModuleKind::Preset => self
                 .preset
                 .get(&key.expect("preset key"))
@@ -2381,6 +2163,11 @@ impl DeferredProcessStates {
                 rnn.note_states.remove(&key);
                 rnn.flat_cpu_state.note_states.remove(&key);
                 self.note.insert(key, values);
+            }
+            ModuleKind::Block => {
+                let key = key.expect("block key");
+                rnn.block_states.remove(&key);
+                self.block.insert(key, values);
             }
             ModuleKind::Preset => {
                 let key = key.expect("preset key");
@@ -2416,6 +2203,11 @@ impl DeferredProcessStates {
                 rnn.note_states.remove(&key);
                 rnn.flat_cpu_state.note_states.remove(&key);
             }
+            ModuleKind::Block => {
+                let key = key.expect("block key");
+                self.block.remove(&key);
+                rnn.block_states.remove(&key);
+            }
             ModuleKind::Preset => {
                 let key = key.expect("preset key");
                 self.preset.remove(&key);
@@ -2447,6 +2239,12 @@ impl DeferredProcessStates {
             rnn.note_states.insert(
                 key,
                 module_state_from_values(&values, ModuleKind::Note.layers())?,
+            );
+        }
+        for (key, values) in self.block.drain() {
+            rnn.block_states.insert(
+                key,
+                module_state_from_values(&values, ModuleKind::Block.layers())?,
             );
         }
         for (key, values) in self.preset.drain() {
@@ -2491,6 +2289,7 @@ impl ModulePlan {
         rnn: &NativeRnn,
         deferred_states: &DeferredProcessStates,
         ids: &[ReviewIds],
+        blocks: Option<&[i64]>,
         kind: ModuleKind,
         layers: usize,
         chunk_reviews: usize,
@@ -2505,7 +2304,7 @@ impl ModulePlan {
         let mut stream_indices = HashMap::<Option<i64>, usize>::new();
         let mut streams = Vec::<EntityStream>::new();
         for (row, ids) in ids.iter().copied().enumerate() {
-            let key = kind.key(ids);
+            let key = kind.key(ids, blocks.map(|blocks| blocks[row]));
             let stream = *stream_indices.entry(key).or_insert_with(|| {
                 let index = streams.len();
                 streams.push(EntityStream {
@@ -2785,6 +2584,9 @@ struct ModuleResources {
     final_chunk_metadata: wgpu::Buffer,
     permutation: wgpu::Buffer,
     arena: Option<ArenaModuleResources>,
+    /// The stream's own value residual rows, when other streams' layers run
+    /// between its layers. Otherwise the streams share one buffer.
+    v0: Option<wgpu::Buffer>,
 }
 
 struct ArenaShardResources {
@@ -2926,6 +2728,7 @@ struct ModuleBufferCache {
     transform_metadata: ReusableBuffer,
     final_chunk_metadata: ReusableBuffer,
     permutation: ReusableBuffer,
+    v0: ReusableBuffer,
 }
 
 impl ModuleBufferCache {
@@ -2960,6 +2763,7 @@ impl ModuleBufferCache {
             transform_metadata: ReusableBuffer::new("rwkv-srs cached transform metadata", upload),
             final_chunk_metadata: ReusableBuffer::new("rwkv-srs cached replay metadata", upload),
             permutation: ReusableBuffer::new("rwkv-srs cached permutation", upload),
+            v0: ReusableBuffer::new("rwkv-srs cached stream v0", wgpu::BufferUsages::STORAGE),
         }
     }
 
@@ -2969,7 +2773,15 @@ impl ModuleBufferCache {
         plan: &ModulePlan,
         resident_enabled: bool,
         arena_buffers: Option<&[wgpu::Buffer]>,
+        own_v0_bytes: Option<usize>,
     ) -> Result<ModuleResources> {
+        let v0 = match own_v0_bytes {
+            Some(bytes) => {
+                self.v0.ensure(context, bytes)?;
+                Some(self.v0.cloned())
+            }
+            None => None,
+        };
         let full_state_bytes = plan.state_elements() * size_of::<f32>();
         let arena_enabled = arena_buffers.is_some();
         ensure!(
@@ -3072,6 +2884,7 @@ impl ModuleBufferCache {
             final_chunk_metadata: self.final_chunk_metadata.cloned(),
             permutation: self.permutation.cloned(),
             arena,
+            v0,
         })
     }
 
@@ -3109,6 +2922,7 @@ impl ModuleBufferCache {
             + self.transform_metadata.allocated_bytes()
             + self.final_chunk_metadata.allocated_bytes()
             + self.permutation.allocated_bytes()
+            + self.v0.allocated_bytes()
     }
 
     fn clear_transient_preserving_resident(&mut self) {
@@ -3125,6 +2939,7 @@ impl ModuleBufferCache {
         self.transform_metadata.clear();
         self.final_chunk_metadata.clear();
         self.permutation.clear();
+        self.v0.clear();
         for slot in 0..self.next_states.len() {
             if self.resident_slot != Some(slot) {
                 self.next_states[slot].clear();
@@ -3151,7 +2966,7 @@ struct ProcessBufferCache {
     probabilities: ReusableBuffer,
     ahead_logits: ReusableBuffer,
     curve_weights: ReusableBuffer,
-    modules: [ModuleBufferCache; 5],
+    modules: [ModuleBufferCache; MAX_STREAMS],
     readbacks: [ReusableBuffer; 2],
 }
 
@@ -3347,12 +3162,23 @@ impl GpuProcessScan {
         &mut self,
         rnn: &mut NativeRnn,
         ids: Vec<ReviewIds>,
+        blocks: Option<Vec<i64>>,
         features: Vec<f32>,
         mode: GpuProcessScanMode,
         defer_cpu_state: bool,
         fully_resident_enabled: bool,
     ) -> Result<GpuScanProcessOutput> {
         let total_start = Instant::now();
+        ensure!(
+            blocks.as_ref().map(Vec::len)
+                == self
+                    .packed
+                    .kinds
+                    .iter()
+                    .any(|kind| matches!(kind, ModuleKind::Block))
+                    .then_some(ids.len()),
+            "GPU scan rows carry a creation block exactly when the model has a block stream"
+        );
         if self.state_precision == crate::state_precision::StatePrecision::Fp16 {
             ensure!(
                 fully_resident_enabled && defer_cpu_state,
@@ -3389,7 +3215,7 @@ impl GpuProcessScan {
         );
         let chunk_reviews = scan_chunk_reviews()?;
         if fully_resident_enabled {
-            for (module_index, kind) in ModuleKind::ALL.into_iter().enumerate() {
+            for (module_index, kind) in self.packed.kinds.iter().copied().enumerate() {
                 if self.fully_resident_states[module_index].is_none() {
                     self.fully_resident_states[module_index] = Some(FullyResidentModuleState::new(
                         &self.context,
@@ -3399,16 +3225,21 @@ impl GpuProcessScan {
                 }
             }
         }
-        let mut plans = Vec::with_capacity(5);
-        let layer_counts: [usize; 5] = {
-            let weights = rnn.v1_weights()?;
-            std::array::from_fn(|module_index| weights.rwkv_modules[module_index].blocks.len())
+        let mut plans = Vec::with_capacity(self.packed.kinds.len());
+        let layer_counts: Vec<usize> = {
+            let weights = rnn.v1_weights();
+            weights
+                .rwkv_modules
+                .iter()
+                .map(|module| module.blocks.len())
+                .collect()
         };
-        for (module_index, kind) in ModuleKind::ALL.into_iter().enumerate() {
+        for (module_index, kind) in self.packed.kinds.iter().copied().enumerate() {
             plans.push(ModulePlan::build(
                 rnn,
                 &self.deferred_states,
                 &ids,
+                blocks.as_deref(),
                 kind,
                 layer_counts[module_index],
                 chunk_reviews,
@@ -3450,6 +3281,7 @@ impl GpuProcessScan {
             return self.process(
                 rnn,
                 ids,
+                blocks,
                 features,
                 mode,
                 defer_cpu_state,
@@ -3493,6 +3325,9 @@ impl GpuProcessScan {
                 probability_bytes,
                 curve_bytes,
             )?;
+        // A stream's value residual is read by its later layers. When other
+        // streams' layers run in between, each stream keeps its own rows.
+        let own_v0_bytes = self.packed.interleaved().then_some(row_bytes);
         let mut arena_buffers = vec![None; plans.len()];
         if fully_resident_enabled {
             for (module_index, plan) in plans.iter().enumerate() {
@@ -3519,6 +3354,7 @@ impl GpuProcessScan {
                     plan,
                     resident_enabled,
                     arena_buffers.as_deref(),
+                    own_v0_bytes,
                 )
             })
             .collect::<Result<Vec<_>>>()?;
@@ -3574,7 +3410,15 @@ impl GpuProcessScan {
             + plans
                 .iter()
                 .zip(&module_resources)
-                .map(|(plan, resources)| {
+                .enumerate()
+                .map(|(module_index, (plan, resources))| {
+                    // Each run of a stream's layers has its own gather and scatter.
+                    let stream_runs = self
+                        .packed
+                        .runs
+                        .iter()
+                        .filter(|run| run.0 == module_index)
+                        .count();
                     let mut scan_levels = 0usize;
                     let mut scan_offset = 1usize;
                     while scan_offset < plan.max_transform_run {
@@ -3598,7 +3442,7 @@ impl GpuProcessScan {
                                     .filter(|shard| shard.gather_count > 0)
                                     .count()
                         });
-                    2 + state_passes + plan.layers * (4 + transform_passes)
+                    2 * stream_runs + state_passes + plan.layers * (4 + transform_passes)
                 })
                 .sum::<usize>();
         let mut timestamp_profile = GpuTimestampProfile::new(&self.context, timestamp_segments)?;
@@ -3623,13 +3467,16 @@ impl GpuProcessScan {
         let use_fused_row_batched_channel =
             self.fused_row_batched_channel && rows >= FUSED_ROW_BATCHED_MIN_ROWS;
 
-        for (module_index, ((plan, resources), layer_offset)) in plans
-            .iter()
-            .zip(&module_resources)
-            .zip(&self.packed.module_layer_offsets)
-            .enumerate()
-        {
-            if let Some(resident_state) = resources.resident_state.as_ref() {
+        // One pass per run of consecutive layers of a stream, in the order of
+        // visits: with stacked streams, each stream's whole stack in turn.
+        let mut gathered = [false; MAX_STREAMS];
+        for &(module_index, first_layer, run_layers) in &self.packed.runs {
+            let plan = &plans[module_index];
+            let resources = &module_resources[module_index];
+            let layer_offset = &self.packed.module_layer_offsets[module_index];
+            // A stream's stored state is gathered before its first layer.
+            let first_run = !std::mem::replace(&mut gathered[module_index], true);
+            if let Some(resident_state) = resources.resident_state.as_ref().filter(|_| first_run) {
                 let state_transfer_params = uniform_buffer(
                     &self.context,
                     "rwkv-srs resident state transfer parameters",
@@ -3677,7 +3524,7 @@ impl GpuProcessScan {
                     );
                 }
             }
-            if let Some(arena) = resources.arena.as_ref() {
+            if let Some(arena) = resources.arena.as_ref().filter(|_| first_run) {
                 let state_stride = plan.layers * STATE_LAYER_ELEMENTS;
                 if arena.host_transfer_count > 0 {
                     let params = uniform_buffer(
@@ -3787,7 +3634,7 @@ impl GpuProcessScan {
                             binding(1, &self.metadata_buffer),
                             binding(2, &shared.sequence_x),
                             binding(3, &shared.time_residual_x),
-                            binding(4, &shared.v0),
+                            binding(4, resources.v0.as_ref().unwrap_or(&shared.v0)),
                             binding(5, &shared.r),
                             binding(6, &shared.k),
                             binding(7, &shared.v),
@@ -3805,7 +3652,7 @@ impl GpuProcessScan {
                         ],
                     });
 
-            for local_layer in 0..plan.layers {
+            for local_layer in first_layer..first_layer + run_layers {
                 let base_params = DispatchParams {
                     row_count: rows as u32,
                     layer_index: (*layer_offset + local_layer) as u32,
@@ -4321,7 +4168,7 @@ impl GpuProcessScan {
             let Some(arena) = arena.as_ref() else {
                 continue;
             };
-            let kind = ModuleKind::ALL[module_index];
+            let kind = self.packed.kinds[module_index];
             let layers = kind.layers();
             let entity_bytes = arena
                 .state_stride
@@ -4364,13 +4211,13 @@ impl GpuProcessScan {
         let use_shared_cpu_state_views = shared_cpu_state_views_enabled();
         let use_flat_cpu_state = self.flat_cpu_state
             || self.state_precision == crate::state_precision::StatePrecision::Fp16;
-        let mut pending_flat_state = FlatNativeRnnState::default();
+        let mut pending_flat_state = PendingCpuState::default();
         for module_index in 0..self.resident_states.len() {
             let Some(resident) = self.resident_states[module_index].as_ref() else {
                 continue;
             };
             let keys = resident.keys.clone();
-            let kind = ModuleKind::ALL[module_index];
+            let kind = self.packed.kinds[module_index];
             let state_bytes = keys.len() * kind.layers() * STATE_LAYER_ELEMENTS * size_of::<f32>();
             self.buffers.readbacks[0].ensure(&self.context, state_bytes)?;
             let readback = self.buffers.readbacks[0].cloned();
@@ -4828,8 +4675,23 @@ fn apply_final_states(rnn: &mut NativeRnn, plan: &ModulePlan, values: &[f32]) ->
     apply_states_for_keys(rnn, plan.kind, plan.layers, &plan.keys, values)
 }
 
+/// States read back in the arena layout and not yet published to the CPU
+/// maps. Block memories have no flat CPU form, so they wait as canonical
+/// states and are published with the rest.
+#[derive(Default)]
+struct PendingCpuState {
+    flat: FlatNativeRnnState,
+    blocks: BTreeMap<i64, NativeRnnModuleState>,
+}
+
+impl PendingCpuState {
+    fn is_empty(&self) -> bool {
+        self.flat.is_empty() && self.blocks.is_empty()
+    }
+}
+
 fn append_flat_states_for_keys(
-    pending: &mut FlatNativeRnnState,
+    pending: &mut PendingCpuState,
     kind: ModuleKind,
     layers: usize,
     keys: &[Option<i64>],
@@ -4847,14 +4709,24 @@ fn append_flat_states_for_keys(
     );
     for (entity, key) in keys.iter().copied().enumerate() {
         let state = FlatNativeRnnModuleState::from_storage(values.clone(), entity, layers)?;
+        if matches!(kind, ModuleKind::Block) {
+            ensure!(
+                pending
+                    .blocks
+                    .insert(key.expect("block key"), state.materialize()?)
+                    .is_none(),
+                "CPU block state key was synchronized twice"
+            );
+            continue;
+        }
+        let flat = &mut pending.flat;
         let previous = match kind {
-            ModuleKind::Card => pending.card_states.insert(key.expect("card key"), state),
-            ModuleKind::Deck => pending.deck_states.insert(key.expect("deck key"), state),
-            ModuleKind::Note => pending.note_states.insert(key.expect("note key"), state),
-            ModuleKind::Preset => pending
-                .preset_states
-                .insert(key.expect("preset key"), state),
-            ModuleKind::Global => pending.global_state.replace(state),
+            ModuleKind::Card => flat.card_states.insert(key.expect("card key"), state),
+            ModuleKind::Deck => flat.deck_states.insert(key.expect("deck key"), state),
+            ModuleKind::Note => flat.note_states.insert(key.expect("note key"), state),
+            ModuleKind::Block => unreachable!("block states are published as canonical states"),
+            ModuleKind::Preset => flat.preset_states.insert(key.expect("preset key"), state),
+            ModuleKind::Global => flat.global_state.replace(state),
         };
         ensure!(
             previous.is_none(),
@@ -4981,7 +4853,7 @@ fn await_state_readback(
 
 fn materialize_flat_state_readback(
     pending: &PendingStateReadback,
-    pending_flat_state: &mut FlatNativeRnnState,
+    pending_flat_state: &mut PendingCpuState,
     profile: &mut CpuStateSyncProfile,
 ) -> Result<()> {
     let mapped = match pending
@@ -5036,7 +4908,7 @@ fn synchronize_flat_state_chunks_pipelined(
     context: &GpuContext,
     readbacks: &mut [ReusableBuffer; 2],
     chunks: Vec<FullyResidentSyncChunk>,
-    pending_flat_state: &mut FlatNativeRnnState,
+    pending_flat_state: &mut PendingCpuState,
     profile: &mut CpuStateSyncProfile,
 ) -> Result<()> {
     let mut chunks = chunks.into_iter();
@@ -5086,7 +4958,12 @@ fn synchronize_flat_state_chunks_pipelined(
     Ok(())
 }
 
-fn commit_flat_cpu_state(rnn: &mut NativeRnn, pending: FlatNativeRnnState) {
+fn commit_flat_cpu_state(rnn: &mut NativeRnn, pending: PendingCpuState) {
+    let PendingCpuState {
+        flat: pending,
+        blocks,
+    } = pending;
+    rnn.block_states.extend(blocks);
     for (identity, state) in pending.card_states {
         rnn.card_states.remove(&identity);
         rnn.flat_cpu_state.card_states.insert(identity, state);
@@ -5167,6 +5044,9 @@ fn insert_module_state(
             let key = key.expect("note key");
             rnn.flat_cpu_state.note_states.remove(&key);
             rnn.note_states.insert(key, state);
+        }
+        ModuleKind::Block => {
+            rnn.block_states.insert(key.expect("block key"), state);
         }
         ModuleKind::Preset => {
             let key = key.expect("preset key");
@@ -5550,11 +5430,14 @@ fn max_safe_process_prefix(
     chunk_reviews: usize,
     mode: GpuProcessScanMode,
 ) -> usize {
-    max_safe_process_prefix_with_stride(ids, limits, chunk_reviews, mode, FEATURE_DIM)
+    max_safe_process_prefix_with_stride(ids, None, limits, chunk_reviews, mode, FEATURE_DIM)
 }
 
+/// `blocks` holds each row's creation block when the model has a block
+/// stream; its memories then count like the other keyed streams'.
 fn max_safe_process_prefix_with_stride(
     ids: &[ReviewIds],
+    blocks: Option<&[i64]>,
     limits: ProcessResourceLimits,
     chunk_reviews: usize,
     mode: GpuProcessScanMode,
@@ -5577,10 +5460,12 @@ fn max_safe_process_prefix_with_stride(
         max_reviews = max_reviews.min(limits.max_storage_buffer_bytes / bytes_per_review);
     }
 
-    let mut identities: [HashSet<i64>; 4] = std::array::from_fn(|_| HashSet::new());
-    let mut stream_reviews: [HashMap<i64, usize>; 4] = std::array::from_fn(|_| HashMap::new());
-    let mut module_transforms = [0usize; 4];
-    let module_layers = [3usize, 4, 2, 3];
+    // Card, deck, note and preset, then the block stream when there is one.
+    let keyed_streams = if blocks.is_some() { 5 } else { 4 };
+    let mut identities: [HashSet<i64>; 5] = std::array::from_fn(|_| HashSet::new());
+    let mut stream_reviews: [HashMap<i64, usize>; 5] = std::array::from_fn(|_| HashMap::new());
+    let mut module_transforms = [0usize; 5];
+    let module_layers = [3usize, 4, 2, 3, 2];
     let mut combined_state_bytes = 4 * state_layer_bytes;
     let output_bytes_per_review = match mode {
         GpuProcessScanMode::Curves => MAX_OUTPUT_READBACK_BYTES_PER_REVIEW,
@@ -5588,10 +5473,16 @@ fn max_safe_process_prefix_with_stride(
         GpuProcessScanMode::StateOnly => 0,
     };
     for (index, ids) in ids.iter().copied().take(max_reviews).enumerate() {
-        let keys = [ids.0, ids.2, ids.1, ids.3];
+        let keys = [
+            ids.0,
+            ids.2,
+            ids.1,
+            ids.3,
+            blocks.map_or(0, |blocks| blocks[index]),
+        ];
         let mut new_state_bytes = 0usize;
         let mut next_module_transforms = module_transforms;
-        for module in 0..identities.len() {
+        for module in 0..keyed_streams {
             let previous_reviews = stream_reviews[module]
                 .get(&keys[module])
                 .copied()
@@ -5639,7 +5530,7 @@ fn max_safe_process_prefix_with_stride(
         if global_transforms > max_transforms {
             return index;
         }
-        for module in 0..identities.len() {
+        for module in 0..keyed_streams {
             identities[module].insert(keys[module]);
             *stream_reviews[module].entry(keys[module]).or_default() += 1;
         }
@@ -5793,6 +5684,7 @@ impl NativeRnn {
                     processor
                         .fully_resident_states
                         .iter()
+                        .take(processor.packed.kinds.len())
                         .map(|state| state.as_ref().map_or(0, FullyResidentModuleState::len))
                         .collect::<Vec<_>>(),
                 )?;
@@ -6012,6 +5904,7 @@ fn process_review_inputs_gpu_scan_with_state_impl(
                 match processor.process(
                     rnn,
                     ids,
+                    None,
                     features,
                     mode,
                     defer_cpu_state,
@@ -6298,11 +6191,7 @@ fn test(@builtin(global_invocation_id) id: vec3<u32>) {{
         );
         assert_eq!(totals.pass_counts[GpuTimestampStage::Replay as usize], 1);
         assert_eq!(totals.scan_summary().split_whitespace().count(), 13);
-        assert!(!totals.scan_summary().contains("resident_publication"));
-        let mut cumulative = totals.clone();
-        cumulative.add(&totals);
-        assert_eq!(cumulative.nanoseconds.iter().sum::<f64>(), 24.0);
-        assert_eq!(cumulative.pass_counts.iter().sum::<u64>(), 6);
+        assert!(!totals.scan_summary().contains("state_validation"));
     }
 
     #[test]
@@ -6324,11 +6213,6 @@ fn test(@builtin(global_invocation_id) id: vec3<u32>) {{
                 .unwrap()
                 .nanoseconds[GpuTimestampStage::Replay as usize],
             9.0
-        );
-        assert!(
-            GpuTimestampProfile::pass_writes(&mut None, GpuTimestampStage::Replay)
-                .unwrap()
-                .is_none()
         );
     }
     use crate::state::MaybeId;
@@ -6374,6 +6258,169 @@ fn test(@builtin(global_invocation_id) id: vec3<u32>) {{
             }
         }
         Ok(())
+    }
+
+    fn packed_fixture(relative: &str) -> PackedScanModel {
+        let model_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("crate lives under rust/rwkv-srs-cpu")
+            .join("tests/fixtures/models")
+            .join(relative);
+        let rnn = NativeRnn::from_checkpoint(model_path).unwrap();
+        PackedScanModel::from_weights(rnn.v1_weights()).unwrap()
+    }
+
+    const STATE_PRECISIONS: [crate::state_precision::StatePrecision; 2] = [
+        crate::state_precision::StatePrecision::Fp32,
+        crate::state_precision::StatePrecision::Fp16,
+    ];
+
+    #[test]
+    fn five_stream_models_keep_their_dispatch_order_and_shader_text() {
+        for model in [
+            "RWKV_trained_on_101_4999.safetensors",
+            "rwkv-p-v2o/model/v2o-w1-9000.safetensors",
+        ] {
+            let packed = packed_fixture(model);
+            // One run per stream, each stream's whole stack: the sequence the
+            // executor has always dispatched.
+            assert_eq!(
+                packed.runs,
+                vec![(0, 0, 3), (1, 0, 4), (2, 0, 2), (3, 0, 3), (4, 0, 4)]
+            );
+            assert!(!packed.interleaved());
+            assert_eq!(packed.memory_update, MemoryUpdate::Rwkv7);
+            assert_eq!(packed.kinds.len(), 5);
+            assert_eq!(packed.module_layer_offsets, vec![0, 3, 7, 9, 12]);
+            for precision in STATE_PRECISIONS {
+                for lanes in [128usize, 256] {
+                    assert_eq!(
+                        packed.module_shader_source(lanes, precision).unwrap(),
+                        state_shader(scan_module_shader_source(lanes).unwrap(), precision),
+                    );
+                }
+                assert_eq!(
+                    packed.fused_shader_source(precision).unwrap(),
+                    state_shader(
+                        include_str!("gpu_process_fused_projections.wgsl").to_owned(),
+                        precision
+                    ),
+                );
+            }
+            assert!(packed
+                .head_shader_source()
+                .unwrap()
+                .contains("    layers: array<LayerMeta, 16>,"));
+        }
+    }
+
+    #[test]
+    fn six_stream_model_runs_its_visits_and_stores_block_state_like_card_state() {
+        let packed = packed_fixture("rwkv-p-v3o/model/v3o-acd-sym-w1-9900.safetensors");
+        let rounds: [&[usize]; 4] = [
+            &[0, 1, 2, 3, 4, 5],
+            &[0, 1, 2, 3, 4, 5],
+            &[0, 1, 4, 5],
+            &[1, 5],
+        ];
+        let runs: Vec<(usize, usize, usize)> = rounds
+            .iter()
+            .enumerate()
+            .flat_map(|(layer, streams)| streams.iter().map(move |&stream| (stream, layer, 1)))
+            .collect();
+        assert_eq!(packed.runs, runs);
+        assert!(packed.interleaved());
+        assert_eq!(packed.memory_update, MemoryUpdate::SymmetricErase);
+        assert!(matches!(packed.kinds[3], ModuleKind::Block));
+        assert_eq!(
+            packed
+                .kinds
+                .iter()
+                .map(|kind| (
+                    kind.layers(),
+                    kind.half_storage(crate::state_precision::StatePrecision::Fp16),
+                    kind.half_storage(crate::state_precision::StatePrecision::Fp32),
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (3, true, false),
+                (4, false, false),
+                (2, true, false),
+                (2, true, false),
+                (3, false, false),
+                (4, false, false)
+            ]
+        );
+        // The layer table stays stacked: a visit names its layer by the
+        // stream's offset.
+        assert_eq!(packed.module_layer_offsets, vec![0, 3, 7, 9, 11, 14]);
+        assert_eq!(packed.layer_metadata.len(), 18);
+
+        let validate = |source: &str| {
+            let module = wgpu::naga::front::wgsl::parse_str(source).unwrap();
+            wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                wgpu::naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap();
+        };
+        let half_streams = "(stream_index == 0u || stream_index == 2u || stream_index == 3u)";
+        for precision in STATE_PRECISIONS {
+            for lanes in [128usize, 256] {
+                let module = packed.module_shader_source(lanes, precision).unwrap();
+                assert!(module.contains("    layers: array<LayerMeta, 18>,"));
+                assert_eq!(module.matches(half_streams).count(), 1);
+                // The symmetric erase replaced RWKV-7's key step.
+                assert_eq!(module.matches("let erase_root = sqrt(").count(), 1);
+                assert!(!module.contains("let a = tmp1[A_OFFSET + channel];"));
+                validate(&module);
+            }
+            let fused = packed.fused_shader_source(precision).unwrap();
+            assert!(fused.contains("    layers: array<LayerMeta, 18>,"));
+            assert_eq!(fused.matches(half_streams).count(), 1);
+            assert_eq!(fused.matches("let erase_root = sqrt(").count(), 1);
+            assert!(!fused.contains("deformed * w_rows[row_index]"));
+            validate(&fused);
+        }
+        let heads = packed.head_shader_source().unwrap();
+        assert!(heads.contains("    layers: array<LayerMeta, 18>,"));
+        validate(&heads);
+    }
+
+    #[test]
+    fn process_prefix_counts_block_states() {
+        // Two block states (two layers each) fit; a third does not.
+        let two_block_states = 2 * 2 * STATE_LAYER_ELEMENTS * size_of::<f32>();
+        let limits = ProcessResourceLimits {
+            max_storage_buffer_bytes: two_block_states,
+            max_buffer_bytes: usize::MAX,
+            max_workgroups: usize::MAX,
+        };
+        let ids = vec![(1, 101, 7, 8); 3];
+        let prefix = |blocks: &[i64]| {
+            max_safe_process_prefix_with_stride(
+                &ids,
+                Some(blocks),
+                limits,
+                DEFAULT_CHUNK_REVIEWS,
+                GpuProcessScanMode::Curves,
+                FEATURE_DIM,
+            )
+        };
+        assert_eq!(prefix(&[1, 2, 3]), 2);
+        assert_eq!(prefix(&[1, 1, 1]), 3);
+        // Without a block stream the same rows are not limited by it.
+        assert_eq!(
+            max_safe_process_prefix(
+                &ids,
+                limits,
+                DEFAULT_CHUNK_REVIEWS,
+                GpuProcessScanMode::Curves
+            ),
+            3
+        );
     }
 
     #[test]
@@ -6664,7 +6711,8 @@ fn test(@builtin(global_invocation_id) id: vec3<u32>) {{
     }
 }
 
-/// GPU processing of rows a front end has already encoded (V2o). Per review,
+/// GPU processing of rows a front end has already encoded (V2o and V3o, whose
+/// rows also carry their creation block in `blocks`). Per review,
 /// `features` holds the query row then the answer row (`predict`), or the
 /// answer row alone (state only), each of the model's packed input width.
 /// As in V1, successful chunks are committed as they complete: `committed`
@@ -6674,6 +6722,7 @@ fn test(@builtin(global_invocation_id) id: vec3<u32>) {{
 pub(super) fn process_feature_rows_gpu_scan(
     rnn: &mut NativeRnn,
     ids: &[ReviewIds],
+    blocks: Option<&[i64]>,
     features: &[f32],
     predict: bool,
     defer_cpu_state: bool,
@@ -6684,6 +6733,11 @@ pub(super) fn process_feature_rows_gpu_scan(
     *committed = 0;
     if ids.is_empty() {
         return Ok(());
+    }
+    if blocks.is_some_and(|blocks| blocks.len() != ids.len()) {
+        return Err(py_value_error(
+            "GPU rows and their creation blocks do not match",
+        ));
     }
     let mode = if predict {
         GpuProcessScanMode::Predictions
@@ -6725,6 +6779,7 @@ pub(super) fn process_feature_rows_gpu_scan(
             let remaining = &ids[offset..];
             let safe_prefix = max_safe_process_prefix_with_stride(
                 remaining,
+                blocks.map(|blocks| &blocks[offset..]),
                 resource_limits,
                 chunk_reviews,
                 mode,
@@ -6745,6 +6800,7 @@ pub(super) fn process_feature_rows_gpu_scan(
                 match processor.process(
                     rnn,
                     ids[offset..end].to_vec(),
+                    blocks.map(|blocks| blocks[offset..end].to_vec()),
                     features[offset * row_values..end * row_values].to_vec(),
                     mode,
                     defer_cpu_state,

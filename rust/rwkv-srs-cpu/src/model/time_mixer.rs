@@ -2255,6 +2255,7 @@ pub(super) fn time_mixer_forward_profiled_options_with_rows(
                     state_b1hkk.packed_tensor()?,
                     heads,
                     head_size,
+                    weights.memory_update,
                     Some(&mut profile.time_mixer.single_timestep),
                 )?
             } else {
@@ -2269,6 +2270,7 @@ pub(super) fn time_mixer_forward_profiled_options_with_rows(
                     state_b1hkk.packed_tensor()?,
                     heads,
                     head_size,
+                    weights.memory_update,
                     None,
                 )?
             };
@@ -2286,6 +2288,7 @@ pub(super) fn time_mixer_forward_profiled_options_with_rows(
                     state_b1hkk.packed_tensor()?,
                     heads,
                     head_size,
+                    weights.memory_update,
                     Some(&mut profile.time_mixer.single_timestep),
                 )?
             } else {
@@ -2300,6 +2303,7 @@ pub(super) fn time_mixer_forward_profiled_options_with_rows(
                     state_b1hkk.packed_tensor()?,
                     heads,
                     head_size,
+                    weights.memory_update,
                     None,
                 )?
             };
@@ -2339,6 +2343,7 @@ pub(super) fn time_mixer_forward_profiled_options_with_rows(
                     &a_bhk,
                     &k_deformed_bhk,
                     &state_bhkk,
+                    weights.memory_update,
                     Some(&mut profile.time_mixer.single_timestep),
                 )?
             } else {
@@ -2350,6 +2355,7 @@ pub(super) fn time_mixer_forward_profiled_options_with_rows(
                     &a_bhk,
                     &k_deformed_bhk,
                     &state_bhkk,
+                    weights.memory_update,
                     None,
                 )?
             };
@@ -2368,6 +2374,7 @@ pub(super) fn time_mixer_forward_profiled_options_with_rows(
                     &a_bhk,
                     &k_deformed_bhk,
                     source,
+                    weights.memory_update,
                     Some(&mut profile.time_mixer.single_timestep),
                 )?
             } else {
@@ -2379,6 +2386,7 @@ pub(super) fn time_mixer_forward_profiled_options_with_rows(
                     &a_bhk,
                     &k_deformed_bhk,
                     source,
+                    weights.memory_update,
                     None,
                 )?
             };
@@ -2651,6 +2659,7 @@ pub(super) fn time_mixer_forward_flat_state_profiled_options(
             return_state,
             false,
             in_bc.device(),
+            weights.memory_update,
             Some(&mut profile.time_mixer.single_timestep),
         )?
     } else {
@@ -2670,6 +2679,7 @@ pub(super) fn time_mixer_forward_flat_state_profiled_options(
             return_state,
             false,
             in_bc.device(),
+            weights.memory_update,
             None,
         )?
     };
@@ -2936,6 +2946,7 @@ pub(super) fn time_mixer_forward_flat_state_values_raw_output_profiled_options(
             return_state,
             false,
             in_bc.device(),
+            weights.memory_update,
             Some(&mut profile.time_mixer.single_timestep),
         )?
     } else {
@@ -2955,6 +2966,7 @@ pub(super) fn time_mixer_forward_flat_state_values_raw_output_profiled_options(
             return_state,
             false,
             in_bc.device(),
+            weights.memory_update,
             None,
         )?
     };
@@ -3195,6 +3207,7 @@ pub(super) fn time_mixer_forward_flat_state_input_values_raw_output_profiled_opt
             return_state,
             false,
             device,
+            weights.memory_update,
             Some(&mut profile.time_mixer.single_timestep),
         )?
     } else {
@@ -3214,6 +3227,7 @@ pub(super) fn time_mixer_forward_flat_state_input_values_raw_output_profiled_opt
             return_state,
             false,
             device,
+            weights.memory_update,
             None,
         )?
     };
@@ -5029,6 +5043,7 @@ pub(super) fn time_mixer_middle_output_scratch_native(
         head_size,
         return_state,
         materialize_out_tensor,
+        weights.memory_update,
         profile,
     )?;
     Ok(Some(TimeMixerMiddleOutputScratch { middle, dot_kernel }))
@@ -5094,6 +5109,7 @@ pub(super) fn time_mixer_middle_output_scratch_native_from_lora_values(
         head_size,
         return_state,
         materialize_out_tensor,
+        weights.memory_update,
         profile,
     )?;
     Ok(Some(TimeMixerMiddleOutputScratch { middle, dot_kernel }))
@@ -5161,6 +5177,7 @@ pub(super) fn time_mixer_middle_output_scratch_native_from_lora_and_v_values(
         head_size,
         return_state,
         materialize_out_tensor,
+        weights.memory_update,
         profile,
     )?;
     Ok(Some(TimeMixerMiddleOutputScratch { middle, dot_kernel }))
@@ -5229,6 +5246,7 @@ pub(super) fn time_mixer_middle_output_scratch_native_from_projection_and_lora_v
         head_size,
         return_state,
         materialize_out_tensor,
+        weights.memory_update,
         profile,
     )?;
     Ok(Some(TimeMixerMiddleOutputScratch { middle, dot_kernel }))

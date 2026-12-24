@@ -18,12 +18,13 @@ use super::catalog::{
 };
 use super::encoding::{encode_row, round_stored, IdentityTable};
 use super::features::{CardHistory, DayCount, HistoryState, ReviewFacts};
-use super::raw::{analyze_snapshot, RawRevlogRow};
+use super::raw::{analyze_snapshot, CommittedRows, RawRevlogRow};
 use super::reconstruction::{
     reconstruct, ReconstructedDeck, ReconstructionConfig, ReconstructionInputs,
 };
 use super::{DAY_MS, ENCODED_WIDTH, SYNTHETIC_BASE};
 use crate::id_encoding::TorchMt19937;
+use crate::v3o::blocks::{creation_time, BlockIndex, BlockPopulation, BlockState};
 
 /// Per-card raw facts, from every export row of the card seen so far.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +62,8 @@ pub(crate) struct Step {
     pub(crate) ordinal: usize,
     /// Card, note, deck and preset entity keys.
     pub(crate) ids: (i64, i64, i64, i64),
+    /// The key of the card's creation block (V3o; `None` for V2o).
+    pub(crate) block: Option<i64>,
     /// The encoded query row (absent for a genuine first review).
     pub(crate) query: Option<Vec<f32>>,
     pub(crate) answer: Vec<f32>,
@@ -86,6 +89,14 @@ impl RowOutcome {
     pub(crate) fn placement(&self) -> Option<Placement> {
         match self {
             Self::Retained(_, placement) => *placement,
+            _ => None,
+        }
+    }
+
+    /// The creation-block key a committed row was routed by (V3o).
+    pub(crate) fn block(&self) -> Option<i64> {
+        match self {
+            Self::Retained(step, _) => step.block,
             _ => None,
         }
     }
@@ -117,9 +128,27 @@ pub(crate) struct V2oUndo {
     identity: [Vec<(i64, Option<Vec<f32>>)>; 4],
     catalog_cards: Vec<(i64, Option<CardMeta>)>,
     catalog_decks: Vec<(i64, Option<DeckMeta>)>,
-    seen: [HashSet<i64>; 11],
+    blocks: Vec<(i64, Option<i64>)>,
+    seen: [HashSet<i64>; SEEN_SETS],
     derived_changed: bool,
 }
+
+// Where each journaled map keeps its "already captured" keys in
+// `V2oUndo::seen`. Every map has a set of its own: two maps can hold the same
+// key value (a reconstructed deck and its preset do), and each needs its own
+// first-before image.
+const SEEN_TRACKERS: usize = 0;
+const SEEN_CARDS: usize = 1;
+const SEEN_DAY_COUNTS: usize = 2;
+const SEEN_NOTE_LAST: usize = 3;
+const SEEN_DECK_LAST: usize = 4;
+const SEEN_PRESET_LAST: usize = 5;
+const SEEN_CATALOG_CARDS: usize = 6;
+const SEEN_CATALOG_DECKS: usize = 7;
+const SEEN_BLOCKS: usize = 8;
+/// The first of the four identity streams' sets.
+const SEEN_IDENTITY: usize = 9;
+const SEEN_SETS: usize = SEEN_IDENTITY + 4;
 
 macro_rules! capture {
     ($undo:expr, $slot:expr, $field:ident, $map:expr, $key:expr) => {
@@ -140,6 +169,8 @@ pub(crate) struct V2oState {
     pub(crate) identity: IdentityTable,
     pub(crate) next_note_label: usize,
     pub(crate) next_deck_label: usize,
+    /// The cards' creation blocks (V3o; `None` for V2o).
+    pub(crate) blocks: Option<BlockState>,
     /// Derived caches (never persisted; cleared whenever their inputs change).
     statics: HashMap<i64, CardStatic>,
     index: Option<StaticIndex>,
@@ -160,6 +191,7 @@ impl V2oState {
             identity: IdentityTable::seeded(seed),
             next_note_label: 0,
             next_deck_label: 0,
+            blocks: None,
             statics: HashMap::default(),
             index: None,
             statics_complete: false,
@@ -169,6 +201,7 @@ impl V2oState {
 
     /// Replay a complete snapshot with reference semantics. Returns the state
     /// after the last retained review and every retained review's model work.
+    #[cfg(test)]
     pub(crate) fn from_snapshot(
         revlog: &[RawRevlogRow],
         cards: &[CardRow],
@@ -176,11 +209,30 @@ impl V2oState {
         anchor: i64,
         identity: IdentityTable,
     ) -> Result<(Self, Vec<Step>), String> {
+        Self::from_snapshot_with_blocks(revlog, cards, decks, anchor, identity, None)
+    }
+
+    /// `from_snapshot`, and with `blocks` (V3o) every retained review's
+    /// creation block under that population.
+    pub(crate) fn from_snapshot_with_blocks(
+        revlog: &[RawRevlogRow],
+        cards: &[CardRow],
+        decks: &[DeckRow],
+        anchor: i64,
+        identity: IdentityTable,
+        blocks: Option<BlockPopulation>,
+    ) -> Result<(Self, Vec<Step>), String> {
         validate_rows(revlog)?;
         let analysis = analyze_snapshot(revlog);
         let catalog =
             Catalog::from_snapshot(cards, decks, &analysis, &ReconstructionConfig::default())?;
         let statics = catalog.static_table(&analysis.first_export);
+        // The rule groups the whole snapshot's cards before the first row,
+        // and every block is named as online processing would name it.
+        let blocks = match blocks {
+            Some(population) => Some(snapshot_blocks(revlog, cards, population)?),
+            None => None,
+        };
         let mut state = Self {
             next_note_label: catalog.reconstruction.notes,
             next_deck_label: catalog.reconstruction.decks.len(),
@@ -189,6 +241,7 @@ impl V2oState {
             user_first_ms: analysis.user_first_ms,
             history: HistoryState::new(anchor),
             identity,
+            blocks,
             statics,
             index: None,
             statics_complete: true,
@@ -213,8 +266,19 @@ impl V2oState {
                 untracked: review.untracked,
             };
             let keys = [review.cid, ctx.note_key, ctx.deck_key, ctx.preset_key];
-            let step =
-                state.encode_review(review.ordinal, &facts, &ctx, &card_static, keys, &mut None)?;
+            let block = match state.blocks.as_mut() {
+                Some(blocks) => Some(blocks.commit(review.cid)?),
+                None => None,
+            };
+            let step = state.encode_review(
+                review.ordinal,
+                &facts,
+                &ctx,
+                &card_static,
+                keys,
+                block,
+                &mut None,
+            )?;
             state.history.commit(&facts, &ctx);
             steps.push(step);
         }
@@ -258,6 +322,7 @@ impl V2oState {
         ctx: &CardContext,
         card_static: &CardStatic,
         keys: [i64; 4],
+        block: Option<i64>,
         undo: &mut Option<&mut V2oUndo>,
     ) -> Result<Step, String> {
         let rows = self.history.review_rows(facts, ctx, card_static)?;
@@ -285,6 +350,7 @@ impl V2oState {
         Ok(Step {
             ordinal,
             ids: (keys[0], keys[1], keys[2], keys[3]),
+            block,
             query,
             answer,
         })
@@ -296,7 +362,7 @@ impl V2oState {
                 undo.rng = Some(self.identity.rng.clone());
             }
             for (stream, key) in keys.into_iter().enumerate() {
-                if undo.seen[7 + stream].insert(key) {
+                if undo.seen[SEEN_IDENTITY + stream].insert(key) {
                     undo.identity[stream]
                         .push((key, self.identity.vectors[stream].get(&key).cloned()));
                 }
@@ -325,13 +391,31 @@ impl V2oState {
         finish: i64,
     ) {
         let day = super::features::dayof(finish, self.history.anchor);
-        capture!(undo, 1, cards, self.history.cards, cid);
-        capture!(undo, 2, day_counts, self.history.day_counts, day);
-        capture!(undo, 3, note_last, self.history.note_last, ctx.note_key);
-        capture!(undo, 4, deck_last, self.history.deck_last, ctx.deck_key);
+        capture!(undo, SEEN_CARDS, cards, self.history.cards, cid);
         capture!(
             undo,
-            5,
+            SEEN_DAY_COUNTS,
+            day_counts,
+            self.history.day_counts,
+            day
+        );
+        capture!(
+            undo,
+            SEEN_NOTE_LAST,
+            note_last,
+            self.history.note_last,
+            ctx.note_key
+        );
+        capture!(
+            undo,
+            SEEN_DECK_LAST,
+            deck_last,
+            self.history.deck_last,
+            ctx.deck_key
+        );
+        capture!(
+            undo,
+            SEEN_PRESET_LAST,
             preset_last,
             self.history.preset_last,
             ctx.preset_key
@@ -358,12 +442,86 @@ impl V2oState {
     }
 
     fn invalidate_derived(&mut self, undo: &mut Option<&mut V2oUndo>) {
+        self.invalidate_statics(undo);
+        if let Some(blocks) = self.blocks.as_mut() {
+            blocks.invalidate();
+        }
+    }
+
+    /// The card statics and their index, which follow the catalog and the
+    /// export cids outside it. The creation blocks (V3o) follow the catalog
+    /// only.
+    fn invalidate_statics(&mut self, undo: &mut Option<&mut V2oUndo>) {
         self.statics.clear();
         self.index = None;
         self.statics_complete = false;
         if let Some(undo) = undo.as_deref_mut() {
             undo.derived_changed = true;
         }
+    }
+
+    /// The grouping of the current cards (V3o): the block rule's over the
+    /// catalog, or the injected one.
+    fn block_index(&self, population: &BlockPopulation) -> BlockIndex {
+        let time = |cid: i64| {
+            let first = self.trackers.get(&cid).map(|t| t.first_export);
+            (cid, block_time(cid, self.catalog.cards.get(&cid), first))
+        };
+        match population {
+            BlockPopulation::Injected(table) => BlockIndex::from_labels(table),
+            BlockPopulation::AllCards => {
+                BlockIndex::from_times(self.catalog.cards.keys().map(|&cid| time(cid)))
+            }
+        }
+    }
+
+    /// The block key a row of `cid` would be routed by as the cards stand
+    /// (V3o): its committed key, or the key its first committed row would
+    /// get. Commits nothing. `None` for V2o and for a card the rule does not
+    /// cover.
+    pub(crate) fn block_route(&mut self, cid: i64) -> Option<i64> {
+        let blocks = self.blocks.as_ref()?;
+        if let Some(key) = blocks.key(cid) {
+            return Some(key);
+        }
+        if !blocks.has_index() {
+            let index = self.block_index(&blocks.population);
+            self.blocks.as_mut()?.set_index(index);
+        }
+        self.blocks.as_ref()?.peek(cid)
+    }
+
+    /// The cards with a committed row.
+    pub(crate) fn committed_cards(&self) -> impl Iterator<Item = i64> + '_ {
+        self.trackers
+            .iter()
+            .filter(|(_, tracker)| tracker.active)
+            .map(|(&cid, _)| cid)
+    }
+
+    /// The block key of a row of `cid` that is about to be committed (V3o;
+    /// `None` for V2o). A card's first committed row fixes its key.
+    fn commit_block(
+        &mut self,
+        cid: i64,
+        undo: &mut Option<&mut V2oUndo>,
+    ) -> Result<Option<i64>, String> {
+        let Some(blocks) = self.blocks.as_ref() else {
+            return Ok(None);
+        };
+        if let Some(key) = blocks.key(cid) {
+            return Ok(Some(key));
+        }
+        if !blocks.has_index() {
+            let index = self.block_index(&blocks.population);
+            self.blocks
+                .as_mut()
+                .expect("checked above")
+                .set_index(index);
+        }
+        let blocks = self.blocks.as_mut().expect("checked above");
+        capture!(undo, SEEN_BLOCKS, blocks, blocks.assigned, cid);
+        blocks.commit(cid).map(Some)
     }
 
     /// Columns 43-46 of a catalog card from the current catalog and raw facts.
@@ -457,7 +615,13 @@ impl V2oState {
             ReconstructedDeck::Synthetic(label) => {
                 let key = synthetic_key(self.next_deck_label + label);
                 let synthetic = rec.decks[label];
-                capture!(undo, 10, catalog_decks, self.catalog.decks, key);
+                capture!(
+                    undo,
+                    SEEN_CATALOG_DECKS,
+                    catalog_decks,
+                    self.catalog.decks,
+                    key
+                );
                 self.catalog.decks.insert(
                     key,
                     DeckMeta {
@@ -470,7 +634,13 @@ impl V2oState {
                 key
             }
         };
-        capture!(undo, 9, catalog_cards, self.catalog.cards, cid);
+        capture!(
+            undo,
+            SEEN_CATALOG_CARDS,
+            catalog_cards,
+            self.catalog.cards,
+            cid
+        );
         self.catalog.cards.insert(
             cid,
             CardMeta {
@@ -482,7 +652,12 @@ impl V2oState {
         );
         self.next_note_label += rec.notes;
         self.next_deck_label += rec.decks.len();
-        self.invalidate_derived(undo);
+        self.invalidate_statics(undo);
+        // The card joins the cards the block rule covers (V3o).
+        if let Some(blocks) = self.blocks.as_mut() {
+            let first = self.trackers.get(&cid).map(|t| t.first_export);
+            blocks.join(cid, block_time(cid, self.catalog.cards.get(&cid), first));
+        }
         Ok(())
     }
 
@@ -502,7 +677,7 @@ impl V2oState {
                 undo.scalars = Some(self.scalars());
             }
         }
-        capture!(undo, 0, trackers, self.trackers, row.cid);
+        capture!(undo, SEEN_TRACKERS, trackers, self.trackers, row.cid);
         let in_catalog = self.catalog.cards.contains_key(&row.cid);
         let previous_first = self.trackers.get(&row.cid).map(|t| t.first_export);
         let tracker = match self.trackers.get_mut(&row.cid) {
@@ -517,8 +692,10 @@ impl V2oState {
                 self.trackers.insert(row.cid, tracker);
                 if !in_catalog {
                     // A new export cid outside the catalog joins the batch
-                    // timeline as a deleted member.
-                    self.invalidate_derived(&mut undo);
+                    // timeline as a deleted member. The block rule (V3o)
+                    // covers catalog cards: the card joins them when it is
+                    // reconstructed.
+                    self.invalidate_statics(&mut undo);
                 }
                 tracker
             }
@@ -570,7 +747,9 @@ impl V2oState {
         };
         let keys = [row.cid, ctx.note_key, ctx.deck_key, ctx.preset_key];
         self.capture_history(&mut undo, row.cid, &ctx, row.id);
-        let step = self.encode_review(ordinal, &facts, &ctx, &card_static, keys, &mut undo)?;
+        let block = self.commit_block(row.cid, &mut undo)?;
+        let step =
+            self.encode_review(ordinal, &facts, &ctx, &card_static, keys, block, &mut undo)?;
         self.history.commit(&facts, &ctx);
         let placement = self.catalog.placement(row.cid, &card_static);
         Ok(RowOutcome::Retained(step, placement))
@@ -652,14 +831,17 @@ impl V2oState {
 
     /// The card's last committed finish and entity keys, for Live candidates.
     pub(crate) fn live_anchor(&self, cid: i64) -> Result<(i64, [i64; 4]), String> {
+        let label = if self.blocks.is_some() { "V3o" } else { "V2o" };
         if !self.trackers.get(&cid).is_some_and(|t| t.active) {
-            return Err(format!("V2o Live candidate {cid} has no retained answer"));
+            return Err(format!(
+                "{label} Live candidate {cid} has no retained answer"
+            ));
         }
         let card = self
             .history
             .cards
             .get(&cid)
-            .ok_or_else(|| format!("V2o Live candidate {cid} has no retained answer"))?;
+            .ok_or_else(|| format!("{label} Live candidate {cid} has no retained answer"))?;
         let ctx = self.catalog.context(cid);
         Ok((
             card.last_finish,
@@ -713,12 +895,20 @@ impl V2oState {
         }
         put(&mut self.catalog.cards, undo.catalog_cards);
         put(&mut self.catalog.decks, undo.catalog_decks);
+        if let Some(blocks) = self.blocks.as_mut() {
+            for (cid, previous) in undo.blocks {
+                blocks.restore(cid, previous);
+            }
+        }
         // The static cache only depends on the catalog and the deleted-member
         // timeline; rebuild it lazily only if the undone rows changed those.
         if derived_changed {
             self.statics.clear();
             self.index = None;
             self.statics_complete = false;
+            if let Some(blocks) = self.blocks.as_mut() {
+                blocks.invalidate();
+            }
         }
     }
 
@@ -771,6 +961,9 @@ impl V2oState {
         self.statics.clear();
         self.index = None;
         self.statics_complete = false;
+        if let Some(blocks) = self.blocks.as_mut() {
+            blocks.invalidate();
+        }
         Ok(())
     }
 
@@ -778,6 +971,43 @@ impl V2oState {
     pub(crate) fn rollover_phase_ms(&self) -> i64 {
         self.history.anchor.rem_euclid(DAY_MS)
     }
+}
+
+/// The block state a rebuild of a snapshot starts from, from the raw tables
+/// alone (`BlockState::for_snapshot`). The history check of a snapshot uses
+/// the same function, so it compares a state with exactly what a rebuild
+/// would assign.
+pub(crate) fn snapshot_blocks(
+    revlog: &[RawRevlogRow],
+    cards: &[CardRow],
+    population: BlockPopulation,
+) -> Result<BlockState, String> {
+    let mut order: Vec<usize> = (0..revlog.len()).collect();
+    order.sort_by_key(|&i| (revlog[i].id, i));
+    snapshot_blocks_in_order(order.iter().map(|&i| &revlog[i]), cards, population)
+}
+
+/// `snapshot_blocks` for rows already in processing order (revlog ID, then
+/// input position).
+pub(crate) fn snapshot_blocks_in_order<'a>(
+    rows: impl Iterator<Item = &'a RawRevlogRow> + Clone,
+    cards: &[CardRow],
+    population: BlockPopulation,
+) -> Result<BlockState, String> {
+    let first_export = super::raw::first_exports(rows.clone());
+    let committed = CommittedRows::cards(rows);
+    let present: Vec<(i64, i64)> = cards.iter().map(|card| (card.id, card.note)).collect();
+    BlockState::for_snapshot(population, &present, &first_export, &committed)
+}
+
+/// A card's creation time under the block rule. A card without a cards row
+/// (deleted, so reconstructed) has no note time: a reconstructed note is not
+/// a time.
+fn block_time(cid: i64, card: Option<&CardMeta>, first_export: Option<i64>) -> Option<i64> {
+    let note_ms = card
+        .filter(|card| !card.reconstructed)
+        .map(|card| card.note_ms);
+    creation_time(cid, note_ms, first_export)
 }
 
 fn validate_rows(rows: &[RawRevlogRow]) -> Result<(), String> {

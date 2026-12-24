@@ -1,0 +1,64 @@
+{
+  "canonical_version": "v3o",
+  "model_format": "srs_rwkv_v3_acd_round_robin_creation_block_stream_four_rating_v1",
+  "model_input_schema": "v2_xabdfhijklmn_card_summaries_166_v1",
+  "sample_schema": "v2_xabdfhijlmn_card_summary_samples_v1",
+  "objective_format": "v1_immediate_four_rating_cross_entropy_v1",
+  "feature_sha256": "3ce8ad7b000163d1a7baddcc2ab04fbfdc6c3f5d062ede58cea9202061dd4474",
+  "reconstruction_schema": "v2_xabdfh_deleted_cards_reconstructed_v1",
+  "training_variant": "v3-acd-sym-w1-9900",
+  "checkpoint_sha256": "cd2193a670334be896423b461f5ff9840366b1a8b901d2b3b381205045f2060d",
+  "selected_phase": "decay",
+  "selected_decay_update": 42050,
+  "source_weights_sha256": "560abb1fdd7cbb2725a5420bc7f9ff69306929c0dccdbf829f6fa6767d17f790",
+  "stream_schedule": "front_loaded_round_robin_v1",
+  "training_block_population": "every_card_of_the_collection",
+  "memory_update": "symmetric_erase_v1",
+  "streams": [
+    "card_id",
+    "deck_id",
+    "note_id",
+    "block_id",
+    "preset_id",
+    "user_id"
+  ],
+  "stream_depths": [
+    3,
+    4,
+    2,
+    2,
+    3,
+    4
+  ],
+  "creation_block_rule": {
+    "name": "pace_k5_guards_1min_60min_first10min_then_pieces_of_25_v1",
+    "pace_multiple": 5.0,
+    "lowest_break_ms": 60000,
+    "highest_break_ms": 3600000,
+    "first_gap_break_ms": 600000,
+    "piece": 25
+  },
+  "stored_feature_width": 52,
+  "projected_feature_width": 70,
+  "encoded_feature_width": 166,
+  "tensor_count": 555,
+  "parameter_count": 2785556,
+  "artifacts": {
+    "model/v3o-acd-sym-w1-9900.safetensors": "e7a1e11cfe7ad21320d9e58832fa2a7a15799ae2a8201e86b29b15d262ffe069",
+    "model/tensor_manifest.json": "8c30f5ec0fb39d34f2db3aabb57a69f45965a34b5cd874d83f830d1092252d0d"
+  },
+  "bundle": {
+    "name": "rwkv-v3-acd-sym-w1-9900-reference-20261215",
+    "model_card_sha256": "beb5e275a48f212ed497bf0e9d3ec2a351e9d89e2b023efdad9d166f4a7c60c4",
+    "weights_fp32_npz_sha256": "560abb1fdd7cbb2725a5420bc7f9ff69306929c0dccdbf829f6fa6767d17f790",
+    "weights_fp32_pt_sha256": "2d4b37327b2abd66b560b0744df71abf56a5ae5c7e07354a600a8d5ef3f818fc",
+    "statistics_sha256": {
+      "data/v3o_query_safe_split_5m_v1/temporal_statistics_train_101_5000.json": "84b42b1dbf4cb39fc2d63116912a590f41e3feac6c18865d2c64b5597e43ba8e",
+      "data/v2_xab_creation_delay_20261005/statistics.json": "aa9e347f2fb0077810831379a93f93905d6d58ec7872009f25ec087af42d4e0b"
+    }
+  },
+  "round_trip": {
+    "npz_exact": true,
+    "torch_pt_exact": true
+  }
+}

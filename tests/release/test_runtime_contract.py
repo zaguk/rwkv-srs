@@ -32,8 +32,8 @@ flags = (
     "RWKV_SRS_V1_ORDERED_PROCESS_FEATURES",
     "RWKV_SRS_V1_SCALAR_NATIVE_HISTORY",
 )
-source = rows("v1", 32)
-predictions = queries("v1", 193)
+source = rows(32)
+predictions = queries(193)
 outcomes = []
 with TemporaryDirectory() as directory:
     path = Path(directory) / "state.bin"
@@ -134,13 +134,13 @@ def _runtime(model: Path, data: dict[str, Any]) -> RWKV_SRS:
 @pytest.mark.parametrize("precision", ["fp32", "fp16"])
 @pytest.mark.parametrize("owner_thread", [False, True])
 def test_gpu_prediction_math_is_runtime_only_and_preserves_cpu_and_checkpoint(
-    prediction_math_model, tmp_path, precision, owner_thread,
+    synthetic_model, tmp_path, precision, owner_thread,
 ):
     from tests.release.state_precision_probe import rows, queries
 
-    version, model = prediction_math_model
-    history = rows(version, 4)
-    predictions = queries(version, 3)
+    model = synthetic_model
+    history = rows(4)
+    predictions = queries(3)
     saved = []
     results = []
     for math in (None, "fp32", "fp16"):
@@ -171,15 +171,14 @@ def test_gpu_prediction_math_rejects_invalid_option_before_model_load(value):
         RWKV_SRS(model="missing-model.safetensors", gpu_prediction_math=value)
 
 
-def test_gpu_prediction_math_unavailable_preserves_cpu_recovery(prediction_math_model, monkeypatch):
+def test_gpu_prediction_math_unavailable_preserves_cpu_recovery(synthetic_model, monkeypatch):
     from rwkv_srs import GpuError
     from tests.release.state_precision_probe import rows, queries
 
     monkeypatch.setenv("RWKV_SRS_GPU_ADAPTER", "rwkv-test-nonexistent-adapter")
-    version, model = prediction_math_model
-    with RWKV_SRS(model=model, cpu_mode="fast", gpu_prediction_math="fp16") as runtime:
-        runtime.process_many(rows(version, 4), mode="fast", return_curves=False)
-        inputs = queries(version, 3)
+    with RWKV_SRS(model=synthetic_model, cpu_mode="fast", gpu_prediction_math="fp16") as runtime:
+        runtime.process_many(rows(4), mode="fast", return_curves=False)
+        inputs = queries(3)
         with pytest.raises(GpuUnavailableError):
             runtime.initialize_gpu()
         with pytest.raises(GpuError):
@@ -191,25 +190,23 @@ def test_gpu_prediction_math_unavailable_preserves_cpu_recovery(prediction_math_
 @pytest.mark.skipif(os.environ.get("RWKV_SRS_RELEASE_GPU_TEST") != "1",
                     reason="opt-in installed-artifact GPU hardware qualification")
 @pytest.mark.parametrize("precision", ["fp32", "fp16"])
-def test_installed_public_half_math_gpu(prediction_math_model, tmp_path, precision):
+def test_installed_public_half_math_gpu(synthetic_model, tmp_path, precision):
     from tests.release.state_precision_probe import rows, queries
-    from rwkv_srs import LiveCandidateSeed, PredictionBatch, V5oReviewBatch
+    from rwkv_srs import LiveCandidateSeed, PredictionBatch
 
-    version, model = prediction_math_model
-    packed = PredictionBatch if version == "v1" else lambda rows: V5oReviewBatch(rows, kind="query")
-
+    model = synthetic_model
     with (
         RWKV_SRS(model=model, cpu_mode="fast", state_precision=precision,
                  gpu_prediction_math="fp16", seed=17) as half,
         RWKV_SRS(model=model, cpu_mode="fast", state_precision=precision,
                  gpu_prediction_math="fp32", seed=17) as full,
     ):
-        history = rows(version, 24)
+        history = rows(24)
         for runtime in (half, full):
             runtime.process_many(history, mode="fast", return_curves=False)
-        inputs = queries(version, 257)
+        inputs = queries(257)
         expected = full.predict_many(inputs, mode="gpu")
-        actual = half.predict_many(packed(inputs), mode="gpu")
+        actual = half.predict_many(PredictionBatch(inputs), mode="gpu")
         # These repeating, untrained weights are a package/lifecycle fixture,
         # not a quality cohort. Their FP16 sensitivity exceeds the trained
         # models' qualified error budget; do not impose that budget here.
@@ -220,13 +217,13 @@ def test_installed_public_half_math_gpu(prediction_math_model, tmp_path, precisi
         assert half.gpu_profile()["requested_prediction_math"] == "fp16"
         assert half.gpu_profile()["prediction_math"] == "fp16"
         assert full.gpu_profile()["prediction_math"] == "fp32"
-        assert list(half.predict_many_f32(packed(inputs))) == actual
+        assert list(half.predict_many_f32(PredictionBatch(inputs))) == actual
         before = tmp_path / "before.bin"
         after = tmp_path / "after.bin"
         half.save_checkpoint(before)
-        live_rows = queries(version, 3)
-        initial = dict(initial_target_timestamp_seconds=50*86400, initial_target_day_offset=50) if version == "v1" else dict(initial_target_timestamp_ms=50*86400000, initial_rollover_phase_ms=0)
-        refresh = dict(target_timestamp_seconds=50*86400, target_day_offset=50) if version == "v1" else dict(target_timestamp_ms=50*86400000, rollover_phase_ms=0)
+        live_rows = queries(3)
+        initial = dict(initial_target_timestamp_seconds=50*86400, initial_target_day_offset=50)
+        refresh = dict(target_timestamp_seconds=50*86400, target_day_offset=50)
         with half.predict_many_live_session(
             [LiveCandidateSeed(row, .9, .9, i) for i, row in enumerate(live_rows)],
             mode="gpu", refresh_limit=3, initial_select_limit=0,
@@ -235,7 +232,7 @@ def test_installed_public_half_math_gpu(prediction_math_model, tmp_path, precisi
             snapshot = live.snapshot()
             live.refresh(**refresh, select_limit=0)
             assert live.snapshot() == snapshot
-            live.process_answer(rows(version, 25)[-1], return_curves=False,
+            live.process_answer(rows(25)[-1], return_curves=False,
                                 requeue_after_prediction=True)
             live.undo_last_process()
             assert live.snapshot() == snapshot

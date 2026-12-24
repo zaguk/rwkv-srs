@@ -27,9 +27,6 @@ pub(super) enum PendingMutation {
     /// V2o rows the GPU scan already committed (as V1's GPU prefixes, they
     /// cannot be rolled back; abort finalizes them).
     CommittedV2oGpu,
-
-    NonUndoableV5o(super::v5o_runtime::V5oMutation),
-    RebuildV5o(super::v5o_rebuild::V5oRebuild),
     Undoable(RuntimeUndoFrame),
 }
 
@@ -101,37 +98,6 @@ impl NativeRuntime {
         } else {
             debug_assert!(live.is_none());
             PendingMutation::NonUndoableV2o(mutation)
-        });
-    }
-
-    pub(super) fn install_v5o_rebuild(&mut self, rebuild: super::v5o_rebuild::V5oRebuild) {
-        let transaction = self
-            .pending_mutation
-            .as_mut()
-            .expect("V5o rebuild preflight");
-        assert!(transaction.mutation.is_none(), "V5o rebuild preflight");
-        transaction.mutation = Some(PendingMutation::RebuildV5o(rebuild));
-    }
-
-    pub(super) fn install_v5o_mutation(
-        &mut self,
-        mutation: super::v5o_runtime::V5oMutation,
-        undoable: bool,
-        live: Option<super::live_session::LiveIndexUndoFrame>,
-    ) {
-        let transaction = self
-            .pending_mutation
-            .as_mut()
-            .expect("V5o transaction preflight");
-        assert!(transaction.mutation.is_none(), "V5o transaction preflight");
-        transaction.mutation = Some(if undoable {
-            PendingMutation::Undoable(RuntimeUndoFrame {
-                model: super::undo::RuntimeModelUndoFrame::V5o(mutation),
-                live,
-            })
-        } else {
-            debug_assert!(live.is_none());
-            PendingMutation::NonUndoableV5o(mutation)
         });
     }
 
@@ -226,14 +192,6 @@ impl NativeRuntime {
             ));
         }
 
-        if let Some(PendingMutation::NonUndoableV5o(mutation)) = self
-            .pending_mutation
-            .as_mut()
-            .and_then(|transaction| transaction.mutation.as_mut())
-        {
-            mutation.commit(&mut self.rnn, &mut self.v5o_state)?;
-        }
-
         let transaction = self
             .pending_mutation
             .take()
@@ -272,21 +230,7 @@ impl NativeRuntime {
                 self.loaded_scope = None;
                 self.undo_stack.clear();
             }
-
-            PendingMutation::NonUndoableV5o(mutation) => {
-                mutation.patch_gpu(&mut self.rnn, self.v5o_state.as_ref());
-                self.undo_stack.clear();
-            }
-            PendingMutation::RebuildV5o(rebuild) => {
-                self.v5o_state = Some(rebuild.state);
-                self.rnn.v5o_gpu = rebuild.gpu;
-                self.loaded_scope = None;
-                self.undo_stack.clear();
-            }
             PendingMutation::Undoable(frame) => {
-                if let super::undo::RuntimeModelUndoFrame::V5o(mutation) = &frame.model {
-                    mutation.patch_gpu(&mut self.rnn, self.v5o_state.as_ref());
-                }
                 self.undo_stack.push_back(frame);
                 if self.undo_stack.len() > self.undo_limit {
                     self.undo_stack.pop_front();
@@ -351,7 +295,6 @@ impl NativeRuntime {
                     .rollback_unpublished(
                         &mut self.rnn,
                         &mut self.deterministic,
-                        &mut self.v5o_state,
                         &mut self.v2o_state,
                     )
                     .map_err(py_value_error)?;
@@ -378,13 +321,6 @@ impl NativeRuntime {
                 super::v2o_runtime::RecurrentMaps::default().put_back(&mut self.rnn);
                 rebuild.previous_maps.put_back(&mut self.rnn);
                 self.v2o_state = rebuild.previous_state;
-            }
-            PendingMutation::NonUndoableV5o(mutation) => {
-                mutation.restore(&mut self.rnn, &mut self.v5o_state)?;
-            }
-            PendingMutation::RebuildV5o(_rebuild) => {
-                // Detached replacement: the old state, scope and undo ring
-                // were never mutated, even after many private GPU chunks.
             }
         }
         self.last_mutation_finalization = Some((token, true));

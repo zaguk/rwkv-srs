@@ -27,7 +27,7 @@ def _release_source_root() -> Path | None:
     return None
 
 
-def test_public_workflow_freezes_six_target_v1_v5o_execution_matrix() -> None:
+def test_public_workflow_freezes_six_target_execution_matrix() -> None:
     root = _release_source_root()
     if root is None:
         # An installed wheel can run this suite without retaining its source
@@ -65,11 +65,11 @@ def test_public_workflow_freezes_six_target_v1_v5o_execution_matrix() -> None:
         encoding="utf-8"
     )
     assert "test_downstream_packaged_repository_model_resolves" in validator
-    # The downstream overlay runs both binary models' packaged tests.
-    assert '"downstream_packaged_v5o or downstream_packaged_v2o"' in validator
-    assert '"tests/release/test_v2o_distribution.py"' in validator
+    # The downstream overlay runs V2o's and V3o's packaged tests.
+    assert '"downstream_packaged_raw_collection"' in validator
+    assert '"tests/release/test_raw_collection_distribution.py"' in validator
+    for model_id in ("rwkv-p-v2o", "rwkv-p-v2o-e15", "rwkv-p-v3o"):
+        assert f'"{model_id}"' in validator
     assert 'env.pop("RWKV_SRS_DISABLE_SIMD", None)' in validator
     assert '"rwkv_srs/v2o_batch.py"' in wheel_contract
     assert '"rwkv_srs/backends/_v2o.py"' in wheel_contract
-    assert '"rwkv_srs/v5o_batch.py"' in wheel_contract
-    assert '"rwkv_srs/backends/_v5o.py"' in wheel_contract

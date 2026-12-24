@@ -15,7 +15,7 @@ use crate::id_encoding::{
 use crate::model_weights::Rwkv7RnnWeights;
 use crate::state::FeatureState;
 use crate::state_precision::StatePrecision;
-use crate::weights::ModelVersion;
+use crate::weights::{ModelVersion, StreamKind, V5O_REMOVED_MESSAGE};
 
 use super::state::{
     native_module_state_from_parts, FlatNativeRnnModuleState, NativeRnnModuleState,
@@ -26,9 +26,7 @@ use super::{NativeRnn, NativeRuntime};
 
 mod atomic_output;
 mod v2o;
-mod v5o;
 pub(super) use v2o::write_v2o_checkpoint_bin_path;
-pub(super) use v5o::{v5o_scope, write_v5o_checkpoint_bin_path};
 
 #[cfg(test)]
 thread_local! {
@@ -38,11 +36,13 @@ thread_local! {
 const CHECKPOINT_BIN_MAGIC: &[u8] = b"RWKVPCPUBINCHK1";
 const CHECKPOINT_BIN_VERSION: u32 = 2;
 const LEGACY_CHECKPOINT_BIN_VERSION: u32 = 1;
-const V5O_CHECKPOINT_BIN_VERSION: u32 = 4;
 const FP16_CHECKPOINT_BIN_VERSION: u32 = 5;
-const V5O_FP16_CHECKPOINT_BIN_VERSION: u32 = 6;
 const V2O_CHECKPOINT_BIN_VERSION: u32 = 7;
 const V2O_FP16_CHECKPOINT_BIN_VERSION: u32 = 8;
+const V3O_CHECKPOINT_BIN_VERSION: u32 = 9;
+const V3O_FP16_CHECKPOINT_BIN_VERSION: u32 = 10;
+/// Containers of the removed V5o model (FP32, FP16). Never reuse the numbers.
+const REMOVED_V5O_CHECKPOINT_BIN_VERSIONS: [u32; 2] = [4, 6];
 const CHECKPOINT_MODEL_IDENTITY_FIELDS: [&str; 8] = [
     "model_version",
     "model_format",
@@ -52,6 +52,13 @@ const CHECKPOINT_MODEL_IDENTITY_FIELDS: [&str; 8] = [
     "artifact_sha256",
     "source_checkpoint_sha256",
     "source_weights_sha256",
+];
+
+/// The metadata fields that say which reviews a checkpoint's state comes from.
+const CHECKPOINT_HISTORY_FIELDS: [&str; 3] = [
+    "history_fingerprint",
+    "processed_review_count",
+    "last_review_id",
 ];
 
 #[derive(Debug, Clone)]
@@ -130,7 +137,7 @@ pub(super) fn write_checkpoint_bin_path(
 
 /// Return the exact model-specific binary-checkpoint byte count for canonical
 /// processed state with these identity cardinalities and this runtime's
-/// metadata representation (V1 uses container v2; binary-model uses container v3).
+/// metadata representation.
 ///
 /// Every processed card contributes all deterministic per-card records, and
 /// every normalized identity contributes one encoding and one recurrent state.
@@ -153,6 +160,11 @@ pub(super) fn write_checkpoint_bin_path(
 ///   70 KB per entity.
 /// - The four state maps and the collection state are already sized exactly;
 ///   V2o stores them in V1's encoding.
+///
+/// V3o is an estimate for the same reasons. `block_count` is its number of
+/// creation blocks with recurrent state, which the caller takes from the
+/// runtime's block table; it is zero for the other models. The table itself
+/// (16 bytes per card) is left out like the rest of the input state.
 pub(super) fn expected_checkpoint_bin_size(
     rnn: &NativeRnn,
     metadata_len: usize,
@@ -160,6 +172,7 @@ pub(super) fn expected_checkpoint_bin_size(
     note_count: usize,
     deck_count: usize,
     preset_count: usize,
+    block_count: usize,
 ) -> Result<usize> {
     if metadata_len == 0 {
         bail!("binary checkpoint metadata must not be empty");
@@ -174,21 +187,18 @@ pub(super) fn expected_checkpoint_bin_size(
         );
     }
 
-    let modules = &rnn.v1_weights()?.rwkv_modules;
-    if modules.len() != super::SRS_REVIEW_STATE_MODULES {
-        bail!(
-            "checkpoint size calculation expected {} RWKV state modules, got {}",
-            super::SRS_REVIEW_STATE_MODULES,
-            modules.len()
-        );
-    }
-    // The forward topology is card -> deck -> note -> preset -> global, while
-    // the durable state maps are named card/note/deck/preset.
-    let card_state_size = expected_module_state_size(&modules[0], rnn.state_precision)?;
-    let deck_state_size = expected_module_state_size(&modules[1], StatePrecision::Fp32)?;
-    let note_state_size = expected_module_state_size(&modules[2], rnn.state_precision)?;
-    let preset_state_size = expected_module_state_size(&modules[3], StatePrecision::Fp32)?;
-    let global_state_size = expected_module_state_size(&modules[4], StatePrecision::Fp32)?;
+    let weights = rnn.v1_weights();
+    let stream_state_size =
+        |kind: StreamKind, precision: StatePrecision| match weights.layout.stream(kind) {
+            Some(stream) => expected_module_state_size(&weights.rwkv_modules[stream], precision),
+            None => Ok(0),
+        };
+    let card_state_size = stream_state_size(StreamKind::Card, rnn.state_precision)?;
+    let deck_state_size = stream_state_size(StreamKind::Deck, StatePrecision::Fp32)?;
+    let note_state_size = stream_state_size(StreamKind::Note, rnn.state_precision)?;
+    let preset_state_size = stream_state_size(StreamKind::Preset, StatePrecision::Fp32)?;
+    let block_state_size = stream_state_size(StreamKind::Block, rnn.state_precision)?;
+    let global_state_size = stream_state_size(StreamKind::User, StatePrecision::Fp32)?;
 
     let mut size = 0usize;
     checked_size_add(&mut size, CHECKPOINT_BIN_MAGIC.len(), "checkpoint magic")?;
@@ -268,6 +278,14 @@ pub(super) fn expected_checkpoint_bin_size(
             count,
             mem::size_of::<i64>() + mem::size_of::<u64>() + state_size,
             field,
+        )?;
+    }
+    if weights.layout.stream(StreamKind::Block).is_some() {
+        checked_counted_size_add(
+            &mut size,
+            block_count,
+            mem::size_of::<i64>() + mem::size_of::<u64>() + block_state_size,
+            "block_states",
         )?;
     }
     checked_size_add(&mut size, mem::size_of::<u8>(), "global_state tag")?;
@@ -354,29 +372,26 @@ fn checked_size_add(size: &mut usize, value: usize, field: &str) -> Result<()> {
     Ok(())
 }
 
+/// Save a selectively loaded runtime as a complete checkpoint over the file
+/// at `backing_path`. `backing_history` is that file's history metadata (a
+/// JSON object with `CHECKPOINT_HISTORY_FIELDS`) from when this runtime loaded
+/// or last saved it.
 pub(super) fn write_merged_checkpoint_bin_path(
     backing_path: &Path,
+    backing_history: &[u8],
     path: &Path,
     metadata_json: Vec<u8>,
     runtime: &NativeRuntime,
     scope: &CheckpointScope,
 ) -> Result<()> {
-    if runtime.rnn.model_version() == ModelVersion::V2o {
-        let _ = scope; // V2o merges over its own resolved entity keys.
+    if runtime.rnn.model_version().reads_raw_collection() {
+        let _ = scope; // V2o and V3o merge over their own resolved entity keys.
         return v2o::write_merged_v2o_checkpoint_bin_path(
             backing_path,
+            backing_history,
             path,
             &metadata_json,
             runtime,
-        );
-    }
-    if runtime.rnn.model_version() == ModelVersion::V5o {
-        return v5o::write_merged_v5o_checkpoint_bin_path(
-            backing_path,
-            path,
-            &metadata_json,
-            runtime,
-            scope,
         );
     }
     validate_checkpoint_metadata(&metadata_json, &runtime.rnn.model_info.identity, false)?;
@@ -392,7 +407,8 @@ pub(super) fn write_merged_checkpoint_bin_path(
         ))
     })?;
     let mut reader = BufReader::with_capacity(1024 * 1024, source);
-    let backing_precision = validate_merge_backing_checkpoint(&mut reader, runtime)?;
+    let backing_precision =
+        validate_merge_backing_checkpoint(&mut reader, backing_history, runtime)?;
 
     if backing_precision != runtime.rnn.state_precision {
         let position = reader.stream_position().map_err(candle_core::Error::msg)?;
@@ -433,6 +449,8 @@ pub(super) fn write_merged_checkpoint_bin_path(
     })
 }
 
+const SELECTIVE_READ_BUFFER_BYTES: usize = 64 * 1024;
+
 pub(super) fn restore_checkpoint_bin_path(
     path: &Path,
     runtime: &mut NativeRuntime,
@@ -444,7 +462,14 @@ pub(super) fn restore_checkpoint_bin_path(
             path.display()
         ))
     })?;
-    let mut reader = BufReader::with_capacity(1024 * 1024, file);
+    // A selective restore seeks to each selected entity, and a seek empties
+    // the read buffer: the next read fills all of it again. A buffer about
+    // the size of one entity keeps that refill small.
+    let capacity = match scope {
+        Some(_) => SELECTIVE_READ_BUFFER_BYTES,
+        None => 1024 * 1024,
+    };
+    let mut reader = BufReader::with_capacity(capacity, file);
     restore_runtime_checkpoint_bin(&mut reader, runtime, scope)
 }
 
@@ -477,7 +502,7 @@ fn write_runtime_checkpoint_bin_prevalidated<W: Write>(
 
         ModelVersion::V2o => bail!("V2o requires its complete-state checkpoint codec"),
 
-        ModelVersion::V5o => bail!("V5o requires its complete-state checkpoint codec"),
+        ModelVersion::V3o => bail!("V3o requires its complete-state checkpoint codec"),
     }
 }
 
@@ -531,7 +556,7 @@ fn validate_checkpoint_runtime_state(_deterministic: &FeatureState, rnn: &Native
             Ok(())
         }
         ModelVersion::V2o => bail!("V2o requires its complete-state checkpoint codec"),
-        ModelVersion::V5o => bail!("V5o requires its complete-state checkpoint codec"),
+        ModelVersion::V3o => bail!("V3o requires its complete-state checkpoint codec"),
     }
 }
 
@@ -574,6 +599,7 @@ impl Seek for CheckpointSink {
 #[cfg(test)]
 fn write_merged_runtime_checkpoint_bin<R: Read + Seek, W: Write + Seek>(
     reader: &mut R,
+    backing_history: &[u8],
     writer: &mut W,
     metadata_json: &[u8],
     runtime: &NativeRuntime,
@@ -581,7 +607,7 @@ fn write_merged_runtime_checkpoint_bin<R: Read + Seek, W: Write + Seek>(
 ) -> Result<()> {
     validate_checkpoint_metadata(metadata_json, &runtime.rnn.model_info.identity, false)?;
     let _ = validate_checkpoint_runtime_state(&runtime.deterministic, &runtime.rnn)?;
-    let backing_precision = validate_merge_backing_checkpoint(reader, runtime)?;
+    let backing_precision = validate_merge_backing_checkpoint(reader, backing_history, runtime)?;
 
     write_merged_runtime_checkpoint_after_validated_preamble(
         reader,
@@ -615,12 +641,13 @@ fn write_merged_runtime_checkpoint_after_validated_preamble<R: Read + Seek, W: W
 
         ModelVersion::V2o => bail!("V2o requires its complete-state checkpoint codec"),
 
-        ModelVersion::V5o => bail!("V5o requires its complete-state checkpoint codec"),
+        ModelVersion::V3o => bail!("V3o requires its complete-state checkpoint codec"),
     }
 }
 
 fn validate_merge_backing_checkpoint<R: Read + Seek>(
     reader: &mut R,
+    backing_history: &[u8],
     runtime: &NativeRuntime,
 ) -> Result<StatePrecision> {
     let mut magic = vec![0u8; CHECKPOINT_BIN_MAGIC.len()];
@@ -645,17 +672,43 @@ fn validate_merge_backing_checkpoint<R: Read + Seek>(
     validate_storage_metadata(&metadata, version)?;
     let precision = checkpoint_precision(version);
     precision.require_loadable_into(runtime.rnn.state_precision)?;
+    validate_merge_backing_history(&metadata, backing_history)?;
     Ok(precision)
+}
+
+/// A merge-save copies every entity the runtime did not load. They belong to
+/// the runtime's state only while the backing file holds the state it was
+/// loaded from: after another save to that path they come from other reviews.
+fn validate_merge_backing_history(metadata: &[u8], expected: &[u8]) -> Result<()> {
+    let parse = |json: &[u8]| -> Result<serde_json::Value> {
+        serde_json::from_slice(json).map_err(candle_core::Error::msg)
+    };
+    let (found, expected) = (parse(metadata)?, parse(expected)?);
+    // `Value` indexing gives null for an absent field: a V1 checkpoint from
+    // before the fingerprint is compared by its count and last review.
+    if CHECKPOINT_HISTORY_FIELDS
+        .iter()
+        .any(|&field| found[field] != expected[field])
+    {
+        bail!(
+            "the checkpoint this runtime was selectively loaded from now holds another state (it held {} reviews up to {}, now {} up to {}). Saving would combine the two. Load the checkpoint again and process the later reviews again.",
+            expected["processed_review_count"],
+            expected["last_review_id"],
+            found["processed_review_count"],
+            found["last_review_id"]
+        );
+    }
+    Ok(())
 }
 
 fn checkpoint_version_for_model(model_version: ModelVersion, precision: StatePrecision) -> u32 {
     match (model_version, precision) {
         (ModelVersion::V1, StatePrecision::Fp32) => CHECKPOINT_BIN_VERSION,
         (ModelVersion::V1, StatePrecision::Fp16) => FP16_CHECKPOINT_BIN_VERSION,
-        (ModelVersion::V5o, StatePrecision::Fp32) => V5O_CHECKPOINT_BIN_VERSION,
-        (ModelVersion::V5o, StatePrecision::Fp16) => V5O_FP16_CHECKPOINT_BIN_VERSION,
         (ModelVersion::V2o, StatePrecision::Fp32) => V2O_CHECKPOINT_BIN_VERSION,
         (ModelVersion::V2o, StatePrecision::Fp16) => V2O_FP16_CHECKPOINT_BIN_VERSION,
+        (ModelVersion::V3o, StatePrecision::Fp32) => V3O_CHECKPOINT_BIN_VERSION,
+        (ModelVersion::V3o, StatePrecision::Fp16) => V3O_FP16_CHECKPOINT_BIN_VERSION,
     }
 }
 
@@ -663,8 +716,8 @@ fn checkpoint_precision(version: u32) -> StatePrecision {
     if matches!(
         version,
         FP16_CHECKPOINT_BIN_VERSION
-            | V5O_FP16_CHECKPOINT_BIN_VERSION
             | V2O_FP16_CHECKPOINT_BIN_VERSION
+            | V3O_FP16_CHECKPOINT_BIN_VERSION
     ) {
         StatePrecision::Fp16
     } else {
@@ -713,7 +766,7 @@ fn validate_checkpoint_metadata(
     let Some(identity) = metadata.get("model_identity") else {
         if allow_legacy_v1 && expected.model_version.as_str() == "v1" {
             // Checkpoints written before model identities were introduced are
-            // unambiguously V1. Never infer a binary-model identity from legacy state.
+            // unambiguously V1. Never infer another model's identity from legacy state.
             return Ok(());
         }
         if !allow_legacy_v1 {
@@ -1357,28 +1410,24 @@ fn restore_runtime_checkpoint_bin_with_mode<R: Read + Seek>(
         bail!("unsupported Rust binary checkpoint magic");
     }
     let version = bin_read_u32(reader, "binary checkpoint version")?;
+    if REMOVED_V5O_CHECKPOINT_BIN_VERSIONS.contains(&version) {
+        bail!("this is a V5o checkpoint (version {version}): {V5O_REMOVED_MESSAGE}");
+    }
     if !matches!(
         version,
         LEGACY_CHECKPOINT_BIN_VERSION
             | CHECKPOINT_BIN_VERSION
-            | V5O_CHECKPOINT_BIN_VERSION
             | FP16_CHECKPOINT_BIN_VERSION
-            | V5O_FP16_CHECKPOINT_BIN_VERSION
             | V2O_CHECKPOINT_BIN_VERSION
             | V2O_FP16_CHECKPOINT_BIN_VERSION
+            | V3O_CHECKPOINT_BIN_VERSION
+            | V3O_FP16_CHECKPOINT_BIN_VERSION
     ) {
         bail!(
-            "unsupported Rust binary checkpoint version {version}, expected 1, 2, 4, 5, 6, 7, or 8"
+            "unsupported Rust binary checkpoint version {version}, expected 1, 2, 5, 7, 8, 9, or 10"
         );
     }
     let metadata_len = bin_read_usize(reader, "metadata_json")?;
-    if matches!(
-        version,
-        V5O_CHECKPOINT_BIN_VERSION | V5O_FP16_CHECKPOINT_BIN_VERSION
-    ) && metadata_len > v5o::MAX_METADATA_BYTES
-    {
-        bail!("V5o checkpoint metadata exceeds its size bound");
-    }
     if matches!(
         version,
         V2O_CHECKPOINT_BIN_VERSION | V2O_FP16_CHECKPOINT_BIN_VERSION
@@ -1386,17 +1435,18 @@ fn restore_runtime_checkpoint_bin_with_mode<R: Read + Seek>(
     {
         bail!("V2o checkpoint metadata exceeds its size bound");
     }
+    let v3o = matches!(
+        version,
+        V3O_CHECKPOINT_BIN_VERSION | V3O_FP16_CHECKPOINT_BIN_VERSION
+    );
+    if v3o && metadata_len > v2o::MAX_METADATA_BYTES {
+        bail!("V3o checkpoint metadata exceeds its size bound");
+    }
     let metadata = bin_read_exact_vec(reader, metadata_len, "binary checkpoint metadata")?;
     validate_checkpoint_metadata(&metadata, &runtime.rnn.model_info.identity, true)?;
     validate_storage_metadata(&metadata, version)?;
     let precision = checkpoint_precision(version);
     precision.require_loadable_into(runtime.rnn.state_precision)?;
-    if matches!(
-        version,
-        V5O_CHECKPOINT_BIN_VERSION | V5O_FP16_CHECKPOINT_BIN_VERSION
-    ) {
-        return v5o::restore_v5o(reader, runtime, scope, &metadata, precision);
-    }
     if matches!(
         version,
         V2O_CHECKPOINT_BIN_VERSION | V2O_FP16_CHECKPOINT_BIN_VERSION
@@ -1408,13 +1458,25 @@ fn restore_runtime_checkpoint_bin_with_mode<R: Read + Seek>(
             &metadata,
             precision,
             tensor_read_mode,
+            false,
         );
     }
-    if runtime.rnn.model_version() == ModelVersion::V5o {
-        bail!("V5o requires a version-4 complete-state checkpoint");
+    if v3o {
+        return v2o::restore_v2o(
+            reader,
+            runtime,
+            scope,
+            &metadata,
+            precision,
+            tensor_read_mode,
+            true,
+        );
     }
     if runtime.rnn.model_version() == ModelVersion::V2o {
         bail!("V2o requires a version-7 or version-8 checkpoint");
+    }
+    if runtime.rnn.model_version() == ModelVersion::V3o {
+        bail!("V3o requires a version-9 or version-10 checkpoint");
     }
     if version == LEGACY_CHECKPOINT_BIN_VERSION {
         read_runtime_state_bin_v1(reader, runtime, tensor_read_mode)?;
@@ -1801,6 +1863,18 @@ fn bin_read_indexed_state_map<R: Read + Seek>(
     selected_ids: Option<&BTreeSet<i64>>,
     tensor_read_mode: TensorReadMode,
 ) -> Result<BTreeMap<i64, NativeRnnModuleState>> {
+    bin_read_checked_indexed_state_map(reader, field, selected_ids, tensor_read_mode, |_| Ok(()))
+}
+
+/// `bin_read_indexed_state_map` with a check of the whole index, selected or
+/// not, before any state is read. The index lists (identity, byte length).
+fn bin_read_checked_indexed_state_map<R: Read + Seek>(
+    reader: &mut R,
+    field: &str,
+    selected_ids: Option<&BTreeSet<i64>>,
+    tensor_read_mode: TensorReadMode,
+    check_index: impl FnOnce(&[(i64, usize)]) -> Result<()>,
+) -> Result<BTreeMap<i64, NativeRnnModuleState>> {
     let len = bin_read_usize(reader, field)?;
     let mut index = bin_vec_with_capacity(len, field)?;
     for item_index in 0..len {
@@ -1808,6 +1882,7 @@ fn bin_read_indexed_state_map<R: Read + Seek>(
         let byte_len = bin_read_usize(reader, &format!("{field}[{identity}].byte_len"))?;
         index.push((identity, byte_len));
     }
+    check_index(&index)?;
 
     let data_start = reader.stream_position().map_err(|err| {
         candle_core::Error::msg(format!(
@@ -2259,7 +2334,7 @@ fn bin_read_tensor<R: Read>(
     };
     // Validate at the tensor boundary, not in the bit-preserving float decoder.
     // Restore stages all loaded tensors before publishing any runtime state.
-    if values.iter().any(|value| !value.is_finite()) {
+    if !all_finite_f32(&values) {
         bail!("{field} contains a non-finite FP32 value");
     }
     if matches!(tensor_read_mode, TensorReadMode::BulkToHalf) {
@@ -2267,6 +2342,18 @@ fn bin_read_tensor<R: Read>(
         return Tensor::from_vec(values, Shape::from_dims(&dims), &Device::Cpu);
     }
     Tensor::from_vec(values, Shape::from_dims(&dims), &Device::Cpu)
+}
+
+/// Whether every value is finite: no exponent field is all ones. A restore
+/// tests every stored float, so whole blocks are folded without an early
+/// exit, which the compiler turns into vector code.
+fn all_finite_f32(values: &[f32]) -> bool {
+    const EXPONENT: u32 = 0x7f80_0000;
+    values.chunks(256).all(|block| {
+        block.iter().fold(0u32, |bad, value| {
+            bad | u32::from(value.to_bits() & EXPONENT == EXPONENT)
+        }) == 0
+    })
 }
 
 fn bin_read_f32_vec_bulk<R: Read>(
@@ -2766,7 +2853,14 @@ mod tests {
 
     #[test]
     fn checkpoint_storage_metadata_cannot_relabel_precision_or_container() {
-        for (version, precision) in [(2, "fp32"), (4, "fp32"), (5, "fp16"), (6, "fp16")] {
+        for (version, precision) in [
+            (2, "fp32"),
+            (5, "fp16"),
+            (7, "fp32"),
+            (8, "fp16"),
+            (9, "fp32"),
+            (10, "fp16"),
+        ] {
             let metadata = serde_json::json!({"state_precision": precision, "storage_format": format!("rwkv-p-rust-checkpoint-bin-v{version}")});
             validate_storage_metadata(&serde_json::to_vec(&metadata).unwrap(), version).unwrap();
             let mut changed = metadata.clone();
@@ -2780,6 +2874,23 @@ mod tests {
             assert!(
                 validate_storage_metadata(&serde_json::to_vec(&changed).unwrap(), version).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn removed_v5o_containers_are_refused_by_name() {
+        for version in [4u32, 6] {
+            let mut bytes = CHECKPOINT_BIN_MAGIC.to_vec();
+            bytes.extend_from_slice(&version.to_le_bytes());
+            let error =
+                restore_runtime_checkpoint_bin(&mut Cursor::new(bytes), &mut empty_runtime(), None)
+                    .unwrap_err()
+                    .to_string();
+            assert!(
+                error.contains(&format!("V5o checkpoint (version {version})")),
+                "{error}"
+            );
+            assert!(error.contains(V5O_REMOVED_MESSAGE), "{error}");
         }
     }
 
@@ -3050,6 +3161,7 @@ mod tests {
         std::fs::write(&destination, b"previous-good-checkpoint").unwrap();
         let error = write_merged_checkpoint_bin_path(
             &backing,
+            &test_metadata_json(&partial),
             &destination,
             test_metadata_json(&partial),
             &partial,
@@ -3585,6 +3697,7 @@ mod tests {
         let mut output = Cursor::new(Vec::new());
         let error = write_merged_runtime_checkpoint_bin(
             &mut Cursor::new(valid_backing.as_slice()),
+            &valid_metadata,
             &mut output,
             LEGACY_TEST_METADATA_JSON,
             &runtime,
@@ -3604,6 +3717,7 @@ mod tests {
         ENTITY_STATE_READ_COUNT.with(|count| count.set(0));
         let error = write_merged_runtime_checkpoint_bin(
             &mut Cursor::new(mismatched_backing),
+            &valid_metadata,
             &mut output,
             &valid_metadata,
             &runtime,
@@ -3613,6 +3727,56 @@ mod tests {
         assert!(error.to_string().contains("artifact_sha256"));
         assert!(output.into_inner().is_empty());
         ENTITY_STATE_READ_COUNT.with(|count| assert_eq!(count.get(), 0));
+    }
+
+    #[test]
+    fn a_merge_over_another_history_is_refused_before_output() {
+        let runtime = runtime_with_recurrent_state();
+        let metadata = test_metadata_json(&runtime);
+        let scope = CheckpointScope {
+            card_ids: BTreeSet::from([TEST_CARD_ID]),
+            note_ids: BTreeSet::from([TEST_NOTE_ID]),
+            deck_ids: BTreeSet::from([TEST_DECK_ID]),
+            preset_ids: BTreeSet::from([TEST_PRESET_ID]),
+        };
+        let merge = |backing_metadata: &serde_json::Value, expected: &serde_json::Value| {
+            let backing =
+                raw_checkpoint_bytes(&runtime, &serde_json::to_vec(backing_metadata).unwrap());
+            let mut output = Cursor::new(Vec::new());
+            let result = write_merged_runtime_checkpoint_bin(
+                &mut Cursor::new(backing),
+                &serde_json::to_vec(expected).unwrap(),
+                &mut output,
+                &metadata,
+                &runtime,
+                &scope,
+            );
+            (result, output.into_inner())
+        };
+        let loaded = test_metadata_value(&runtime);
+        assert!(merge(&loaded, &loaded).0.is_ok());
+        for (field, value) in [
+            ("processed_review_count", serde_json::json!(1)),
+            ("last_review_id", serde_json::json!(7)),
+            ("history_fingerprint", serde_json::json!({"digest": "x"})),
+            // A field the file no longer records.
+            ("history_fingerprint", serde_json::Value::Null),
+        ] {
+            let mut changed = loaded.clone();
+            changed[field] = value;
+            for (found, expected) in [(&changed, &loaded), (&loaded, &changed)] {
+                let (result, output) = merge(found, expected);
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("now holds another state"), "{error}");
+                assert!(output.is_empty());
+            }
+        }
+        // Metadata that says nothing about the history (a model path, the
+        // time of a save) does not matter; an absent field equals null.
+        let mut moved = loaded.clone();
+        moved["model_path"] = serde_json::json!("/elsewhere/model.safetensors");
+        moved["last_review_id"] = serde_json::Value::Null;
+        assert!(merge(&moved, &loaded).0.is_ok());
     }
 
     #[test]
@@ -3658,6 +3822,7 @@ mod tests {
         };
         write_merged_checkpoint_bin_path(
             &backing,
+            &test_metadata_json(&runtime),
             &destination,
             test_metadata_json(&runtime),
             &runtime,
@@ -3765,7 +3930,7 @@ mod tests {
         let empty = empty_runtime();
         let empty_metadata = test_metadata_json(&empty);
         assert_eq!(
-            expected_checkpoint_bin_size(&empty.rnn, empty_metadata.len(), 0, 0, 0, 0).unwrap(),
+            expected_checkpoint_bin_size(&empty.rnn, empty_metadata.len(), 0, 0, 0, 0, 0).unwrap(),
             checkpoint_bytes(&empty).len()
         );
 
@@ -3777,7 +3942,7 @@ mod tests {
         assert_eq!(populated.rnn.deck_states.len(), 2);
         assert_eq!(populated.rnn.preset_states.len(), 2);
         assert_eq!(
-            expected_checkpoint_bin_size(&populated.rnn, populated_metadata.len(), 2, 2, 2, 2,)
+            expected_checkpoint_bin_size(&populated.rnn, populated_metadata.len(), 2, 2, 2, 2, 0,)
                 .unwrap(),
             checkpoint_bytes(&populated).len()
         );
@@ -3807,15 +3972,15 @@ mod tests {
         let runtime = empty_runtime();
         let metadata = test_metadata_json(&runtime);
         let error =
-            expected_checkpoint_bin_size(&runtime.rnn, metadata.len(), 0, 1, 0, 0).unwrap_err();
+            expected_checkpoint_bin_size(&runtime.rnn, metadata.len(), 0, 1, 0, 0, 0).unwrap_err();
         assert!(error.to_string().contains("when card_count is zero"));
 
         let error =
-            expected_checkpoint_bin_size(&runtime.rnn, metadata.len(), 1, 0, 1, 1).unwrap_err();
+            expected_checkpoint_bin_size(&runtime.rnn, metadata.len(), 1, 0, 1, 1, 0).unwrap_err();
         assert!(error.to_string().contains("normalized placeholders"));
 
         assert!(
-            expected_checkpoint_bin_size(&runtime.rnn, metadata.len(), usize::MAX, 1, 1, 1,)
+            expected_checkpoint_bin_size(&runtime.rnn, metadata.len(), usize::MAX, 1, 1, 1, 0,)
                 .is_err()
         );
     }
@@ -3856,6 +4021,58 @@ mod tests {
                 .collect::<Vec<_>>(),
             bulk.iter().map(|value| value.to_bits()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn the_block_wise_finiteness_test_agrees_with_the_scalar_one() {
+        let finite = [
+            0.0,
+            -0.0,
+            1.5,
+            f32::MAX,
+            f32::MIN,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::from_bits(0x7f7f_ffff),
+            f32::from_bits(0xff7f_ffff),
+        ];
+        let invalid = [
+            f32::NAN,
+            -f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(0x7f80_0001),
+            f32::from_bits(0xffc0_0000),
+        ];
+        // Lengths on both sides of the block size, and the invalid value at
+        // every place of the first and the last block.
+        for len in [0usize, 1, 2, 255, 256, 257, 511, 512, 513, 1000] {
+            let values: Vec<f32> = (0..len).map(|i| finite[i % finite.len()]).collect();
+            assert!(all_finite_f32(&values), "{len}");
+            assert_eq!(
+                all_finite_f32(&values),
+                values.iter().all(|value| value.is_finite())
+            );
+            for &bad in &invalid {
+                for at in (0..len.min(256)).chain(len.saturating_sub(256)..len) {
+                    let mut values = values.clone();
+                    values[at] = bad;
+                    assert!(!all_finite_f32(&values), "{len} {at} {:#x}", bad.to_bits());
+                }
+            }
+        }
+        // Every exponent: only the all-ones exponent is not finite.
+        for exponent in 0..=255u32 {
+            for rest in [0u32, 1, 0x40_0000, 0x7f_ffff, 0x8000_0000, 0x807f_ffff] {
+                let value = f32::from_bits((exponent << 23) | rest);
+                assert_eq!(
+                    all_finite_f32(&[value]),
+                    value.is_finite(),
+                    "{:#x}",
+                    value.to_bits()
+                );
+            }
+        }
     }
 
     #[test]
@@ -4233,6 +4450,7 @@ mod tests {
         let metadata = test_metadata_json(&restored);
         let error = write_merged_runtime_checkpoint_bin(
             &mut Cursor::new(checkpoint),
+            &metadata,
             &mut output,
             &metadata,
             &restored,
@@ -4293,6 +4511,7 @@ mod tests {
         let metadata = test_metadata_json(&partial);
         write_merged_runtime_checkpoint_bin(
             &mut Cursor::new(backing.as_slice()),
+            &metadata,
             &mut merged,
             &metadata,
             &partial,
@@ -4309,6 +4528,7 @@ mod tests {
         let mut flat_merged = Cursor::new(Vec::new());
         write_merged_runtime_checkpoint_bin(
             &mut Cursor::new(backing),
+            &metadata,
             &mut flat_merged,
             &metadata,
             &partial,
@@ -4403,9 +4623,8 @@ mod tests {
     fn empty_runtime() -> NativeRuntime {
         NativeRuntime {
             deterministic: FeatureState::with_torch_seed(5489),
-            v5o_state: None,
             v2o_state: None,
-            v5o_seed: 5489,
+            id_encoding_seed: 5489,
             rnn: NativeRnn::from_checkpoint(model_path()).unwrap(),
             undo_stack: Default::default(),
             undo_limit: 30,
@@ -4596,7 +4815,7 @@ mod tests {
     }
 
     fn prediction_logits(runtime: &NativeRuntime) -> Vec<Vec<f32>> {
-        let weights = runtime.rnn.v1_weights().unwrap();
+        let weights = runtime.rnn.v1_weights();
         let (_, feature_dim) = weights.features2card.input_linear.weight.dims2().unwrap();
         let features = Tensor::from_vec(
             (0..feature_dim)

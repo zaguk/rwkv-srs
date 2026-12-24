@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "policy_id": "rwkv-srs-rust-python-public",
-  "policy_version": 68,
+  "policy_version": 72,
   "source_repository": "rwkv-srs",
-  "tracked_paths_sha256": "44064b5005ac69b4238543498fc6a4063d13472c577ed4294b858cd9fee8b3e6",
+  "tracked_paths_sha256": "5d151135ab859a49054b11f5e50078318b98b8ab81f409ab54976f1f7ad9772d",
   "rules": [
     {
       "id": "public-root-build",
@@ -32,7 +32,7 @@
         "docs/PUBLIC_RELEASE.md",
         "docs/RELEASE_NOTES.md",
         "docs/V2O_DOWNSTREAM_INTEGRATION.md",
-        "docs/V5O_DOWNSTREAM_INTEGRATION.md"
+        "docs/V3O_DOWNSTREAM_INTEGRATION.md"
       ]
     },
     {
@@ -59,13 +59,11 @@
         "src/rwkv_srs/_rust.py",
         "src/rwkv_srs/backends/__init__.py",
         "src/rwkv_srs/backends/_v2o.py",
-        "src/rwkv_srs/backends/_v5o.py",
         "src/rwkv_srs/backends/rust.py",
         "src/rwkv_srs/live.py",
         "src/rwkv_srs/prediction_batch.py",
         "src/rwkv_srs/review_batch.py",
-        "src/rwkv_srs/v2o_batch.py",
-        "src/rwkv_srs/v5o_batch.py"
+        "src/rwkv_srs/v2o_batch.py"
       ]
     },
     {
@@ -106,13 +104,10 @@
         "tests/fixtures/models/rwkv-p-v2o-e15/PROVENANCE.md",
         "tests/fixtures/models/rwkv-p-v2o-e15/model/tensor_manifest.json",
         "tests/fixtures/models/rwkv-p-v2o-e15/model/v2o-w1-9000e15.safetensors",
-        "tests/fixtures/models/rwkv-p-v5o/CONTRACT.json",
-        "tests/fixtures/models/rwkv-p-v5o/PROVENANCE.md",
-        "tests/fixtures/models/rwkv-p-v5o/model/feature_order.json",
-        "tests/fixtures/models/rwkv-p-v5o/model/model_config.json",
-        "tests/fixtures/models/rwkv-p-v5o/model/temporal_statistics.json",
-        "tests/fixtures/models/rwkv-p-v5o/model/tensor_manifest.json",
-        "tests/fixtures/models/rwkv-p-v5o/model/v5o-a.safetensors"
+        "tests/fixtures/models/rwkv-p-v3o/CONTRACT.json",
+        "tests/fixtures/models/rwkv-p-v3o/PROVENANCE.md",
+        "tests/fixtures/models/rwkv-p-v3o/model/tensor_manifest.json",
+        "tests/fixtures/models/rwkv-p-v3o/model/v3o-acd-sym-w1-9900.safetensors"
       ]
     },
     {
@@ -179,8 +174,7 @@
         "docs/SUMMARY.md",
         "docs/V1_V5O_PERFORMANCE_PORT_AUDIT.md",
         "docs/V2O_IMPLEMENTATION_PLAN.md",
-        "docs/V5O_FP16_PARITY_20261014.md",
-        "docs/V5O_IMPLEMENTATION_PLAN.md"
+        "docs/V3O_IMPLEMENTATION_PLAN.md"
       ]
     },
     {
@@ -201,17 +195,15 @@
         "scripts/build_rust_release_extension.sh",
         "scripts/convert_rwkv_srs_weights.py",
         "scripts/convert_v2o_weights.py",
+        "scripts/convert_v3o_weights.py",
         "scripts/generate_v2o_release_fixture.py",
-        "scripts/generate_v5o_causal_fixture.py",
+        "scripts/generate_v3o_release_fixture.py",
         "scripts/manual_source_export.py",
         "scripts/prepare_srs_benchmark_checkout.py",
         "scripts/profile_rust_predict.py",
         "scripts/profile_rust_process.py",
-        "scripts/qualify_v5o_native.py",
-        "scripts/qualify_v5o_population.py",
-        "scripts/qualify_v5o_reference.py",
         "scripts/v2o_v1_exactness.py",
-        "scripts/v5o_population_reference.py"
+        "scripts/v3o_v2o_exactness.py"
       ]
     },
     {
@@ -252,7 +244,7 @@
         "tests/tools/",
         "tests/torch/",
         "tests/v2o/",
-        "tests/v5o/"
+        "tests/v3o/"
       ]
     }
   ]

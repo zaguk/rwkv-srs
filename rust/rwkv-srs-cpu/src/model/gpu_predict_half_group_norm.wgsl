@@ -15,6 +15,18 @@ fn half_head_sum32(value: Math) -> Math {
     return sum;
 }
 
+// The same reduction in FP32, for normalization statistics: squares and sums
+// of halves cannot overflow it in any order (gpu_predict_half_norm.wgsl).
+fn half_head_statistic_sum32(value: f32) -> f32 {
+    var sum = value;
+    sum += subgroupShuffleXor(sum, 16u);
+    sum += subgroupShuffleXor(sum, 8u);
+    sum += subgroupShuffleXor(sum, 4u);
+    sum += subgroupShuffleXor(sum, 2u);
+    sum += subgroupShuffleXor(sum, 1u);
+    return sum;
+}
+
 fn half_shared_group_norm_and_bonus(layer_info: LayerMeta) {
     let channel = half_head_lane;
     var slot = 0u;
@@ -23,15 +35,18 @@ fn half_shared_group_norm_and_bonus(layer_info: LayerMeta) {
         let row_large_base = slot * LARGE_STRIDE;
         let row_extra_base = slot * EXTRA_STRIDE;
         let out_index = row_extra_base + OUT_OFFSET + channel;
-        let original = extra[out_index];
-        let mean = half_head_sum32(original) / Math(HEAD_SIZE);
+        let original = f32(extra[out_index]);
+        let mean = half_head_statistic_sum32(original) / f32(HEAD_SIZE);
         let centered = original - mean;
-        let scaled = centered * inverseSqrt(Math(HEAD_SIZE));
-        let variance = half_head_sum32(scaled * scaled);
+        let variance = half_head_statistic_sum32(centered * centered) / f32(HEAD_SIZE);
         let inverse_std = inverseSqrt(variance + 0.00064);
-        let normalized = centered * inverse_std
-            * normalization_weight(layer_info.gn_w + channel)
-            + Math(model_weights[layer_info.gn_b + channel]);
+        // At most sqrt(HEAD_SIZE) times the weight, plus the bias: it fits a
+        // half.
+        let normalized = Math(
+            centered * inverse_std
+                * model_metadata.normalization_weights[layer_info.gn_w + channel]
+                + f32(model_weights[layer_info.gn_b + channel]),
+        );
         let bonus = half_head_sum32(bounded_product3(
             tmp0[row_large_base + R_OFFSET + channel],
             Math(model_weights[layer_info.bonus + channel]),

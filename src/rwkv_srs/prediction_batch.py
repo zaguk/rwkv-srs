@@ -25,9 +25,9 @@ def _native_prediction_batch_type() -> Any:
 class PredictionBatch:
     """Immutable Rust-owned inputs for repeated high-throughput prediction.
 
-    This compact record is the frozen V1 transport. V5o callers use
-    :class:`~rwkv_srs.V5oReviewBatch`, whose separate versioned schema retains
-    exact timestamp context.
+    This compact record is the frozen V1 transport. V2o and V3o callers use
+    :class:`~rwkv_srs.V2oReviewBatch`, whose separate schema holds raw revlog
+    rows or exact-time queries.
 
     ``PredictionBatch(reviews)`` normalizes ordinary mappings once. A caller
     that already owns columnar data can use :meth:`from_buffer` with this

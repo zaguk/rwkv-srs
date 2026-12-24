@@ -1,5 +1,5 @@
-//! Version-neutral primitives shared by the frozen V1 and binary-model history
-//! fingerprint canonicalizers.
+//! Version-neutral primitives shared by the history fingerprint
+//! canonicalizers.
 //!
 //! Field selection and ordering remain in each schema-specific batch module;
 //! only byte-identical scalar formatting and SHA-256 hex handling live here.

@@ -8,7 +8,6 @@ mod features;
 mod id_encoding;
 #[macro_use]
 mod profile;
-pub(crate) mod binary_model;
 mod gpu;
 mod model;
 pub mod model_weights;
@@ -19,7 +18,7 @@ mod state;
 mod state_precision;
 mod tensor_io;
 pub(crate) mod v2o;
-pub mod v5o;
+pub(crate) mod v3o;
 pub mod weights;
 
 use std::path::PathBuf;
@@ -44,7 +43,7 @@ fn build_profile() -> &'static str {
 
 #[pyfunction]
 fn native_api_version() -> u32 {
-    81
+    87
 }
 
 pub(crate) fn model_artifact_info_to_pydict(
@@ -112,8 +111,13 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
         v2o::qualification::v2o_qualification_snapshot,
         module
     )?)?;
+    module.add_function(wrap_pyfunction!(
+        v3o::qualification::v3o_qualification_blocks,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(v2o::pack::v2o_pack_int_rows, module)?)?;
     module.add_function(wrap_pyfunction!(model::v2o_qualification_oracle, module)?)?;
+    module.add_function(wrap_pyfunction!(model::v3o_qualification_oracle, module)?)?;
     module.add_function(wrap_pyfunction!(model::v2o_history_fingerprint, module)?)?;
     module.add_function(wrap_pyfunction!(
         v2o::qualification::v2o_qualification_incremental,
@@ -169,7 +173,6 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<model::NativeRuntime>()?;
     module.add_class::<model::NativePredictionBatch>()?;
     module.add_class::<model::NativeReviewBatch>()?;
-    module.add_class::<model::NativeV5oReviewBatch>()?;
     module.add_class::<py_state::DeterministicState>()?;
     Ok(())
 }

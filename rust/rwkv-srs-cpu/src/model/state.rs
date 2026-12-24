@@ -446,20 +446,36 @@ impl<'a> BorrowedPredictState<'a> {
     pub(super) fn from_modules(
         modules: [Vec<&'a NativeRnnModuleState>; SRS_REVIEW_STATE_MODULES],
         allow_short_burst_broadcast: bool,
+        profile: Option<&mut StateInputProfile>,
+    ) -> Result<Self> {
+        Self::from_named_modules(
+            modules
+                .into_iter()
+                .zip([
+                    "card_states",
+                    "note_states",
+                    "deck_states",
+                    "preset_states",
+                    "global_state",
+                ])
+                .collect(),
+            allow_short_burst_broadcast,
+            profile,
+        )
+    }
+
+    /// The same inputs for any number of streams, in the caller's order.
+    pub(super) fn from_named_modules(
+        modules: Vec<(Vec<&'a NativeRnnModuleState>, &'static str)>,
+        allow_short_burst_broadcast: bool,
         mut profile: Option<&mut StateInputProfile>,
     ) -> Result<Self> {
         let mut output = Self {
-            time_shift: Vec::with_capacity(SRS_REVIEW_STATE_MODULES),
-            wkv_rows: Vec::with_capacity(SRS_REVIEW_STATE_MODULES),
-            channel_shift: Vec::with_capacity(SRS_REVIEW_STATE_MODULES),
+            time_shift: Vec::with_capacity(modules.len()),
+            wkv_rows: Vec::with_capacity(modules.len()),
+            channel_shift: Vec::with_capacity(modules.len()),
         };
-        for (states, name) in modules.into_iter().zip([
-            "card_states",
-            "note_states",
-            "deck_states",
-            "preset_states",
-            "global_state",
-        ]) {
+        for (states, name) in modules {
             let layers = batch_module_layer_count(&states, name)?;
             let mut time = Vec::with_capacity(layers);
             let mut wkv = Vec::with_capacity(layers);
@@ -518,7 +534,10 @@ impl<'a> BorrowedPredictState<'a> {
     }
 }
 
-fn batch_module_layer_count(states: &[&NativeRnnModuleState], name: &str) -> Result<usize> {
+pub(super) fn batch_module_layer_count(
+    states: &[&NativeRnnModuleState],
+    name: &str,
+) -> Result<usize> {
     let first = states
         .first()
         .ok_or_else(|| candle_core::Error::msg(format!("{name} batch state is empty")))?;
@@ -696,6 +715,124 @@ pub(super) fn batched_module_state_with_half_loading(
     }
 
     Ok((time_x_shift, time_state, channel_state))
+}
+
+/// One layer of `batched_module_state_with_half_loading`: the packed x-shift,
+/// state and channel-shift batches of `layer_index`, by the same packing.
+///
+/// A schedule that interleaves the streams' layers packs each layer right
+/// before its visit, so one layer's batch is live at a time instead of every
+/// layer of every stream. The caller has checked the layer count
+/// (`batch_module_layer_count`).
+pub(super) fn batched_layer_state_with_half_loading(
+    states: &[&NativeRnnModuleState],
+    name: &str,
+    layer_index: usize,
+    allow_short_burst_broadcast: bool,
+    direct_half: bool,
+) -> Result<(Tensor, Tensor, Tensor)> {
+    let allow_short_burst_broadcast =
+        allow_short_burst_broadcast && states.len() <= SHORT_BURST_BROADCAST_MAX_BATCH;
+    let (time_x_shift, _) = pack_state_layer(
+        states,
+        |state| &state.time_x_shift_b1c_by_layer[layer_index],
+        name,
+        "time_x_shift_b1c_by_layer",
+        layer_index,
+        allow_short_burst_broadcast,
+        direct_half,
+    )?;
+    let (time_state, _) = pack_state_layer(
+        states,
+        |state| &state.time_state_b1hkk_by_layer[layer_index],
+        name,
+        "time_state_b1hkk_by_layer",
+        layer_index,
+        allow_short_burst_broadcast,
+        direct_half,
+    )?;
+    let (channel_state, _) = pack_state_layer(
+        states,
+        |state| &state.channel_state_b1c_by_layer[layer_index],
+        name,
+        "channel_state_b1c_by_layer",
+        layer_index,
+        allow_short_burst_broadcast,
+        direct_half,
+    )?;
+    Ok((time_x_shift, time_state, channel_state))
+}
+
+#[cfg(test)]
+mod layer_pack_tests {
+    use super::*;
+    use candle_core::{DType, Device};
+
+    fn module(seed: f32, dtype: DType, layers: usize) -> Result<NativeRnnModuleState> {
+        let tensor = |shape: &[usize], offset: f32| -> Result<Tensor> {
+            let count: usize = shape.iter().product();
+            let values: Vec<f32> = (0..count).map(|i| seed + offset + i as f32 / 8.0).collect();
+            Tensor::from_vec(values, shape, &Device::Cpu)?.to_dtype(dtype)
+        };
+        Ok(NativeRnnModuleState {
+            time_x_shift_b1c_by_layer: (0..layers)
+                .map(|layer| tensor(&[1, 1, 4], layer as f32))
+                .collect::<Result<_>>()?,
+            time_state_b1hkk_by_layer: (0..layers)
+                .map(|layer| tensor(&[1, 1, 2, 2, 2], 10.0 + layer as f32))
+                .collect::<Result<_>>()?,
+            channel_state_b1c_by_layer: (0..layers)
+                .map(|layer| tensor(&[1, 1, 4], 20.0 + layer as f32))
+                .collect::<Result<_>>()?,
+        })
+    }
+
+    fn bits(tensor: &Tensor) -> Result<(DType, Vec<usize>, Vec<u32>)> {
+        let values = tensor
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        Ok((
+            tensor.dtype(),
+            tensor.dims().to_vec(),
+            values.into_iter().map(f32::to_bits).collect(),
+        ))
+    }
+
+    #[test]
+    fn one_layer_packs_as_that_layer_of_the_whole_module() -> Result<()> {
+        for dtype in [DType::F32, DType::F16] {
+            let a = module(0.0, dtype, 3)?;
+            let b = module(100.0, dtype, 3)?;
+            // rows of different entities, and rows of one entity (broadcast)
+            for states in [vec![&a, &b, &a], vec![&a, &a]] {
+                for direct_half in [false, true] {
+                    for broadcast in [false, true] {
+                        let whole = batched_module_state_with_half_loading(
+                            &states,
+                            "test",
+                            broadcast,
+                            None,
+                            direct_half,
+                        )?;
+                        for layer in 0..3 {
+                            let one = batched_layer_state_with_half_loading(
+                                &states,
+                                "test",
+                                layer,
+                                broadcast,
+                                direct_half,
+                            )?;
+                            assert_eq!(bits(&one.0)?, bits(&whole.0[layer])?);
+                            assert_eq!(bits(&one.1)?, bits(&whole.1[layer])?);
+                            assert_eq!(bits(&one.2)?, bits(&whole.2[layer])?);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn record_state_pack(

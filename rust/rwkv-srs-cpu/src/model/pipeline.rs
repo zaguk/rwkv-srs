@@ -225,7 +225,7 @@ fn process_review_inputs_pipeline_with_state_impl_deferred(
         ));
     }
     rnn.materialize_flat_cpu_state().map_err(py_value_error)?;
-    let weights = rnn.v1_weights().map_err(py_value_error)?;
+    let weights = rnn.v1_weights();
     if weights.rwkv_modules.len() != PIPELINE_STAGE_COUNT {
         return Err(py_value_error(format!(
             "fast process pipeline expected {PIPELINE_STAGE_COUNT} RWKV modules, got {}",

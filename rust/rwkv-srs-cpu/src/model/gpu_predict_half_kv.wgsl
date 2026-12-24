@@ -13,8 +13,15 @@ fn shared_normalize_kv(lane: u32) {
         let v_index = row_large_base + V_OFFSET + channel;
         let k = tmp0[k_index];
         let v = tmp0[v_index];
-        let k_norm = max(sqrt(half_head_sum32(k * k)), 0.000000059604645);
-        let v_norm = max(sqrt(half_head_sum32(v * v)), 0.000000059604645);
+        // Squares and their sums in FP32 (gpu_predict_half_norm.wgsl).
+        let k_norm = Math(max(
+            sqrt(half_head_statistic_sum32(f32(k) * f32(k))),
+            0.000000059604645,
+        ));
+        let v_norm = Math(max(
+            sqrt(half_head_statistic_sum32(f32(v) * f32(v))),
+            0.000000059604645,
+        ));
         let k_scale = extra[row_extra_base + AUX_OFFSET + head];
         let v_scale = extra[row_extra_base + AUX_OFFSET + HEADS + head];
         let deformed = k / k_norm * k_scale;

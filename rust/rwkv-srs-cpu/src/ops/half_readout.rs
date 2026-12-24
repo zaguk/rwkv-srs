@@ -190,19 +190,17 @@ unsafe fn output_head_algebraic(
     let key_readout = prepare_algebraic_query_avx2_fma(query, r, k, w, a, k_deformed);
     let direct_sum =
         recurrence_direct_horizontal_sum_enabled() && fast_avx2_horizontal_sum_enabled();
-    half_matrix_readout_avx2_fma::<true>(state, out, query, v, key_readout, direct_sum);
+    half_matrix_readout_avx2_fma(state, out, query, v, key_readout, direct_sum);
 }
 
-/// Shared half-storage / FP32 matrix readout. V1 retains its configured
-/// recurrence reduction; V5o uses its fixed left-to-right lane reduction and
-/// must never initialize or consult V1's process-wide arithmetic profile.
+/// Half-storage / FP32 matrix readout with the configured recurrence reduction.
 ///
 /// # Safety
 /// The caller must check AVX2/FMA/F16C and provide a square `out.len()` state
 /// matrix with matching query/value vectors. No state is written.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(crate) unsafe fn half_matrix_readout_avx2_fma<const USE_V1_REDUCTION: bool>(
+unsafe fn half_matrix_readout_avx2_fma(
     state: &[half::f16],
     out: &mut [f32],
     query: &[f32],
@@ -229,13 +227,7 @@ pub(crate) unsafe fn half_matrix_readout_avx2_fma<const USE_V1_REDUCTION: bool>(
             );
             index += 8;
         }
-        let mut value = if USE_V1_REDUCTION {
-            horizontal_sum_avx2_recurrence(accumulator, direct_sum)
-        } else {
-            let mut lanes = [0.0f32; 8];
-            x86_arch::_mm256_storeu_ps(lanes.as_mut_ptr(), accumulator);
-            lanes.into_iter().sum::<f32>()
-        };
+        let mut value = horizontal_sum_avx2_recurrence(accumulator, direct_sum);
         while index < width {
             value += state_row[index].to_f32() * query[index];
             index += 1;

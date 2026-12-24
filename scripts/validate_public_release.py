@@ -8,6 +8,7 @@ from collections import deque
 import hashlib
 import os
 from pathlib import Path
+from typing import NamedTuple
 import platform
 import shutil
 import subprocess
@@ -80,8 +81,7 @@ REQUIRED_SDIST_SUFFIXES = (
     "tests/release/test_import_contract.py",
     "tests/release/test_execution_modes.py",
     "tests/release/test_model_distribution.py",
-    "tests/release/test_v5o_distribution.py",
-    "tests/release/test_v2o_distribution.py",
+    "tests/release/test_raw_collection_distribution.py",
     "tests/release/test_release_matrix_contract.py",
     "tests/release/test_runtime_contract.py",
     "tests/release/test_state_precision.py",
@@ -89,10 +89,9 @@ REQUIRED_SDIST_SUFFIXES = (
     "rust/rwkv-srs-cpu/src/state_precision.rs",
     "rust/rwkv-srs-cpu/src/state_precision.wgsl",
     "tests/release/fixtures/PROVENANCE.json",
-    "tests/release/fixtures/v5o_frozen_outputs.json",
-    "tests/release/fixtures/v5o_fp16_frozen_outputs.json",
     "tests/release/fixtures/v2o_frozen_outputs.json",
     "tests/release/fixtures/v2o_e15_frozen_outputs.json",
+    "tests/release/fixtures/v3o_frozen_outputs.json",
 )
 CARGO_TEST_MODEL_NAMES = (
     "RWKV_trained_on_101_4999.safetensors",
@@ -102,27 +101,37 @@ DOWNSTREAM_MODEL_ID = "RWKV_trained_on_101_4999"
 DOWNSTREAM_MODEL_RELATIVE = Path(
     "tests/fixtures/models/RWKV_trained_on_101_4999.safetensors"
 )
-DOWNSTREAM_V5O_MODEL_ID = "rwkv-p-v5o"
-DOWNSTREAM_V5O_MODEL_RELATIVE = Path(
-    "tests/fixtures/models/rwkv-p-v5o/model/v5o-a.safetensors"
-)
-DOWNSTREAM_V5O_REFERENCE_RELATIVE = Path(
-    "tests/release/fixtures/v5o_frozen_outputs.json"
-)
-DOWNSTREAM_V2O_MODEL_ID = "rwkv-p-v2o"
-DOWNSTREAM_V2O_MODEL_RELATIVE = Path(
-    "tests/fixtures/models/rwkv-p-v2o/model/v2o-w1-9000.safetensors"
-)
-DOWNSTREAM_V2O_REFERENCE_RELATIVE = Path(
-    "tests/release/fixtures/v2o_frozen_outputs.json"
-)
-# The second V2o weight set (the same run trained to 15 base epochs).
-DOWNSTREAM_V2O_E15_MODEL_ID = "rwkv-p-v2o-e15"
-DOWNSTREAM_V2O_E15_MODEL_RELATIVE = Path(
-    "tests/fixtures/models/rwkv-p-v2o-e15/model/v2o-w1-9000e15.safetensors"
-)
-DOWNSTREAM_V2O_E15_REFERENCE_RELATIVE = Path(
-    "tests/release/fixtures/v2o_e15_frozen_outputs.json"
+
+
+class RawCollectionOverlay(NamedTuple):
+    """A V2o or V3o weight set that the overlay tests, and its frozen reference."""
+
+    model_id: str
+    env_prefix: str
+    model: Path
+    reference: Path
+
+
+DOWNSTREAM_RAW_COLLECTION_MODELS = (
+    RawCollectionOverlay(
+        "rwkv-p-v2o",
+        "RWKV_SRS_RELEASE_V2O_",
+        Path("tests/fixtures/models/rwkv-p-v2o/model/v2o-w1-9000.safetensors"),
+        Path("tests/release/fixtures/v2o_frozen_outputs.json"),
+    ),
+    # The second V2o weight set (the same run trained to 15 base epochs).
+    RawCollectionOverlay(
+        "rwkv-p-v2o-e15",
+        "RWKV_SRS_RELEASE_V2O_E15_",
+        Path("tests/fixtures/models/rwkv-p-v2o-e15/model/v2o-w1-9000e15.safetensors"),
+        Path("tests/release/fixtures/v2o_e15_frozen_outputs.json"),
+    ),
+    RawCollectionOverlay(
+        "rwkv-p-v3o",
+        "RWKV_SRS_RELEASE_V3O_",
+        Path("tests/fixtures/models/rwkv-p-v3o/model/v3o-acd-sym-w1-9900.safetensors"),
+        Path("tests/release/fixtures/v3o_frozen_outputs.json"),
+    ),
 )
 
 
@@ -215,8 +224,7 @@ def _artifact_test_environment(source_roots: tuple[Path, ...]) -> dict[str, str]
         if name.startswith(
             (
                 "RWKV_SRS_RELEASE_PACKAGED_",
-                "RWKV_SRS_RELEASE_V5O_",
-                "RWKV_SRS_RELEASE_V2O_",
+                *(overlay.env_prefix for overlay in DOWNSTREAM_RAW_COLLECTION_MODELS),
             )
         ):
             env.pop(name)
@@ -268,52 +276,26 @@ def _test_downstream_model_packaging(
     source_roots: tuple[Path, ...],
 ) -> None:
     source_model = root / DOWNSTREAM_MODEL_RELATIVE
-    source_v5o_model = root / DOWNSTREAM_V5O_MODEL_RELATIVE
-    source_v5o_reference = root / DOWNSTREAM_V5O_REFERENCE_RELATIVE
-    source_v2o_model = root / DOWNSTREAM_V2O_MODEL_RELATIVE
-    source_v2o_reference = root / DOWNSTREAM_V2O_REFERENCE_RELATIVE
-    source_v2o_e15_model = root / DOWNSTREAM_V2O_E15_MODEL_RELATIVE
-    source_v2o_e15_reference = root / DOWNSTREAM_V2O_E15_REFERENCE_RELATIVE
-    missing = [
-        model
-        for model in (
-            source_model,
-            source_v5o_model,
-            source_v5o_reference,
-            source_v2o_model,
-            source_v2o_reference,
-            source_v2o_e15_model,
-            source_v2o_e15_reference,
-        )
-        if not model.is_file()
-    ]
+    sources = [source_model]
+    for overlay in DOWNSTREAM_RAW_COLLECTION_MODELS:
+        sources += [root / overlay.model, root / overlay.reference]
+    missing = [source for source in sources if not source.is_file()]
     if missing:
         raise RuntimeError(f"repository model is missing: {missing}")
 
     model_dir = _installed_pretrained_model_dir(python, cwd=test_root)
     model_dir.mkdir(parents=True, exist_ok=True)
-    packaged_model = model_dir / f"{DOWNSTREAM_MODEL_ID}.safetensors"
-    shutil.copy2(source_model, packaged_model)
-    shutil.copy2(source_v5o_model, model_dir / f"{DOWNSTREAM_V5O_MODEL_ID}.safetensors")
-    shutil.copy2(source_v2o_model, model_dir / f"{DOWNSTREAM_V2O_MODEL_ID}.safetensors")
-    shutil.copy2(
-        source_v2o_e15_model, model_dir / f"{DOWNSTREAM_V2O_E15_MODEL_ID}.safetensors"
-    )
-
     env = _artifact_test_environment(source_roots)
+    shutil.copy2(source_model, model_dir / f"{DOWNSTREAM_MODEL_ID}.safetensors")
     env["RWKV_SRS_RELEASE_PACKAGED_MODEL_ID"] = DOWNSTREAM_MODEL_ID
     env["RWKV_SRS_RELEASE_PACKAGED_MODEL_SHA256"] = _sha256(source_model)
-    env["RWKV_SRS_RELEASE_V5O_MODEL_ID"] = DOWNSTREAM_V5O_MODEL_ID
-    env["RWKV_SRS_RELEASE_V5O_MODEL_SHA256"] = _sha256(source_v5o_model)
-    env["RWKV_SRS_RELEASE_V5O_REFERENCE_SHA256"] = _sha256(source_v5o_reference)
-    env["RWKV_SRS_RELEASE_V2O_MODEL_ID"] = DOWNSTREAM_V2O_MODEL_ID
-    env["RWKV_SRS_RELEASE_V2O_MODEL_SHA256"] = _sha256(source_v2o_model)
-    env["RWKV_SRS_RELEASE_V2O_REFERENCE_SHA256"] = _sha256(source_v2o_reference)
-    env["RWKV_SRS_RELEASE_V2O_E15_MODEL_ID"] = DOWNSTREAM_V2O_E15_MODEL_ID
-    env["RWKV_SRS_RELEASE_V2O_E15_MODEL_SHA256"] = _sha256(source_v2o_e15_model)
-    env["RWKV_SRS_RELEASE_V2O_E15_REFERENCE_SHA256"] = _sha256(
-        source_v2o_e15_reference
-    )
+    for overlay in DOWNSTREAM_RAW_COLLECTION_MODELS:
+        shutil.copy2(
+            root / overlay.model, model_dir / f"{overlay.model_id}.safetensors"
+        )
+        env[overlay.env_prefix + "MODEL_ID"] = overlay.model_id
+        env[overlay.env_prefix + "MODEL_SHA256"] = _sha256(root / overlay.model)
+        env[overlay.env_prefix + "REFERENCE_SHA256"] = _sha256(root / overlay.reference)
     env.pop("RWKV_SRS_DISABLE_SIMD", None)
     env.pop("RWKV_SRS_SIMD_BACKEND", None)
     _run(
@@ -330,15 +312,13 @@ def _test_downstream_model_packaging(
         cwd=test_root,
         env=env,
     )
-    binary_model_tests = (
-        "tests/release/test_model_distribution.py",
-        "tests/release/test_v5o_distribution.py",
-        "tests/release/test_v2o_distribution.py",
+    raw_collection_tests = (
+        "tests/release/test_raw_collection_distribution.py",
         "-k",
-        "downstream_packaged_v5o or downstream_packaged_v2o",
+        "downstream_packaged_raw_collection",
     )
     _run(
-        [str(python), "-m", "pytest", "-q", *binary_model_tests],
+        [str(python), "-m", "pytest", "-q", *raw_collection_tests],
         cwd=test_root,
         env=env,
     )
@@ -346,7 +326,7 @@ def _test_downstream_model_packaging(
     scalar_env["RWKV_SRS_DISABLE_SIMD"] = "1"
     scalar_env.pop("RWKV_SRS_SIMD_BACKEND", None)
     _run(
-        [str(python), "-m", "pytest", "-q", *binary_model_tests],
+        [str(python), "-m", "pytest", "-q", *raw_collection_tests],
         cwd=test_root,
         env=scalar_env,
     )

@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import math
 import numbers
-from dataclasses import dataclass, replace as dataclass_replace
+import struct
+from dataclasses import (
+    dataclass,
+    fields as dataclass_fields,
+    replace as dataclass_replace,
+)
 from typing import Any, Literal, Mapping, Protocol, runtime_checkable
 
 from rwkv_srs._api_core import (
@@ -44,14 +49,11 @@ class LiveCandidateSeed:
     """Seed one generic candidate from the row used for its initial prediction.
 
     For V1, ``row`` is the ordinary prediction row and supplies initial elapsed
-    timing. V5o needs only ``card_id`` in the row: its retained runtime owns identities
-    and prior-review anchors, while the session's integer millisecond target
-    and rollover phase also determine the day. A V5o candidate must already
-    have retained answer state; the model has no cold-card prediction. Extra
-    prediction-row timing fields are ignored for convenient source ingestion.
-    User/global state is the owning runtime's implicit singleton, as in V1.
-    For V5o, the two fields retaining ``target_retrievability`` in their names
-    are immediate Pass-probability thresholds rather than curve targets.
+    timing. V2o and V3o need only ``card_id`` in the row: the runtime owns
+    identities and prior-review anchors, and the session's integer millisecond
+    target with the collection's rollover phase determines the day. For them the
+    two fields with ``target_retrievability`` in their names are immediate
+    Pass-probability thresholds rather than curve targets.
     ``random_key`` is caller-generated, session-stable ordering state used only
     by ``order="random"``; preserve it when reseeding the same candidate.
     """
@@ -68,7 +70,7 @@ class LiveSelection:
     """One compact candidate selected by a live refresh.
 
     The retained ``retrievability`` name is the generic ranking probability.
-    For V5o it is the immediate Pass probability rather than a curve value.
+    For V2o and V3o it is the immediate Pass probability rather than a curve value.
     """
 
     card_id: int
@@ -79,7 +81,13 @@ class LiveSelection:
 
 @dataclass(frozen=True, slots=True)
 class LiveRefreshResult:
-    """Compact refresh output; refreshed per-card rows remain native-owned."""
+    """Compact refresh output; refreshed per-card rows remain native-owned.
+
+    Every selected value is current: predicted after the latest answer at the
+    session's latest target. ``refreshed_count`` counts the refresh membership;
+    ``verified_count`` counts the extra predictions made because a pick's
+    stored value was older than that.
+    """
 
     generation: int
     refreshed_count: int
@@ -87,15 +95,16 @@ class LiveRefreshResult:
     active_count: int
     selected: tuple[LiveSelection, ...]
     next_retention_extra: float | None
+    verified_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class LiveCandidateSnapshot:
     """Explicit diagnostic snapshot for one live candidate.
 
-    ``last_review_finish_ms`` and ``query_timestamp_ms`` expose V5o's exact
-    timestamp anchors. They are ``None`` for V1, whose contract remains
-    floating-point seconds. A V5o identity-only seed has ``review_id=None``
+    ``last_review_finish_ms`` and ``query_timestamp_ms`` expose V2o's and V3o's
+    exact timestamp anchors. They are ``None`` for V1, whose contract remains
+    floating-point seconds. An identity-only seed has ``review_id=None``
     until an answer supplies an actual review ID to that candidate.
     """
 
@@ -373,7 +382,14 @@ def _refresh_result_from_mapping(value: Mapping[str, Any]) -> LiveRefreshResult:
             if value["next_retention_extra"] is None
             else float(value["next_retention_extra"])
         ),
+        verified_count=int(value.get("verified_count", 0)),
     )
+
+
+def _same_float(left: float, right: float) -> bool:
+    """Bit equality, as the native session compares targets (-0.0 != 0.0)."""
+
+    return struct.pack("<d", left) == struct.pack("<d", right)
 
 
 def _candidate_snapshot_from_mapping(value: Mapping[str, Any]) -> LiveCandidateSnapshot:
@@ -444,6 +460,8 @@ class _ReferenceCandidate:
     random_key: int
     status: LiveCandidateStatus
     slot: int
+    # Prediction epoch of ``prediction``; zero when it was never current.
+    epoch: int = 0
 
 
 class ReferenceLivePredictionSession:
@@ -490,6 +508,10 @@ class ReferenceLivePredictionSession:
         )
         self._retention_extra = 0.0
         self._generation = 1
+        # Same rule as the native session: a prediction is current when its
+        # epoch equals this one; a new target (or answer) moves to a new epoch.
+        self._prediction_epoch = 1
+        self._epoch_counter = 1
         self._by_id: dict[int, _ReferenceCandidate] = {}
         self._slots: list[_ReferenceCandidate] = []
         self._last_membership: tuple[int, ...] = ()
@@ -512,6 +534,7 @@ class ReferenceLivePredictionSession:
         for candidate, prediction in zip(self._slots, predictions):
             candidate.prediction = float(prediction)
             candidate.status = "active"
+            candidate.epoch = self._prediction_epoch
         self._initial_result = self._selection_result(
             select_limit=initial_select_limit,
             excluded_card_ids=set(),
@@ -590,28 +613,31 @@ class ReferenceLivePredictionSession:
         )
         if len(predictions) != len(transport):
             raise RuntimeError("reference live predictor returned the wrong row count")
-        for candidate, row, prediction in zip(transport, rows, predictions):
-            candidate.prediction = float(prediction)
-            candidate.query_timestamp_seconds = timestamp
-            candidate.query_day_offset = day
-            candidate.elapsed_days = float(row["elapsed_days"])
-            candidate.elapsed_seconds = float(row["elapsed_seconds"])
-            if candidate.status == "pending_refresh":
-                candidate.status = "active"
-            elif candidate.status == "excluded_pending_refresh":
-                candidate.status = "excluded"
+        journal: list[tuple[_ReferenceCandidate, _ReferenceCandidate]] = []
+        start = self._call_start()
+        if not (
+            _same_float(timestamp, self._target_timestamp)
+            and _same_float(day, self._target_day)
+        ):
+            self._advance_prediction_epoch()
         self._retention_extra = extra
         self._target_timestamp = timestamp
         self._target_day = day
+        self._apply_predictions(transport, rows, predictions, journal)
         self._generation += 1
         self._last_membership = tuple(candidate.card_id for candidate in membership)
         self._last_transport = tuple(candidate.card_id for candidate in transport)
 
-        return self._selection_result(
-            select_limit=limit,
-            excluded_card_ids=excluded,
-            refreshed_count=len(transport),
-        )
+        try:
+            return self._current_selection_result(
+                select_limit=limit,
+                excluded_card_ids=excluded,
+                refreshed_count=len(transport),
+                journal=journal,
+            )
+        except BaseException:
+            self._roll_back_call(start, journal)
+            raise
 
     def current_selection(
         self,
@@ -619,14 +645,27 @@ class ReferenceLivePredictionSession:
         select_limit: int = 2,
         exclude_card_ids: Any = (),
     ) -> LiveRefreshResult:
-        """Read the current rank without refreshing any predictions."""
+        """Read the current rank; re-predict any pick that is not current."""
 
         self._require_open()
-        return self._selection_result(
-            select_limit=_non_negative_int(select_limit, "select_limit"),
-            excluded_card_ids=set(_coerce_card_ids(exclude_card_ids)),
-            refreshed_count=0,
-        )
+        limit = _non_negative_int(select_limit, "select_limit")
+        excluded = set(_coerce_card_ids(exclude_card_ids))
+        journal: list[tuple[_ReferenceCandidate, _ReferenceCandidate]] = []
+        start = self._call_start()
+        try:
+            result = self._current_selection_result(
+                select_limit=limit,
+                excluded_card_ids=excluded,
+                refreshed_count=0,
+                journal=journal,
+            )
+        except BaseException:
+            self._roll_back_call(start, journal)
+            raise
+        if result.verified_count:
+            self._generation += 1
+            result = dataclass_replace(result, generation=self._generation)
+        return result
 
     def reconcile_candidates(
         self,
@@ -670,9 +709,11 @@ class ReferenceLivePredictionSession:
         )
         if len(predictions) != len(replacements):
             raise RuntimeError("reference live predictor returned the wrong row count")
+        epoch = self._advance_prediction_epoch()
         for candidate, prediction in zip(replacements, predictions):
             candidate.prediction = float(prediction)
             candidate.status = "active"
+            candidate.epoch = epoch
 
         self._slots = replacements
         self._by_id = by_id
@@ -773,9 +814,11 @@ class ReferenceLivePredictionSession:
         )
         if len(predictions) != len(replacements):
             raise RuntimeError("reference live predictor returned the wrong row count")
+        epoch = self._advance_prediction_epoch()
         for candidate, prediction in zip(replacements, predictions):
             candidate.prediction = float(prediction)
             candidate.status = "active"
+            candidate.epoch = epoch
 
         self._slots = replacements
         self._by_id = by_id
@@ -884,9 +927,11 @@ class ReferenceLivePredictionSession:
         )
         if len(predictions) != len(replacements):
             raise RuntimeError("reference live predictor returned the wrong row count")
+        epoch = self._advance_prediction_epoch()
         for candidate, prediction in zip(replacements, predictions):
             candidate.prediction = float(prediction)
             candidate.status = "active"
+            candidate.epoch = epoch
         self._slots = replacements
         self._by_id = by_id
         self._generation += 1
@@ -1135,6 +1180,135 @@ class ReferenceLivePredictionSession:
             selected=selected,
             next_retention_extra=min(boundaries) if boundaries else None,
         )
+
+    def _advance_prediction_epoch(self) -> int:
+        self._epoch_counter += 1
+        self._prediction_epoch = self._epoch_counter
+        return self._prediction_epoch
+
+    def _call_start(self) -> tuple[Any, ...]:
+        return (
+            self._retention_extra,
+            self._target_timestamp,
+            self._target_day,
+            self._prediction_epoch,
+            self._generation,
+            self._last_membership,
+            self._last_transport,
+        )
+
+    def _roll_back_call(
+        self,
+        start: tuple[Any, ...],
+        journal: list[tuple[_ReferenceCandidate, _ReferenceCandidate]],
+    ) -> None:
+        for candidate, saved in reversed(journal):
+            for field in dataclass_fields(_ReferenceCandidate):
+                setattr(candidate, field.name, getattr(saved, field.name))
+        (
+            self._retention_extra,
+            self._target_timestamp,
+            self._target_day,
+            self._prediction_epoch,
+            self._generation,
+            self._last_membership,
+            self._last_transport,
+        ) = start
+
+    def _apply_predictions(
+        self,
+        transport: list[_ReferenceCandidate],
+        rows: list[dict[str, Any]],
+        predictions: Any,
+        journal: list[tuple[_ReferenceCandidate, _ReferenceCandidate]],
+    ) -> None:
+        """Store predictions made at the stored target as current."""
+
+        for candidate, row, prediction in zip(transport, rows, predictions):
+            journal.append((candidate, dataclass_replace(candidate)))
+            candidate.prediction = float(prediction)
+            candidate.query_timestamp_seconds = self._target_timestamp
+            candidate.query_day_offset = self._target_day
+            candidate.elapsed_days = float(row["elapsed_days"])
+            candidate.elapsed_seconds = float(row["elapsed_seconds"])
+            if candidate.status == "pending_refresh":
+                candidate.status = "active"
+            elif candidate.status == "excluded_pending_refresh":
+                candidate.status = "excluded"
+            candidate.epoch = self._prediction_epoch
+
+    def _verification_batch(
+        self,
+        result: LiveRefreshResult,
+        round_index: int,
+        excluded_card_ids: set[int],
+    ) -> list[_ReferenceCandidate]:
+        """Mirror of the native round: stale picks, then stale ranked candidates."""
+
+        epoch = self._prediction_epoch
+        batch = [
+            self._by_id[selection.card_id]
+            for selection in result.selected
+            if self._by_id[selection.card_id].epoch != epoch
+        ]
+        if not batch:
+            return batch
+        limit = max(1, len(result.selected), self._refresh_limit) * 2**round_index
+        chosen = {candidate.card_id for candidate in batch}
+        for candidate in self._ordered():
+            if len(batch) >= limit:
+                break
+            if (
+                candidate.status != "active"
+                or candidate.epoch == epoch
+                or candidate.card_id in chosen
+                or candidate.card_id in excluded_card_ids
+            ):
+                continue
+            batch.append(candidate)
+        return batch
+
+    def _current_selection_result(
+        self,
+        *,
+        select_limit: int,
+        excluded_card_ids: set[int],
+        refreshed_count: int,
+        journal: list[tuple[_ReferenceCandidate, _ReferenceCandidate]],
+    ) -> LiveRefreshResult:
+        """Select; re-predict stale picks at the stored target until none is."""
+
+        verified = 0
+        rounds = 0
+        while True:
+            result = self._selection_result(
+                select_limit=select_limit,
+                excluded_card_ids=excluded_card_ids,
+                refreshed_count=refreshed_count,
+            )
+            batch = self._verification_batch(result, rounds, excluded_card_ids)
+            if not batch:
+                return dataclass_replace(result, verified_count=verified)
+            transport = sorted(batch, key=lambda candidate: candidate.slot)
+            rows = [
+                self._prediction_row(
+                    candidate, self._target_timestamp, self._target_day
+                )
+                for candidate in transport
+            ]
+            predictions = self._runtime.predict_many(
+                rows,
+                batch_size=self._batch_size,
+                num_threads=self._num_threads,
+                mode=self._mode,
+            )
+            if len(predictions) != len(transport):
+                raise RuntimeError(
+                    "reference live predictor returned the wrong row count"
+                )
+            self._apply_predictions(transport, rows, predictions, journal)
+            verified += len(transport)
+            rounds += 1
 
     def _target(self, candidate: _ReferenceCandidate) -> float:
         return (

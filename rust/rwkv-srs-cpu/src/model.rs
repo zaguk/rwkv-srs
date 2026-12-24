@@ -27,7 +27,6 @@ use self::state::{
     ReviewIds, SrsReviewStateInput,
 };
 use self::undo::RuntimeUndoFrame;
-pub(crate) use self::v5o_batch::NativeV5oReviewBatch;
 use self::validation::{
     validate_channel_mixer_shapes, validate_rnn_state_layers, validate_srs_review_state_modules,
     validate_time_mixer_shapes, validate_time_mixer_state_shapes,
@@ -59,13 +58,11 @@ use std::arch::x86 as x86_arch;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64 as x86_arch;
 
-mod binary_cpu;
 mod bindings;
 mod bulk;
 mod channel_mixer;
 mod checkpoint_bin;
 mod gpu;
-mod gpu_decay;
 mod gpu_process_scan;
 mod history_fingerprint;
 mod linear;
@@ -81,24 +78,12 @@ mod state;
 mod state_builder;
 mod time_mixer;
 mod undo;
-pub(crate) use binary_cpu::{
-    evaluate_interleaved_binary_cpu, evaluate_interleaved_replay_cpu, selected_binary_cpu_kernel,
-    with_binary_serial_row_kernels as with_serial_binary_row_kernels, BinaryCpuPurpose,
-    InterleavedReplayInput,
-};
-mod binary_gpu;
-#[cfg(any(test, feature = "v5o-qualification"))]
-pub(crate) use binary_gpu::interleaved::InterleavedGpuBackbone;
-pub(crate) use binary_gpu::interleaved::V5oGpuPredictor;
-pub(crate) use gpu::PredictionMath;
 mod v2o_runtime;
 pub(crate) use v2o_runtime::{v2o_history_fingerprint, v2o_qualification_oracle};
-mod v5o_batch;
-mod v5o_gpu;
-pub(crate) use v5o_gpu::V5oGpuFailure;
-mod v5o_rebuild;
-mod v5o_runtime;
 mod validation;
+mod visit_pipeline;
+mod visits;
+pub(crate) use visits::v3o_qualification_oracle;
 
 use self::channel_mixer::*;
 use self::linear::*;
@@ -161,30 +146,29 @@ impl PredictManyForwardMode {
 pub struct NativeRnn {
     state_precision: crate::state_precision::StatePrecision,
     gpu_prediction_math: Option<gpu::PredictionMath>,
+    /// Why this runtime stopped using half GPU prediction arithmetic, once a
+    /// result failed its self-check: predictors built from then on use FP32
+    /// arithmetic.
+    gpu_half_math_rejection: Option<String>,
     model_info: ModelArtifactInfo,
-    weights: NativeLearnedModel,
+    weights: Arc<SrsRwkvRnnWeights>,
     card_states: BTreeMap<i64, NativeRnnModuleState>,
     note_states: BTreeMap<i64, NativeRnnModuleState>,
     deck_states: BTreeMap<i64, NativeRnnModuleState>,
     preset_states: BTreeMap<i64, NativeRnnModuleState>,
+    /// Creation-block memories (V3o); empty for every other model.
+    block_states: BTreeMap<i64, NativeRnnModuleState>,
     global_state: Option<NativeRnnModuleState>,
     flat_cpu_state: FlatNativeRnnState,
     gpu: Option<gpu::GpuPredictor>,
     gpu_process_scan: Option<gpu_process_scan::GpuProcessScan>,
-    v5o_gpu: Option<binary_gpu::interleaved::V5oGpuPredictor>,
-    // Binary-model prediction mirrors the complete requested membership, as
-    // V1 mirrors its loaded scope.  A caller may impose an explicit total
-    // ceiling and may separately opt into the slower bounded-streaming
-    // overflow path.  Neither setting is checkpoint state.
-    binary_prediction_state_limit_bytes: Option<u64>,
-    allow_binary_prediction_state_streaming: bool,
 }
 
 #[pyclass(unsendable)]
 pub struct NativeRuntime {
     deterministic: FeatureState,
-    v5o_state: Option<crate::v5o::runtime::RuntimeState>,
-    v5o_seed: u64,
+    /// Seed of the ID encodings a V2o or V3o runtime draws.
+    id_encoding_seed: u64,
     v2o_state: Option<v2o_runtime::V2oRuntimeState>,
     rnn: NativeRnn,
     undo_stack: VecDeque<RuntimeUndoFrame>,
@@ -202,93 +186,48 @@ pub struct NativeRuntime {
     last_mutation_finalization: Option<(u64, bool)>,
 }
 
-#[derive(Debug)]
-enum NativeLearnedModel {
-    V1(Arc<SrsRwkvRnnWeights>),
-
-    V5o(crate::v5o::V5oOracle),
-}
-
-impl NativeLearnedModel {
-    fn v1_weights(&self) -> Result<&SrsRwkvRnnWeights> {
-        match self {
-            Self::V1(weights) => Ok(weights),
-            Self::V5o(_) => {
-                bail!("this operation requires the V1 curve-and-rating model")
-            }
-        }
-    }
-
-    fn v1_weights_handle(&self) -> Result<Arc<SrsRwkvRnnWeights>> {
-        match self {
-            Self::V1(weights) => Ok(Arc::clone(weights)),
-            Self::V5o(_) => {
-                bail!("this operation requires the V1 curve-and-rating model")
-            }
-        }
-    }
-}
-
 impl NativeRnn {
     fn from_checkpoint(checkpoint_path: PathBuf) -> anyhow::Result<Self> {
         let loaded = load_any_rwkv_srs_weights(checkpoint_path)?;
         let model_info = loaded.artifact().clone();
-        let learned_model = match model_info.identity.model_version {
-            // V2o is V1's four-rating network without curve heads; both share
-            // the rating-network runtime.
-            ModelVersion::V1 | ModelVersion::V2o => NativeLearnedModel::V1(Arc::new(
-                SrsRwkvRnnWeights::from_loaded_weights(loaded.into_loaded_weights())?,
-            )),
-
-            ModelVersion::V5o => {
-                NativeLearnedModel::V5o(crate::v5o::V5oOracle::from_loaded_weights(loaded)?)
-            }
-        };
-        Ok(Self::from_learned_model(learned_model, model_info))
+        // V2o is V1's four-rating network without curve heads, and V3o is
+        // V2o's with a sixth stream; all three share the rating-network
+        // runtime.
+        let weights = Arc::new(SrsRwkvRnnWeights::from_loaded_weights(
+            loaded.into_loaded_weights(),
+        )?);
+        Ok(Self::from_weights(weights, model_info))
     }
 
-    fn from_learned_model(
-        learned_model: NativeLearnedModel,
-        model_info: ModelArtifactInfo,
-    ) -> Self {
+    fn from_weights(weights: Arc<SrsRwkvRnnWeights>, model_info: ModelArtifactInfo) -> Self {
         Self {
             model_info,
             state_precision: Default::default(),
             gpu_prediction_math: None,
-            weights: learned_model,
+            gpu_half_math_rejection: None,
+            weights,
             card_states: BTreeMap::new(),
             note_states: BTreeMap::new(),
             deck_states: BTreeMap::new(),
             preset_states: BTreeMap::new(),
+            block_states: BTreeMap::new(),
             global_state: None,
             flat_cpu_state: FlatNativeRnnState::default(),
             gpu: None,
             gpu_process_scan: None,
-            v5o_gpu: None,
-            binary_prediction_state_limit_bytes: None,
-            allow_binary_prediction_state_streaming: false,
         }
-    }
-
-    fn configure_binary_prediction_state(
-        &mut self,
-        limit_bytes: Option<u64>,
-        allow_streaming: bool,
-    ) {
-        self.binary_prediction_state_limit_bytes = limit_bytes;
-        self.allow_binary_prediction_state_streaming = allow_streaming;
     }
 
     fn model_version(&self) -> ModelVersion {
         self.model_info.identity.model_version
     }
 
-    fn v1_weights(&self) -> Result<&SrsRwkvRnnWeights> {
-        self.weights.v1_weights()
+    fn v1_weights(&self) -> &SrsRwkvRnnWeights {
+        &self.weights
     }
 
-    fn v1_weights_handle(&self) -> Result<Arc<SrsRwkvRnnWeights>> {
-        self.weights.v1_weights_handle()
+    fn v1_weights_handle(&self) -> Arc<SrsRwkvRnnWeights> {
+        Arc::clone(&self.weights)
     }
 
     fn require_v1_model(&self, operation: &str) -> PyResult<()> {
@@ -296,7 +235,8 @@ impl NativeRnn {
             Ok(())
         } else {
             Err(py_value_error(format!(
-                "{operation} is a V1-only surface and is unavailable for binary-model"
+                "{operation} is a V1-only surface and is unavailable for {}",
+                self.model_version().label()
             )))
         }
     }
@@ -591,20 +531,21 @@ impl NativeRnn {
     }
 
     fn warm_predict_path(&mut self) -> Result<()> {
-        if self.model_version() == ModelVersion::V5o {
-            // Construction has already materialized and validated every binary-model
-            // tensor. Its Fast selector is runtime-dispatched and needs no
-            // process-global warm-up or profile claim.
-            return Ok(());
-        }
         self.materialize_flat_cpu_state()?;
         let (_, feature_dim) = self
-            .v1_weights()?
+            .v1_weights()
             .features2card
             .input_linear
             .weight
             .dims2()?;
         let features = Tensor::zeros((1usize, feature_dim), DType::F32, &Device::Cpu)?;
+        if self.model_version() == ModelVersion::V3o {
+            // The same warm-up through the order of visits, on empty memory.
+            let weights = self.v1_weights();
+            let states = vec![None; weights.rwkv_modules.len()];
+            visits::visits_predict_forward_profiled(weights, &features, &states, None)?;
+            return Ok(());
+        }
         let card_id = self.card_states.keys().next().copied().unwrap_or(i64::MIN);
         let note_id = self.note_states.keys().next().copied().unwrap_or(i64::MIN);
         let deck_id = self.deck_states.keys().next().copied().unwrap_or(i64::MIN);
@@ -617,7 +558,7 @@ impl NativeRnn {
         let (time_x_shift_b1c_by_module, time_state_b1hkk_by_module, channel_state_b1c_by_module) =
             self.state_inputs(card_id, note_id, deck_id, preset_id);
         let _ = srs_review_forward(
-            self.v1_weights()?,
+            self.v1_weights(),
             &features,
             Some(&time_x_shift_b1c_by_module),
             Some(&time_state_b1hkk_by_module),
@@ -719,20 +660,6 @@ fn rwkv_layer_forward_profiled(
         next_time_state_b1hkk,
         next_channel_state_b1c,
     ))
-}
-
-/// Shared read-only layer used by the mature scalar Oracle executor.
-///
-/// The caller owns the Oracle CPU-profile guard and per-stream carry. Exposing
-/// a layer (not a complete module) also supports interleaved model schedules.
-pub(crate) fn rwkv_layer_predict_forward_oracle(
-    weights: &Rwkv7RnnLayerWeights,
-    in_bc: &Tensor,
-    v0_bc: &Tensor,
-    time_state: Option<(&Tensor, &Tensor)>,
-    channel_state_b1c: Option<&Tensor>,
-) -> Result<(Tensor, Tensor)> {
-    rwkv_layer_predict_forward_profiled(weights, in_bc, v0_bc, time_state, channel_state_b1c, None)
 }
 
 fn rwkv_layer_predict_forward_profiled(
@@ -3276,6 +3203,8 @@ mod tests {
                     blocks: vec![zero_output_layer(0)],
                 })
                 .collect(),
+            layout: &crate::weights::STACKED_FIVE_STREAMS,
+            visits: crate::weights::STACKED_FIVE_STREAMS.visits(),
             exact_fast_time_decay: false,
             prehead_norm: unit_layer_norm(d_model),
             curves: Some(crate::model_weights::CurveHeadWeights {
@@ -3334,6 +3263,7 @@ mod tests {
             layer_id,
             n_heads: heads,
             head_size,
+            memory_update: crate::weights::MemoryUpdate::Rwkv7,
             layer_norm: LayerNormWeights {
                 weight: Tensor::new(&[1.0f32, 1.0, 1.0, 1.0], &Device::Cpu).unwrap(),
                 bias: Tensor::new(&[0.0f32, 0.0, 0.0, 0.0], &Device::Cpu).unwrap(),

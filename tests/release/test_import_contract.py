@@ -11,7 +11,7 @@ import sys
 
 import pytest
 
-EXPECTED_NATIVE_API_VERSION = 81
+EXPECTED_NATIVE_API_VERSION = 87
 FIXTURE_DIR = Path(__file__).with_name("fixtures")
 SYNTHETIC_MODEL_SHA256 = (
     "06af8329c7193896b212d63f7409587cc85d70e94679f64099196e1ffbec4dfc"

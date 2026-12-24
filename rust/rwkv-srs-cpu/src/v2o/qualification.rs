@@ -102,7 +102,7 @@ fn f32_bytes<'py>(py: Python<'py>, values: &[f32]) -> Bound<'py, PyBytes> {
     PyBytes::new_bound(py, bytemuck::cast_slice(values))
 }
 
-fn i64_bytes<'py>(py: Python<'py>, values: &[i64]) -> Bound<'py, PyBytes> {
+pub(crate) fn i64_bytes<'py>(py: Python<'py>, values: &[i64]) -> Bound<'py, PyBytes> {
     PyBytes::new_bound(py, bytemuck::cast_slice(values))
 }
 
@@ -259,7 +259,7 @@ pub(crate) fn identity_table(
     })
 }
 
-fn parse_tables(
+pub(crate) fn parse_tables(
     revlog: &[i64],
     cards: &[i64],
     decks: &[i64],
@@ -294,9 +294,15 @@ fn parse_tables(
     Ok((revlog, cards, decks))
 }
 
-fn steps_dict<'py>(py: Python<'py>, steps: &[super::state::Step]) -> PyResult<Bound<'py, PyDict>> {
+/// Steps as little-endian buffers. `block` (one key per step) is present
+/// when the steps carry creation blocks (V3o).
+pub(crate) fn steps_dict<'py>(
+    py: Python<'py>,
+    steps: &[super::state::Step],
+) -> PyResult<Bound<'py, PyDict>> {
     let mut ordinal = Vec::with_capacity(steps.len());
     let mut ids = Vec::with_capacity(steps.len() * 4);
+    let block: Option<Vec<i64>> = steps.iter().map(|step| step.block).collect();
     let mut has_query = Vec::with_capacity(steps.len());
     let mut query = Vec::new();
     let mut answer = Vec::with_capacity(steps.len() * ENCODED_WIDTH);
@@ -313,6 +319,9 @@ fn steps_dict<'py>(py: Python<'py>, steps: &[super::state::Step]) -> PyResult<Bo
     out.set_item("steps", steps.len())?;
     out.set_item("ordinal", i64_bytes(py, &ordinal))?;
     out.set_item("ids", i64_bytes(py, &ids))?;
+    if let Some(block) = block.filter(|_| !steps.is_empty()) {
+        out.set_item("block", i64_bytes(py, &block))?;
+    }
     out.set_item("has_query", i64_bytes(py, &has_query))?;
     out.set_item("query", f32_bytes(py, &query))?;
     out.set_item("answer", f32_bytes(py, &answer))?;
@@ -323,9 +332,11 @@ fn steps_dict<'py>(py: Python<'py>, steps: &[super::state::Step]) -> PyResult<Bo
 /// snapshot, then append the rest one raw row at a time (in revlog-id order).
 /// With `undo_check`, every appended row is first applied under an undo
 /// journal, restored, and applied again; both applications must agree.
-/// Returns the full replay's steps and the split run's steps.
+/// Returns the full replay's steps and the split run's steps. With
+/// `block_population` (V3o: `"all"`, or `"injected"` with
+/// `injected_blocks`), both runs also assign creation blocks.
 #[pyfunction]
-#[pyo3(signature = (revlog, cards, decks, anchor_ms, split_ms, seed=5489, undo_check=true))]
+#[pyo3(signature = (revlog, cards, decks, anchor_ms, split_ms, seed=5489, undo_check=true, block_population=None, injected_blocks=None))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn v2o_qualification_incremental<'py>(
     py: Python<'py>,
@@ -336,28 +347,44 @@ pub(crate) fn v2o_qualification_incremental<'py>(
     split_ms: i64,
     seed: u64,
     undo_check: bool,
+    block_population: Option<&str>,
+    injected_blocks: Option<Vec<i64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     use super::state::{RowOutcome, V2oState, V2oUndo};
     let (revlog, cards, decks) = parse_tables(&revlog, &cards, &decks)?;
     let err = |e: String| PyValueError::new_err(e);
-    let (_, full) = V2oState::from_snapshot(
+    let blocks = match block_population {
+        Some(population) => Some(crate::v3o::qualification::parse_population(
+            population,
+            injected_blocks,
+        )?),
+        None if injected_blocks.is_some() => {
+            return Err(PyValueError::new_err(
+                "injected blocks need block_population=\"injected\"",
+            ))
+        }
+        None => None,
+    };
+    let (_, full) = V2oState::from_snapshot_with_blocks(
         &revlog,
         &cards,
         &decks,
         anchor_ms,
         IdentityTable::seeded(seed),
+        blocks.clone(),
     )
     .map_err(err)?;
     let prefix: Vec<usize> = (0..revlog.len())
         .filter(|&i| revlog[i].id < split_ms)
         .collect();
     let prefix_rows: Vec<RawRevlogRow> = prefix.iter().map(|&i| revlog[i]).collect();
-    let (mut state, mut steps) = V2oState::from_snapshot(
+    let (mut state, mut steps) = V2oState::from_snapshot_with_blocks(
         &prefix_rows,
         &cards,
         &decks,
         anchor_ms,
         IdentityTable::seeded(seed),
+        blocks,
     )
     .map_err(err)?;
     for step in &mut steps {
@@ -376,7 +403,11 @@ pub(crate) fn v2o_qualification_incremental<'py>(
             let second = state.append(&revlog[i], i, None).map_err(err)?;
             let same = match (&first, &second) {
                 (RowOutcome::Retained(a, placed), RowOutcome::Retained(b, again)) => {
-                    a.ids == b.ids && a.query == b.query && a.answer == b.answer && placed == again
+                    a.ids == b.ids
+                        && a.block == b.block
+                        && a.query == b.query
+                        && a.answer == b.answer
+                        && placed == again
                 }
                 (RowOutcome::Ignored, RowOutcome::Ignored)
                 | (RowOutcome::Untracked, RowOutcome::Untracked)

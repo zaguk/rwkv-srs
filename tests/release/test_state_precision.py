@@ -9,22 +9,10 @@ import sys
 
 import pytest
 
-from tests.release.v5o_model_fixture import write_synthetic_v5o_model
-
-
-@pytest.fixture(params=["v1", "v5o"])
-def precision_model(request, synthetic_model, tmp_path):
-    if request.param == "v1":
-        return synthetic_model
-    path = tmp_path / "v5o.safetensors"
-    write_synthetic_v5o_model(path)
-    return path
-
-
 @pytest.mark.parametrize("mode", ["oracle", "fast"])
 @pytest.mark.parametrize("owner", [False, True])
 @pytest.mark.parametrize("scalar", [False, True])
-def test_cpu_state_precision_lifecycle(precision_model, mode, owner, scalar):
+def test_cpu_state_precision_lifecycle(synthetic_model, mode, owner, scalar):
     env = os.environ.copy()
     env["RWKV_SRS_BACKEND"] = "rust"
     if scalar:
@@ -35,7 +23,7 @@ def test_cpu_state_precision_lifecycle(precision_model, mode, owner, scalar):
         sys.executable,
         str(Path(__file__).with_name("state_precision_probe.py")),
         "--model",
-        str(precision_model),
+        str(synthetic_model),
         "--mode",
         mode,
     ]

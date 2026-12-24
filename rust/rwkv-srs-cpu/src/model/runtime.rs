@@ -9,7 +9,7 @@ use pyo3::types::{PyAny, PyDict, PyMapping};
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
-use super::gpu::{GpuPredictionFeatures, FEATURE_DIM};
+use super::gpu::{GpuPredictionFeatures, GpuRowKeys, FEATURE_DIM};
 use super::process_payload::parse_process_review_payload;
 use super::state::{
     prepared_i64, review_ids_from_prepared, state_input_tensor_count, state_output_tensor_count,
@@ -282,7 +282,7 @@ pub(super) fn build_state_only_inputs_with_state_deferred(
         .collect::<Vec<_>>();
     let transaction_start = ProfileTimer::start(profile.is_some());
     let undo = BatchUndoFrame::capture(rnn, deterministic, &ids);
-    let model_weights = rnn.v1_weights_handle().map_err(py_value_error)?;
+    let model_weights = rnn.v1_weights_handle();
     if let Some(profile) = profile.as_deref_mut() {
         profile.transaction_capture_ns += transaction_start.elapsed_ns();
     }
@@ -381,7 +381,7 @@ pub(super) fn process_review_inputs_with_state_deferred(
         .collect::<Vec<_>>();
     let transaction_start = ProfileTimer::start(profile.is_some());
     let undo = BatchUndoFrame::capture(rnn, deterministic, &ids);
-    let model_weights = rnn.v1_weights_handle().map_err(py_value_error)?;
+    let model_weights = rnn.v1_weights_handle();
     if let Some(profile) = profile.as_deref_mut() {
         profile.transaction_capture_ns += transaction_start.elapsed_ns();
     }
@@ -515,7 +515,7 @@ pub(super) fn undoable_process_input_with_state(
 ) -> PyResult<((f64, Option<Tensor2List>, Option<Tensor2List>), UndoFrame)> {
     validate_num_threads(num_threads)?;
     rnn.materialize_flat_cpu_state().map_err(py_value_error)?;
-    let model_weights = rnn.v1_weights_handle().map_err(py_value_error)?;
+    let model_weights = rnn.v1_weights_handle();
     if ordered_process_direct_features_enabled() {
         let ids = FeatureState::normalized_review_ids(input);
         let undo = UndoFrame::capture_ids(rnn, deterministic, ids);
@@ -819,7 +819,7 @@ pub(super) fn predict_review_inputs_cpu(
     }
     validate_num_threads(num_threads)?;
     rnn.materialize_flat_cpu_state().map_err(py_value_error)?;
-    let model_weights = rnn.v1_weights().map_err(py_value_error)?;
+    let model_weights = rnn.v1_weights();
     if lightning
         && profile.is_none()
         && fast_direct_sequential_features_eligible(deterministic, inputs, batch_size, num_threads)
@@ -993,7 +993,7 @@ pub(super) fn predict_review_inputs_cpu_fast_caller_profiled(
 
     let materialization_start = Instant::now();
     rnn.materialize_flat_cpu_state().map_err(py_value_error)?;
-    let model_weights = rnn.v1_weights().map_err(py_value_error)?;
+    let model_weights = rnn.v1_weights();
     profile.flat_state_materialization_ns = materialization_start.elapsed().as_nanos();
 
     if fast_direct_sequential_features_eligible(deterministic, inputs, batch_size, num_threads) {
@@ -1147,6 +1147,10 @@ pub(super) fn predict_reviews_gpu_with_state(
 
 /// Predict native review inputs through the same GPU implementation used by
 /// the public mapping-based `predict_many()` binding.
+///
+/// Half arithmetic is checked here: a call whose half kernel returned an
+/// invalid result, or whose sampled rows disagree with the CPU, is answered
+/// once more with FP32 GPU arithmetic, which the runtime keeps from then on.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn predict_review_inputs_gpu(
     rnn: &mut NativeRnn,
@@ -1157,8 +1161,70 @@ pub(super) fn predict_review_inputs_gpu(
     num_threads: Option<usize>,
     input_parse_ns: u128,
 ) -> PyResult<Vec<f64>> {
+    let predict = |rnn: &mut NativeRnn, deterministic: &mut FeatureState| {
+        predict_review_inputs_gpu_unchecked(
+            rnn,
+            deterministic,
+            loaded_scope,
+            inputs,
+            batch_size,
+            num_threads,
+            input_parse_ns,
+        )
+    };
+    let values = match predict(rnn, deterministic) {
+        Ok(values) => values,
+        Err(error) => {
+            let Some(reason) = rnn.take_gpu_half_math_rejection() else {
+                return Err(error);
+            };
+            rnn.reject_gpu_half_math(reason);
+            return predict(rnn, deterministic);
+        }
+    };
+    let Some(rows) = rnn.gpu_half_math_check_rows(values.len()) else {
+        return Ok(values);
+    };
+    // The CPU path this function takes for rows it cannot batch.
+    let model_weights = rnn.v1_weights_handle();
+    let mut cpu = Vec::with_capacity(rows.len());
+    for &row in &rows {
+        let prepared = deterministic.prepare_predict_row(&inputs[row]);
+        let ids = review_ids_from_prepared(&prepared).map_err(py_value_error)?;
+        let mut profile = None;
+        cpu.push(predict_prepared_row_probability(
+            rnn,
+            &model_weights,
+            deterministic,
+            &prepared,
+            ids,
+            PredictManyForwardMode::Oracle,
+            num_threads,
+            &mut profile,
+        )?);
+    }
+    let sample = |values: &[f64]| rows.iter().map(|&row| values[row]).collect::<Vec<f64>>();
+    let Some(reason) = rnn.gpu_half_math_verdict(&sample(&values), &cpu) else {
+        return Ok(values);
+    };
+    rnn.reject_gpu_half_math(reason);
+    let values = predict(rnn, deterministic)?;
+    super::gpu::require_gpu_agreement(&sample(&values), &cpu).map_err(py_gpu_error)?;
+    Ok(values)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn predict_review_inputs_gpu_unchecked(
+    rnn: &mut NativeRnn,
+    deterministic: &mut FeatureState,
+    loaded_scope: Option<&super::checkpoint_bin::CheckpointScope>,
+    inputs: &[ReviewInput],
+    batch_size: usize,
+    num_threads: Option<usize>,
+    input_parse_ns: u128,
+) -> PyResult<Vec<f64>> {
     rnn.require_v1_model("GPU predict_many")?;
-    let model_weights = rnn.v1_weights_handle().map_err(py_value_error)?;
+    let model_weights = rnn.v1_weights_handle();
     if batch_size < 1 {
         return Err(py_value_error("batch_size must be at least 1"));
     }
@@ -1586,7 +1652,7 @@ fn consume_gpu_input_chunk_pipelined(
             submit_gpu_prediction_pipeline_features(
                 rnn,
                 GpuPredictionFeatures::Flat(features),
-                &ids,
+                GpuRowKeys::ids(&ids),
                 pending,
                 pending_bytes,
                 probabilities,
@@ -1650,7 +1716,7 @@ fn submit_gpu_prediction_pipeline_batch(
     submit_gpu_prediction_pipeline_features(
         rnn,
         GpuPredictionFeatures::Rows(batch_features),
-        batch_ids,
+        GpuRowKeys::ids(batch_ids),
         pending,
         pending_bytes,
         probabilities,
@@ -1663,7 +1729,7 @@ fn submit_gpu_prediction_pipeline_batch(
 pub(super) fn submit_gpu_prediction_pipeline_features(
     rnn: &mut NativeRnn,
     features: GpuPredictionFeatures<'_>,
-    ids: &[ReviewIds],
+    ids: GpuRowKeys<'_>,
     pending: &mut VecDeque<super::gpu::PendingGpuPrediction>,
     pending_bytes: &mut u64,
     probabilities: &mut Vec<f64>,
@@ -1800,7 +1866,7 @@ fn consume_gpu_input_chunk(
             predict_gpu_adaptive(
                 rnn,
                 GpuPredictionFeatures::Flat(features),
-                &ids,
+                GpuRowKeys::ids(&ids),
                 probabilities,
             )?;
             inputs.clear();
@@ -1896,7 +1962,7 @@ fn flush_gpu_batch(
     predict_gpu_adaptive(
         rnn,
         GpuPredictionFeatures::Rows(batch_features),
-        batch_ids,
+        GpuRowKeys::ids(batch_ids),
         probabilities,
     )?;
     batch_features.clear();
@@ -1907,7 +1973,7 @@ fn flush_gpu_batch(
 pub(super) fn predict_gpu_adaptive(
     rnn: &mut NativeRnn,
     features: GpuPredictionFeatures<'_>,
-    ids: &[ReviewIds],
+    ids: GpuRowKeys<'_>,
     probabilities: &mut Vec<f64>,
 ) -> PyResult<()> {
     match rnn.predict_gpu(features, ids) {
@@ -1926,8 +1992,9 @@ pub(super) fn predict_gpu_adaptive(
             rnn.recover_gpu_prediction_oom().map_err(py_gpu_error)?;
             let midpoint = features.len() / 2;
             let (left, right) = features.split_at(midpoint);
-            predict_gpu_adaptive(rnn, left, &ids[..midpoint], probabilities)?;
-            predict_gpu_adaptive(rnn, right, &ids[midpoint..], probabilities)
+            let (left_ids, right_ids) = ids.split_at(midpoint);
+            predict_gpu_adaptive(rnn, left, left_ids, probabilities)?;
+            predict_gpu_adaptive(rnn, right, right_ids, probabilities)
         }
         Err(error) => Err(py_gpu_error(error)),
     }
@@ -2193,7 +2260,7 @@ fn predict_direct_reviews_sequential(
     Ok(output)
 }
 
-/// V5o-style typed preparation without string-keyed intermediate rows.
+/// Typed preparation without string-keyed intermediate rows.
 /// Keep preparation on the caller: interleaving allocation/trigonometry with
 /// neural workers regressed large scans in the same-build placement experiment.
 /// Unseen identities retain the original whole-call sequential fallback.
@@ -2340,7 +2407,7 @@ pub(super) fn predict_probability_with_state(
     rnn.require_v1_model("V1 scalar prediction")?;
     validate_num_threads(num_threads)?;
     rnn.materialize_flat_cpu_state().map_err(py_value_error)?;
-    let model_weights = rnn.v1_weights().map_err(py_value_error)?;
+    let model_weights = rnn.v1_weights();
     let input = review_from_mapping(review, false)?;
     // Mature observations need neither string-keyed rows nor transient RNG
     // draws. Unseen/partially initialized identities retain the scalar path.
@@ -2460,6 +2527,21 @@ fn flush_predict_batch(
     Ok(())
 }
 
+/// Whether the readable batched prediction may borrow the canonical state
+/// matrices instead of copying them: not under the Fast kernels' packed
+/// scratch paths, and not when the diagnostic override turns it off.
+pub(super) fn oracle_borrowed_wkv_enabled() -> bool {
+    !native_centered_layer_norm_enabled()
+        && !native_time_mixer_middle_output_scratch_enabled()
+        && !native_time_mixer_reshape_recurrence_scratch_enabled()
+        && !std::env::var("RWKV_SRS_V1_ORACLE_BORROWED_WKV").is_ok_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no"
+            )
+        })
+}
+
 pub(super) fn append_predict_feature_batch(
     rnn: &NativeRnn,
     model_weights: &SrsRwkvRnnWeights,
@@ -2478,15 +2560,7 @@ pub(super) fn append_predict_feature_batch(
     let borrow_wkv = requires_state
         && !forward_mode.is_lightning()
         && batch_ids.len() > 1
-        && !native_centered_layer_norm_enabled()
-        && !native_time_mixer_middle_output_scratch_enabled()
-        && !native_time_mixer_reshape_recurrence_scratch_enabled()
-        && !std::env::var("RWKV_SRS_V1_ORACLE_BORROWED_WKV").is_ok_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "no"
-            )
-        });
+        && oracle_borrowed_wkv_enabled();
     let borrowed_inputs = if borrow_wkv {
         let start = ProfileTimer::start(profile.is_some());
         let inputs = rnn
@@ -2762,7 +2836,7 @@ fn batch_predict_rejection_reason(
     Ok(BatchPredictRejectionReason::MissingState)
 }
 
-fn tensor_from_feature_vector(values: Vec<f32>, name: &str) -> Result<Tensor> {
+pub(super) fn tensor_from_feature_vector(values: Vec<f32>, name: &str) -> Result<Tensor> {
     let cols = values.len();
     if cols == 0 {
         bail!("{name} must not be empty");

@@ -435,7 +435,7 @@ fn process_bulk_layered_prepass(
     // Layered replay mutates recurrent maps between modules, so keep one
     // inexpensive shared handle instead of repeatedly inspecting the model
     // variant inside the row/module loops.
-    let model_weights = rnn.v1_weights_handle().map_err(py_value_error)?;
+    let model_weights = rnn.v1_weights_handle();
     let row_count = prepass.ids.len();
     let mut query_rows = BulkModuleRows::Tensor(features_to_card_rows(
         &model_weights,

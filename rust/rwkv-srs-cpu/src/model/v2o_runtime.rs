@@ -22,18 +22,25 @@ use super::runtime::{
 use super::state::{FlatNativeRnnState, NativeRnnModuleState, ReviewIds};
 use super::state_builder::StateBuildMutation;
 use super::undo::BatchRecurrentUndoFrame;
+use super::visit_pipeline::VisitMutation;
+use super::visits::{
+    predict_row_probability_visits, predict_rows_visits, process_row_visits, RowEntities,
+};
 use super::{py_value_error, NativeRnn, NativeRuntime, PredictManyForwardMode};
 use crate::model_weights::SrsRwkvRnnWeights;
 use crate::state::{ExactReviewContext, FeatureState, MaybeId, ReviewInput};
 use crate::v2o::catalog::{placements, CardRow, DeckRow, Placement};
 use crate::v2o::encoding::IdentityTable;
-use crate::v2o::raw::RawRevlogRow;
+use crate::v2o::raw::{CommittedRows, RawRevlogRow};
 use crate::v2o::state::{RowOutcome, Step, V2oState, V2oUndo};
 use crate::v2o::{DAY_MS, ENCODED_WIDTH};
-use crate::weights::ModelVersion;
+use crate::v3o::blocks::{BlockPopulation, BlockState};
+use crate::weights::{ModelVersion, StreamKind};
 
 pub(crate) const CANONICALIZATION: &str = "rwkv-p-v2o-revlog-le-v1";
 pub(crate) const CATALOG_CANONICALIZATION: &str = "rwkv-p-v2o-catalog-le-v1";
+pub(crate) const V3O_CANONICALIZATION: &str = "rwkv-p-v3o-revlog-le-v1";
+pub(crate) const V3O_CATALOG_CANONICALIZATION: &str = "rwkv-p-v3o-catalog-le-v1";
 
 /// P(recall) of a V2o query row: clamp(1 - softmax(logits)[Again], 1e-5,
 /// 1 - 1e-5), applied in float32 as the reference evaluator does.
@@ -51,34 +58,85 @@ pub(crate) fn clamp_v2o_probability(probability: f64) -> f64 {
 /// rows does not match if it puts a reviewed card in another deck or note,
 /// gives its deck another preset, or changes its order among its note's
 /// cards: the state is then not the one a rebuild of that snapshot builds.
+///
+/// V3o's chains have their own names, and its catalog chain also covers the
+/// creation block of every committed row (`blocks`). A block's key is the
+/// first card that committed a row in it, so two histories of the same rows
+/// have the same keys exactly when they group the cards with committed rows
+/// the same way.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct V2oHistory {
     pub(crate) digest: [u8; 32],
     pub(crate) catalog_digest: [u8; 32],
     pub(crate) count: u64,
     pub(crate) last_review_id: Option<i64>,
+    /// V3o's chains.
+    pub(crate) blocks: bool,
 }
 
 impl V2oHistory {
+    /// The history of a runtime that has consumed no row.
+    pub(crate) fn empty(blocks: bool) -> Self {
+        Self {
+            blocks,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn canonicalization(&self) -> &'static str {
+        if self.blocks {
+            V3O_CANONICALIZATION
+        } else {
+            CANONICALIZATION
+        }
+    }
+
+    pub(crate) fn catalog_canonicalization(&self) -> &'static str {
+        if self.blocks {
+            V3O_CATALOG_CANONICALIZATION
+        } else {
+            CATALOG_CANONICALIZATION
+        }
+    }
+
     /// Consume one raw row. `placement` is the catalog placement the row was
-    /// committed under, for a row that has one.
+    /// committed under, for a row that has one. `block` is the creation-block
+    /// key of a committed V3o row.
     pub(crate) fn advance(
         &mut self,
         row: &RawRevlogRow,
         placement: Option<Placement>,
+        block: Option<i64>,
     ) -> Result<(), String> {
-        self.count = self
-            .count
-            .checked_add(1)
-            .ok_or("V2o history count exceeds the unsigned-64-bit range")?;
+        self.count = self.count.checked_add(1).ok_or(if self.blocks {
+            "V3o history count exceeds the unsigned-64-bit range"
+        } else {
+            "V2o history count exceeds the unsigned-64-bit range"
+        })?;
         let mut hash = Sha256::new();
         hash.update(self.digest);
-        hash.update(CANONICALIZATION.as_bytes());
+        hash.update(self.canonicalization().as_bytes());
         for value in [row.id, row.cid, row.ease, row.time, row.kind, row.factor] {
             hash.update(value.to_le_bytes());
         }
         self.digest = hash.finalize().into();
-        if let Some(placement) = placement {
+        if self.blocks {
+            // Every committed row has a block, a deleted card's too, so the
+            // chain says whether the row had a placement.
+            if let Some(block) = block {
+                let mut hash = Sha256::new();
+                hash.update(self.catalog_digest);
+                hash.update(V3O_CATALOG_CANONICALIZATION.as_bytes());
+                let placed = i64::from(placement.is_some());
+                for value in [row.id, row.cid, block, placed]
+                    .into_iter()
+                    .chain(placement.unwrap_or_default())
+                {
+                    hash.update(value.to_le_bytes());
+                }
+                self.catalog_digest = hash.finalize().into();
+            }
+        } else if let Some(placement) = placement {
             let mut hash = Sha256::new();
             hash.update(self.catalog_digest);
             hash.update(CATALOG_CANONICALIZATION.as_bytes());
@@ -106,22 +164,33 @@ impl V2oHistory {
     /// The fingerprint of a snapshot's rows, already in processing order
     /// (revlog ID, then input position), under that snapshot's cards and
     /// decks tables. This is what a rebuild stores and what a later check
-    /// compares with.
+    /// compares with. `blocks` (V3o) holds the block keys a rebuild of the
+    /// snapshot assigns (`crate::v2o::state::snapshot_blocks`).
     pub(crate) fn of_snapshot<'a>(
         rows: impl Iterator<Item = &'a RawRevlogRow>,
         cards: &[CardRow],
         decks: &[DeckRow],
+        blocks: Option<&BlockState>,
     ) -> Result<Self, String> {
         let placements = placements(cards, decks)?;
-        let mut history = Self::default();
+        let mut history = Self::empty(blocks.is_some());
         let mut committed = CommittedRows::default();
         for row in rows {
-            let placement = if committed.next(row) {
+            let committed = committed.next(row);
+            let placement = if committed {
                 placements.get(&row.cid).copied()
             } else {
                 None
             };
-            history.advance(row, placement)?;
+            let block = match blocks {
+                Some(blocks) if committed => Some(
+                    blocks
+                        .key(row.cid)
+                        .ok_or_else(|| format!("card {} has no creation block", row.cid))?,
+                ),
+                _ => None,
+            };
+            history.advance(row, placement, block)?;
         }
         Ok(history)
     }
@@ -137,32 +206,6 @@ fn hex(bytes: &[u8; 32]) -> String {
     result
 }
 
-/// Which rows of a history carry a placement in the fingerprint: the rated
-/// rows of a card from its first learning row on. These are the rows that
-/// online processing commits to recurrent state (`RowOutcome::Retained`), so
-/// the rule gives a replayed snapshot and an incrementally built runtime the
-/// same chain. An unrated row, a cram row and a rated row of a card that
-/// never started learning touch no entity and encode no input, so the card's
-/// placement does not matter for them.
-#[derive(Default)]
-pub(crate) struct CommittedRows {
-    started: crate::v2o::HashSet<i64>,
-}
-
-impl CommittedRows {
-    /// Whether `row`, the next row in processing order, is committed.
-    pub(crate) fn next(&mut self, row: &RawRevlogRow) -> bool {
-        if !row.is_rated() {
-            return false;
-        }
-        if row.kind == 0 {
-            self.started.insert(row.cid);
-            return true;
-        }
-        self.started.contains(&row.cid)
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct V2oRuntimeState {
     pub(crate) features: V2oState,
@@ -170,9 +213,20 @@ pub(crate) struct V2oRuntimeState {
     /// Entity keys whose recurrent state a selective checkpoint load
     /// provided; rows, queries and Live rankings must stay inside it.
     pub(crate) scope: Option<super::checkpoint_bin::CheckpointScope>,
+    /// The creation-block keys of that scope (V3o; set with `scope`).
+    pub(crate) block_scope: Option<std::collections::BTreeSet<i64>>,
 }
 
 impl V2oRuntimeState {
+    /// The model's name in messages.
+    pub(crate) fn label(&self) -> &'static str {
+        if self.features.blocks.is_some() {
+            "V3o"
+        } else {
+            "V2o"
+        }
+    }
+
     /// Refuse work that would read or write recurrent state outside a
     /// selectively loaded scope (V1's rule for `cards=` runtimes).
     pub(crate) fn require_scope(&self, ids: &[ReviewIds]) -> PyResult<()> {
@@ -186,11 +240,38 @@ impl V2oRuntimeState {
                 && scope.preset_ids.contains(&preset))
             {
                 return Err(py_value_error(format!(
-                    "V2o work routes to recurrent state outside the selectively loaded checkpoint scope (card {card}, note {note}, deck {deck}, preset {preset}). Reload the checkpoint with this card included or omit cards= to load the full state."
+                    "{} work routes to recurrent state outside the selectively loaded checkpoint scope (card {card}, note {note}, deck {deck}, preset {preset}). Reload the checkpoint with this card included or omit cards= to load the full state.",
+                    self.label()
                 )));
             }
         }
         Ok(())
+    }
+
+    /// `require_scope` for creation-block memories (V3o).
+    pub(crate) fn require_block_scope(&self, blocks: impl Iterator<Item = i64>) -> PyResult<()> {
+        let Some(scope) = self.block_scope.as_ref() else {
+            return Ok(());
+        };
+        for block in blocks {
+            if !scope.contains(&block) {
+                return Err(py_value_error(format!(
+                    "V3o work routes to creation-block state outside the selectively loaded checkpoint scope (block {block}). Reload the checkpoint with this card included or omit cards= to load the full state."
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The creation-block key of a query on `cid` (V3o; `None` for V2o). A
+    /// card that can be queried has a committed row, and so a key.
+    pub(crate) fn query_block(&self, cid: i64) -> PyResult<Option<i64>> {
+        match self.features.blocks.as_ref() {
+            None => Ok(None),
+            Some(blocks) => blocks.key(cid).map(Some).ok_or_else(|| {
+                py_value_error(format!("card {cid} has no committed creation block"))
+            }),
+        }
     }
 
     /// Refuse Live candidates whose rows and queries would route outside a
@@ -208,11 +289,29 @@ impl V2oRuntimeState {
                 && scope.preset_ids.contains(&preset))
             {
                 return Err(py_value_error(format!(
-                    "V2o Live candidate card_id={cid} is outside the selectively loaded checkpoint scope. Reload the checkpoint with this card included or omit cards= to load the full state."
+                    "{} Live candidate card_id={cid} is outside the selectively loaded checkpoint scope. Reload the checkpoint with this card included or omit cards= to load the full state.",
+                    self.label()
                 )));
             }
+            let block = self.features.blocks.as_ref().and_then(|b| b.key(cid));
+            self.require_block_scope(block.into_iter())?;
         }
         Ok(())
+    }
+
+    /// Refuse queries that would read recurrent state outside a selectively
+    /// loaded scope.
+    pub(crate) fn require_query_scope(&self, queries: &[(i64, i64)]) -> PyResult<()> {
+        if self.scope.is_none() {
+            return Ok(());
+        }
+        self.require_scope(&self.query_ids(queries))?;
+        let blocks = self.features.blocks.as_ref();
+        self.require_block_scope(
+            queries
+                .iter()
+                .filter_map(|&(cid, _)| blocks.and_then(|b| b.key(cid))),
+        )
     }
 
     /// Entity keys of prediction queries (cards with a retained answer).
@@ -231,6 +330,19 @@ impl V2oRuntimeState {
 pub(crate) enum V2oDeferred {
     Pipeline(PipelineMutation),
     StateBuild(StateBuildMutation),
+    /// V3o: either kind of Fast batch, from the pipeline of visits.
+    Visits(VisitMutation),
+}
+
+impl V2oDeferred {
+    /// Publish the detached successors into the canonical maps.
+    fn commit(self, rnn: &mut NativeRnn) {
+        match self {
+            Self::Pipeline(mut mutation) => mutation.commit(rnn),
+            Self::StateBuild(mut mutation) => mutation.commit(rnn),
+            Self::Visits(mut mutation) => mutation.commit(rnn),
+        }
+    }
 }
 
 impl std::fmt::Debug for V2oDeferred {
@@ -238,6 +350,7 @@ impl std::fmt::Debug for V2oDeferred {
         f.write_str(match self {
             Self::Pipeline(_) => "V2oDeferred::Pipeline",
             Self::StateBuild(_) => "V2oDeferred::StateBuild",
+            Self::Visits(_) => "V2oDeferred::Visits",
         })
     }
 }
@@ -253,10 +366,8 @@ pub(crate) struct V2oMutation {
 impl V2oMutation {
     /// Publish detached Fast successors into the canonical maps.
     pub(crate) fn commit(&mut self, rnn: &mut NativeRnn) {
-        match self.deferred.take() {
-            Some(V2oDeferred::Pipeline(mut mutation)) => mutation.commit(rnn),
-            Some(V2oDeferred::StateBuild(mut mutation)) => mutation.commit(rnn),
-            None => {}
+        if let Some(deferred) = self.deferred.take() {
+            deferred.commit(rnn);
         }
     }
 
@@ -281,6 +392,7 @@ pub(crate) struct RecurrentMaps {
     note: BTreeMap<i64, NativeRnnModuleState>,
     deck: BTreeMap<i64, NativeRnnModuleState>,
     preset: BTreeMap<i64, NativeRnnModuleState>,
+    block: BTreeMap<i64, NativeRnnModuleState>,
     global: Option<NativeRnnModuleState>,
     flat: FlatNativeRnnState,
 }
@@ -293,6 +405,7 @@ impl RecurrentMaps {
             note: std::mem::take(&mut rnn.note_states),
             deck: std::mem::take(&mut rnn.deck_states),
             preset: std::mem::take(&mut rnn.preset_states),
+            block: std::mem::take(&mut rnn.block_states),
             global: rnn.global_state.take(),
             flat: std::mem::take(&mut rnn.flat_cpu_state),
         }
@@ -304,6 +417,7 @@ impl RecurrentMaps {
         rnn.note_states = self.note;
         rnn.deck_states = self.deck;
         rnn.preset_states = self.preset;
+        rnn.block_states = self.block;
         rnn.global_state = self.global;
         rnn.flat_cpu_state = self.flat;
     }
@@ -344,8 +458,16 @@ impl V2oExecution {
     }
 }
 
+/// The entities of a V3o step.
+fn step_entities(ids: ReviewIds, block: Option<i64>) -> PyResult<RowEntities> {
+    Ok(RowEntities {
+        ids,
+        block: block.ok_or_else(|| py_value_error("a V3o row needs its creation block"))?,
+    })
+}
+
 /// Run steps in order: each query row reads the pre-answer state, each answer
-/// row commits all five streams. Returns each step's query probability.
+/// row commits every stream. Returns each step's query probability.
 pub(crate) fn execute_steps(
     rnn: &mut NativeRnn,
     weights: &SrsRwkvRnnWeights,
@@ -361,7 +483,22 @@ pub(crate) fn execute_steps(
     rnn.materialize_flat_cpu_state().map_err(py_value_error)?;
     let mut deterministic = FeatureState::default();
     let mut results = Vec::with_capacity(steps.len());
+    // Interleaved streams (V3o): the same layers in the order of visits.
+    let visits = weights.layout.stream(StreamKind::Block).is_some();
     for step in steps {
+        if visits {
+            let row = step_entities(step.ids, step.block)?;
+            let probability = match (predict, step.query) {
+                (true, Some(query)) => {
+                    let p = predict_row_probability_visits(rnn, weights, query, row, num_threads)?;
+                    Some(clamp_v2o_probability(p) as f32)
+                }
+                _ => None,
+            };
+            process_row_visits(rnn, weights, step.answer, row, num_threads)?;
+            results.push(probability);
+            continue;
+        }
         let probability = match (predict, step.query) {
             (true, Some(query)) => {
                 let p = predict_feature_row_probability(
@@ -397,6 +534,9 @@ pub(crate) fn execute_steps(
 /// are returned, the state-only builder otherwise. A genuine first review has
 /// no query row; its answer row stands in as an ignored query lane (V1 always
 /// runs a query lane, so this costs no more than V1).
+///
+/// V3o runs both kinds through the pipeline of visits, which runs a query
+/// lane only for a row that has a query.
 pub(crate) fn execute_steps_detached(
     rnn: &NativeRnn,
     weights: &SrsRwkvRnnWeights,
@@ -404,6 +544,26 @@ pub(crate) fn execute_steps_detached(
     predict: bool,
     num_threads: Option<usize>,
 ) -> PyResult<(Vec<Option<f32>>, Option<V2oDeferred>)> {
+    if weights.layout.stream(StreamKind::Block).is_some() {
+        let rows = steps
+            .into_iter()
+            .map(|step| {
+                let entities = step_entities(step.ids, step.block)?;
+                Ok((entities, step.query.filter(|_| predict), step.answer))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let (probabilities, mutation) =
+            super::visit_pipeline::process_rows_visits_detached(rnn, weights, rows, num_threads)?;
+        let results = if predict {
+            probabilities
+                .into_iter()
+                .map(|p| p.map(|p| clamp_v2o_probability(p) as f32))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        return Ok((results, Some(V2oDeferred::Visits(mutation))));
+    }
     if !predict {
         let rows = steps.into_iter().map(|s| (s.ids, s.answer)).collect();
         let mutation =
@@ -601,18 +761,34 @@ fn parse_i64s(bytes: &[u8], width: usize, name: &str) -> PyResult<Vec<i64>> {
 /// the IDs in arrival order, so an older row would be committed as the newest
 /// event and set the note, deck, preset and collection clocks back. Equal IDs
 /// pass: input order breaks ties, as in a rebuild.
-fn require_id_order(last: Option<i64>, rows: &[RawRevlogRow]) -> PyResult<()> {
+fn require_id_order(label: &str, last: Option<i64>, rows: &[RawRevlogRow]) -> PyResult<()> {
     let mut last = last;
     for row in rows {
         if let Some(previous) = last.filter(|&previous| row.id < previous) {
             return Err(py_value_error(format!(
-                "V2o revlog row id={} is older than the last processed row id={previous}. Rows are processed in id order; call rebuild_collection with the complete history.",
+                "{label} revlog row id={} is older than the last processed row id={previous}. Rows are processed in id order; call rebuild_collection with the complete history.",
                 row.id
             )));
         }
         last = Some(row.id);
     }
     Ok(())
+}
+
+/// A rebuild's qualification setting for creation blocks: a table of int64
+/// (card ID, label) pairs that gives each card's block. Without one the
+/// model's own rule applies.
+pub(crate) fn parse_block_table(table: Option<&[u8]>) -> PyResult<Option<BlockPopulation>> {
+    let Some(table) = table else {
+        return Ok(None);
+    };
+    let values = parse_i64s(table, 2, "block table")?;
+    let mut pairs: Vec<(i64, i64)> = values.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+    pairs.sort_unstable();
+    if pairs.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(py_value_error("the block table repeats a card"));
+    }
+    Ok(Some(BlockPopulation::Injected(pairs)))
 }
 
 /// Raw revlog rows: id, cid, ease, time, type, factor (6 x int64 per row).
@@ -663,11 +839,13 @@ pub(crate) fn parse_queries(bytes: &[u8]) -> PyResult<Vec<(i64, i64)>> {
 /// Encoded rows for the GPU scan: per step the query row (the answer row
 /// stands in for a first review's missing query, its output ignored) and the
 /// answer row with `predict`, else the answer row alone, each padded to
-/// `GPU_FEATURE_STRIDE`.
-fn gpu_step_rows(steps: Vec<Step>, predict: bool) -> (Vec<f32>, Vec<ReviewIds>, Vec<bool>) {
+/// `GPU_FEATURE_STRIDE`. With them the steps' entity keys: card, note, deck
+/// and preset, and each step's creation block when the steps carry one (V3o).
+fn gpu_step_rows(steps: Vec<Step>, predict: bool) -> GpuStepRows {
     let per = if predict { 2 } else { 1 };
     let mut features = vec![0.0f32; steps.len() * per * GPU_FEATURE_STRIDE];
     let mut ids = Vec::with_capacity(steps.len());
+    let mut blocks = Vec::new();
     let mut has_query = Vec::with_capacity(steps.len());
     for (index, step) in steps.into_iter().enumerate() {
         let base = index * per * GPU_FEATURE_STRIDE;
@@ -681,8 +859,24 @@ fn gpu_step_rows(steps: Vec<Step>, predict: bool) -> (Vec<f32>, Vec<ReviewIds>, 
         }
         has_query.push(step.query.is_some());
         ids.push(step.ids);
+        blocks.extend(step.block);
     }
-    (features, ids, has_query)
+    GpuStepRows {
+        features,
+        // All steps of a model carry a block or none does; the scan checks
+        // the count against its streams.
+        blocks: (!blocks.is_empty()).then_some(blocks),
+        ids,
+        has_query,
+    }
+}
+
+/// Steps as the GPU scan takes them (see `gpu_step_rows`).
+struct GpuStepRows {
+    features: Vec<f32>,
+    ids: Vec<ReviewIds>,
+    blocks: Option<Vec<i64>>,
+    has_query: Vec<bool>,
 }
 
 /// Whole-history replay on the GPU scan into the runtime's (fresh) maps.
@@ -690,13 +884,19 @@ fn gpu_replay(rnn: &mut NativeRnn, steps: Vec<Step>, predict: bool) -> PyResult<
     // V1's facade uses the fully resident arena for complete calls of at
     // least 200,000 reviews (DEFAULT_GPU_FULLY_RESIDENT_MIN_REVIEWS).
     let large = steps.len() >= 200_000;
-    let (features, ids, has_query) = gpu_step_rows(steps, predict);
+    let GpuStepRows {
+        features,
+        ids,
+        blocks,
+        has_query,
+    } = gpu_step_rows(steps, predict);
     let fp16 = rnn.state_precision == crate::state_precision::StatePrecision::Fp16 || large;
     let mut committed = 0;
     let mut probabilities = Vec::new();
     super::gpu_process_scan::process_feature_rows_gpu_scan(
         rnn,
         &ids,
+        blocks.as_deref(),
         &features,
         predict,
         true,
@@ -718,6 +918,54 @@ fn gpu_replay(rnn: &mut NativeRnn, steps: Vec<Step>, predict: bool) -> PyResult<
 /// predictor's four-coordinate packing.
 pub(crate) const GPU_FEATURE_STRIDE: usize = ENCODED_WIDTH.next_multiple_of(4);
 
+/// Query rows as the GPU predictor takes them (see `gpu_query_rows`).
+struct GpuQueryRows {
+    /// `GPU_FEATURE_STRIDE` values per row.
+    features: Vec<f32>,
+    ids: Vec<ReviewIds>,
+    /// Each row's creation block (V3o).
+    blocks: Option<Vec<i64>>,
+    /// Ascending indices of the rows without full recurrent state.
+    without_state: Vec<usize>,
+}
+
+impl GpuQueryRows {
+    fn keys(&self) -> super::gpu::GpuRowKeys<'_> {
+        super::gpu::GpuRowKeys {
+            ids: &self.ids,
+            blocks: self.blocks.as_deref(),
+        }
+    }
+
+    /// Remove the rows without full recurrent state, keeping the order of
+    /// the rest. Returns the removed rows' encoded inputs and keys.
+    fn take_without_state(&mut self) -> Vec<(Vec<f32>, ReviewIds, Option<i64>)> {
+        let rows = take_rows(
+            &mut self.features,
+            &mut self.ids,
+            &self.without_state,
+            GPU_FEATURE_STRIDE,
+        );
+        let mut taken_blocks = Vec::with_capacity(rows.len());
+        if let Some(blocks) = self.blocks.as_mut() {
+            let mut next = self.without_state.iter().copied().peekable();
+            let mut row = 0;
+            blocks.retain(|&block| {
+                let taken = next.next_if_eq(&row).is_some();
+                if taken {
+                    taken_blocks.push(block);
+                }
+                row += 1;
+                !taken
+            });
+        }
+        let mut taken_blocks = taken_blocks.into_iter();
+        rows.into_iter()
+            .map(|(features, ids)| (features, ids, taken_blocks.next()))
+            .collect()
+    }
+}
+
 /// Query rows for the GPU (`GPU_FEATURE_STRIDE` per row), entity keys and
 /// the ascending indices of rows without full recurrent state, built in
 /// parallel for large chunks.
@@ -725,7 +973,7 @@ fn gpu_query_rows(
     state: &V2oState,
     queries: &[(i64, i64)],
     num_threads: Option<usize>,
-) -> PyResult<(Vec<f32>, Vec<ReviewIds>, Vec<usize>)> {
+) -> PyResult<GpuQueryRows> {
     use rayon::prelude::*;
     let mut features = vec![0.0f32; queries.len() * GPU_FEATURE_STRIDE];
     let mut ids = vec![((0i64, 0i64, 0i64, 0i64), true); queries.len()];
@@ -754,11 +1002,27 @@ fn gpu_query_rows(
             .try_for_each(fill)?;
     }
     let without_state = rows_without_state(&ids);
-    Ok((
+    // A card that can be queried has a committed row, and so a block key.
+    let blocks = state
+        .blocks
+        .as_ref()
+        .map(|blocks| {
+            queries
+                .iter()
+                .map(|&(cid, _)| {
+                    blocks.key(cid).ok_or_else(|| {
+                        py_value_error(format!("card {cid} has no committed creation block"))
+                    })
+                })
+                .collect::<PyResult<Vec<i64>>>()
+        })
+        .transpose()?;
+    Ok(GpuQueryRows {
         features,
-        ids.into_iter().map(|(ids, _)| ids).collect(),
+        ids: ids.into_iter().map(|(ids, _)| ids).collect(),
+        blocks,
         without_state,
-    ))
+    })
 }
 
 fn rows_without_state(ids: &[(ReviewIds, bool)]) -> Vec<usize> {
@@ -768,10 +1032,59 @@ fn rows_without_state(ids: &[(ReviewIds, bool)]) -> Vec<usize> {
         .collect()
 }
 
+/// GPU prediction for every caller: `predict_many` and the Live Session.
+/// Half arithmetic is checked here, as V1's GPU prediction checks it
+/// (`predict_review_inputs_gpu`): a call with an invalid result, or whose
+/// sampled rows disagree with the CPU, is answered once more with FP32 GPU
+/// arithmetic, which the runtime keeps from then on.
+pub(crate) fn predict_queries_gpu(
+    rnn: &mut NativeRnn,
+    state: &V2oRuntimeState,
+    queries: &[(i64, i64)],
+    batch_size: usize,
+    num_threads: Option<usize>,
+) -> PyResult<Vec<f64>> {
+    let predict = |rnn: &mut NativeRnn| {
+        predict_queries_gpu_unchecked(rnn, &state.features, queries, batch_size, num_threads)
+    };
+    let values = match predict(rnn) {
+        Ok(values) => values,
+        Err(error) => {
+            let Some(reason) = rnn.take_gpu_half_math_rejection() else {
+                return Err(error);
+            };
+            rnn.reject_gpu_half_math(reason);
+            return predict(rnn);
+        }
+    };
+    let Some(rows) = rnn.gpu_half_math_check_rows(values.len()) else {
+        return Ok(values);
+    };
+    let sampled: Vec<(i64, i64)> = rows.iter().map(|&row| queries[row]).collect();
+    let cpu = predict_queries_cpu(
+        rnn,
+        state,
+        &sampled,
+        batch_size,
+        num_threads,
+        V2oExecution::Fast,
+    )?;
+    let sample = |values: &[f64]| rows.iter().map(|&row| values[row]).collect::<Vec<f64>>();
+    let Some(reason) = rnn.gpu_half_math_verdict(&sample(&values), &cpu) else {
+        return Ok(values);
+    };
+    rnn.reject_gpu_half_math(reason);
+    let values = predict(rnn)?;
+    super::gpu::require_gpu_agreement(&sample(&values), &cpu).map_err(crate::gpu::py_gpu_error)?;
+    Ok(values)
+}
+
 /// Observational GPU prediction on V1's resident predictor. Large calls
 /// overlap the next chunk's CPU query rows with the previous chunk's GPU
 /// work, as V1's pipelined path does; out-of-memory chunks split adaptively.
-pub(crate) fn predict_queries_gpu(
+/// Private: callers go through `predict_queries_gpu`, which checks half
+/// arithmetic.
+fn predict_queries_gpu_unchecked(
     rnn: &mut NativeRnn,
     state: &V2oState,
     queries: &[(i64, i64)],
@@ -791,17 +1104,14 @@ pub(crate) fn predict_queries_gpu(
     let mut probabilities = Vec::with_capacity(queries.len());
     // Rows without full recurrent state stay off the GPU: (query index, row).
     let mut single = Vec::new();
-    let mut set_aside = |chunk: usize,
-                         features: &mut Vec<f32>,
-                         ids: &mut Vec<ReviewIds>,
-                         without_state: &[usize]| {
-        if !without_state.is_empty() {
-            let rows = take_rows(features, ids, without_state, GPU_FEATURE_STRIDE);
+    let mut set_aside = |chunk: usize, rows: &mut GpuQueryRows| {
+        if !rows.without_state.is_empty() {
+            let taken = rows.take_without_state();
             single.extend(
-                without_state
+                rows.without_state
                     .iter()
                     .map(|row| chunk * batch_size + row)
-                    .zip(rows),
+                    .zip(taken),
             );
         }
     };
@@ -809,12 +1119,20 @@ pub(crate) fn predict_queries_gpu(
         && super::gpu::gpu_prediction_pipeline_enabled().map_err(py_value_error)?;
     if pipelined {
         rnn.begin_gpu_prediction_pipeline_with(|| {
-            queries
+            let (ids, blocks): (Vec<ReviewIds>, Vec<i64>) = queries
                 .iter()
-                .filter_map(|&(cid, _)| state.live_anchor(cid).ok())
-                .filter(|(_, k)| state.has_states(k))
-                .map(|(_, k)| (k[0], k[1], k[2], k[3]))
-                .collect()
+                .filter_map(|&(cid, _)| {
+                    let (_, k) = state.live_anchor(cid).ok()?;
+                    let block = match state.blocks.as_ref() {
+                        Some(blocks) => blocks.key(cid)?,
+                        None => 0,
+                    };
+                    state
+                        .has_states(&k)
+                        .then_some(((k[0], k[1], k[2], k[3]), block))
+                })
+                .unzip();
+            (ids, state.blocks.is_some().then_some(blocks))
         })
         .map_err(py_gpu_error)?;
         let start = std::time::Instant::now();
@@ -822,16 +1140,15 @@ pub(crate) fn predict_queries_gpu(
         let mut pending_bytes = 0u64;
         let result = (|| {
             for (index, chunk) in queries.chunks(batch_size).enumerate() {
-                let (mut features, mut ids, without_state) =
-                    gpu_query_rows(state, chunk, num_threads)?;
-                set_aside(index, &mut features, &mut ids, &without_state);
-                if ids.is_empty() {
+                let mut rows = gpu_query_rows(state, chunk, num_threads)?;
+                set_aside(index, &mut rows);
+                if rows.ids.is_empty() {
                     continue;
                 }
                 submit_gpu_prediction_pipeline_features(
                     rnn,
-                    GpuPredictionFeatures::Strided(&features, GPU_FEATURE_STRIDE),
-                    &ids,
+                    GpuPredictionFeatures::Strided(&rows.features, GPU_FEATURE_STRIDE),
+                    rows.keys(),
                     &mut pending,
                     &mut pending_bytes,
                     &mut probabilities,
@@ -843,15 +1160,15 @@ pub(crate) fn predict_queries_gpu(
         result?;
     } else {
         for (index, chunk) in queries.chunks(batch_size).enumerate() {
-            let (mut features, mut ids, without_state) = gpu_query_rows(state, chunk, num_threads)?;
-            set_aside(index, &mut features, &mut ids, &without_state);
-            if ids.is_empty() {
+            let mut rows = gpu_query_rows(state, chunk, num_threads)?;
+            set_aside(index, &mut rows);
+            if rows.ids.is_empty() {
                 continue;
             }
             predict_gpu_adaptive(
                 rnn,
-                GpuPredictionFeatures::Strided(&features, GPU_FEATURE_STRIDE),
-                &ids,
+                GpuPredictionFeatures::Strided(&rows.features, GPU_FEATURE_STRIDE),
+                rows.keys(),
                 &mut probabilities,
             )?;
         }
@@ -868,11 +1185,31 @@ pub(crate) fn predict_queries_gpu(
         return Ok(probabilities.collect());
     }
     // As V1's GPU `predict_many` does for rows it cannot batch: the CPU
-    // one-row path, after the GPU work of the call.
+    // one-row path, after the GPU work of the call. V3o's is the readable
+    // path over its order of visits.
     let (without_state, rows): (Vec<usize>, Vec<_>) = single.into_iter().unzip();
     rnn.materialize_flat_cpu_state().map_err(py_value_error)?;
-    let weights = rnn.v1_weights_handle().map_err(py_value_error)?;
-    let single = predict_rows_without_state(rnn, &weights, rows, num_threads)?;
+    let weights = rnn.v1_weights_handle();
+    let single = if state.blocks.is_some() {
+        rows.into_iter()
+            .map(|(features, ids, block)| {
+                predict_row_probability_visits(
+                    rnn,
+                    &weights,
+                    features,
+                    step_entities(ids, block)?,
+                    num_threads,
+                )
+                .map(clamp_v2o_probability)
+            })
+            .collect::<PyResult<Vec<f64>>>()?
+    } else {
+        let rows = rows
+            .into_iter()
+            .map(|(features, ids, _)| (features, ids))
+            .collect();
+        predict_rows_without_state(rnn, &weights, rows, num_threads)?
+    };
     Ok(merge_rows(probabilities.collect(), single, &without_state))
 }
 
@@ -899,6 +1236,62 @@ pub(crate) fn state_query_rows(
         }
     }
     Ok((features, ids, without_state))
+}
+
+/// Observational probabilities of (card, target time) queries on the CPU,
+/// clamped. V2o runs V1's batches; V3o the readable batches over the order
+/// of visits.
+pub(crate) fn predict_queries_cpu(
+    rnn: &mut NativeRnn,
+    state: &V2oRuntimeState,
+    queries: &[(i64, i64)],
+    batch_size: usize,
+    num_threads: Option<usize>,
+    execution: V2oExecution,
+) -> PyResult<Vec<f64>> {
+    let (features, ids, without_state) = state_query_rows(&state.features, queries)?;
+    rnn.materialize_flat_cpu_state().map_err(py_value_error)?;
+    let weights = rnn.v1_weights_handle();
+    if state.features.blocks.is_none() {
+        return predict_feature_rows(
+            rnn,
+            &weights,
+            features,
+            ids,
+            &without_state,
+            batch_size,
+            num_threads,
+            execution,
+        );
+    }
+    let rows = queries
+        .iter()
+        .zip(ids)
+        .map(|(&(cid, _), ids)| step_entities(ids, state.query_block(cid)?))
+        .collect::<PyResult<Vec<RowEntities>>>()?;
+    // Read from the memories themselves: a row with a missing one (a card
+    // moved to a note, deck or preset without rows yet) leaves the batches.
+    let without_state: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, &row)| !rnn.has_stream_states(weights.layout, row))
+        .map(|(index, _)| index)
+        .collect();
+    let probabilities = predict_rows_visits(
+        rnn,
+        &weights,
+        &features,
+        ENCODED_WIDTH,
+        &rows,
+        &without_state,
+        batch_size,
+        num_threads,
+        execution == V2oExecution::Fast,
+    )?;
+    Ok(probabilities
+        .into_iter()
+        .map(clamp_v2o_probability)
+        .collect())
 }
 
 impl NativeRuntime {
@@ -939,7 +1332,7 @@ impl NativeRuntime {
         let history_before = state.history;
         let rnn = &mut self.rnn;
         let mut results = vec![None; rows.len()];
-        type Chunk = (usize, Vec<usize>, Vec<f32>, Vec<ReviewIds>, Vec<bool>);
+        type Chunk = (usize, Vec<usize>, GpuStepRows);
         let (undo, produced, committed_rows, gpu_error) = std::thread::scope(|scope| {
             let (sender, receiver) = std::sync::mpsc::sync_channel::<Chunk>(1);
             let producer = scope.spawn(move || {
@@ -955,7 +1348,7 @@ impl NativeRuntime {
                             .and_then(|outcome| {
                                 state
                                     .history
-                                    .advance(row, outcome.placement())
+                                    .advance(row, outcome.placement(), outcome.block())
                                     .map(|()| outcome)
                             });
                         match outcome {
@@ -967,10 +1360,9 @@ impl NativeRuntime {
                             Err(error) => return (undo, Err(py_value_error(error))),
                         }
                     }
-                    let (features, ids, has_query) = gpu_step_rows(steps, output);
                     let end = base + chunk.len();
                     if sender
-                        .send((end, step_rows, features, ids, has_query))
+                        .send((end, step_rows, gpu_step_rows(steps, output)))
                         .is_err()
                     {
                         break; // the GPU side stopped
@@ -984,7 +1376,13 @@ impl NativeRuntime {
             let mut fail_after = std::env::var("RWKV_SRS_V2O_TEST_GPU_FAIL_AFTER")
                 .ok()
                 .and_then(|value| value.parse::<usize>().ok());
-            for (end, step_rows, features, ids, has_query) in receiver {
+            for (end, step_rows, step_inputs) in receiver {
+                let GpuStepRows {
+                    features,
+                    ids,
+                    blocks,
+                    has_query,
+                } = step_inputs;
                 let mut committed = 0;
                 let mut probabilities = Vec::new();
                 let limit = fail_after.filter(|&n| n < ids.len());
@@ -997,6 +1395,7 @@ impl NativeRuntime {
                 let mut executed = super::gpu_process_scan::process_feature_rows_gpu_scan(
                     rnn,
                     &ids[..run],
+                    blocks.as_deref().map(|blocks| &blocks[..run]),
                     &features[..run * row_values],
                     output,
                     true,
@@ -1077,7 +1476,11 @@ impl NativeRuntime {
             state
                 .features
                 .append(row, ordinal, None)
-                .and_then(|outcome| state.history.advance(row, outcome.placement()))
+                .and_then(|outcome| {
+                    state
+                        .history
+                        .advance(row, outcome.placement(), outcome.block())
+                })
                 .map_err(|e| py_value_error(format!("V2o GPU prefix recovery failed: {e}")))?;
         }
         state.features.ensure_statics();
@@ -1099,7 +1502,12 @@ impl NativeRuntime {
         output: bool,
         fully_resident: bool,
     ) -> PyResult<(Vec<Option<f32>>, u64, Option<i64>, String)> {
-        let (features, ids, has_query) = gpu_step_rows(steps, output);
+        let GpuStepRows {
+            features,
+            ids,
+            blocks,
+            has_query,
+        } = gpu_step_rows(steps, output);
         let fp16 = self.rnn.state_precision == crate::state_precision::StatePrecision::Fp16;
         let resident = fp16 || fully_resident;
         let mut committed = 0;
@@ -1115,6 +1523,7 @@ impl NativeRuntime {
                 super::gpu_process_scan::process_feature_rows_gpu_scan(
                     &mut self.rnn,
                     &ids[..n],
+                    blocks.as_deref().map(|blocks| &blocks[..n]),
                     &features[..n * row_values],
                     output,
                     true,
@@ -1131,6 +1540,7 @@ impl NativeRuntime {
             None => super::gpu_process_scan::process_feature_rows_gpu_scan(
                 &mut self.rnn,
                 &ids,
+                blocks.as_deref(),
                 &features,
                 output,
                 true,
@@ -1181,27 +1591,35 @@ impl NativeRuntime {
         }
     }
 
+    /// V2o's runtime serves the models that read its inputs: V2o and V3o.
     fn require_v2o(&self) -> PyResult<()> {
-        if self.rnn.model_version() != ModelVersion::V2o {
+        if !self.rnn.model_version().reads_raw_collection() {
             return Err(py_value_error("this operation requires a V2o model"));
         }
         Ok(())
     }
 
+    /// The model's name in messages ("V2o" or "V3o").
+    fn v2o_label(&self) -> &'static str {
+        self.rnn.model_version().label()
+    }
+
     fn require_v2o_transaction(&self) -> PyResult<()> {
         self.require_v2o()?;
         if !self.mutation_is_deferred()? {
-            return Err(py_value_error(
-                "V2o state changes require begin_mutation / commit_mutation publication",
-            ));
+            return Err(py_value_error(format!(
+                "{} state changes require begin_mutation / commit_mutation publication",
+                self.v2o_label()
+            )));
         }
         Ok(())
     }
 
     pub(super) fn v2o_history(&self) -> V2oHistory {
-        self.v2o_state
-            .as_ref()
-            .map_or(V2oHistory::default(), |s| s.history)
+        self.v2o_state.as_ref().map_or(
+            V2oHistory::empty(self.rnn.model_version() == ModelVersion::V3o),
+            |s| s.history,
+        )
     }
 
     /// Replace all state by a replay of a complete raw snapshot (reference
@@ -1218,10 +1636,26 @@ impl NativeRuntime {
         mode: &str,
         output: bool,
         identity: Option<IdentityTable>,
+        blocks: Option<BlockPopulation>,
         num_threads: Option<usize>,
     ) -> PyResult<((u64, Option<i64>, String), Option<Vec<f32>>)> {
         self.require_v2o_transaction()?;
-        self.require_no_live_session("V2o rebuild_collection")?;
+        let version = self.rnn.model_version();
+        self.require_no_live_session(match version {
+            ModelVersion::V3o => "V3o rebuild_collection",
+            _ => "V2o rebuild_collection",
+        })?;
+        // The product groups every card (B1). `blocks` is a qualification
+        // setting: blocks given per card.
+        let population = match (version, blocks) {
+            (ModelVersion::V3o, population) => {
+                Some(population.unwrap_or(BlockPopulation::AllCards))
+            }
+            (_, None) => None,
+            (_, Some(_)) => {
+                return Err(py_value_error("creation blocks belong to a V3o model"));
+            }
+        };
         let gpu = mode == "gpu";
         let execution = if gpu {
             V2oExecution::Fast
@@ -1233,15 +1667,26 @@ impl NativeRuntime {
                 "rollover_phase_ms must lie in [0, 86400000)",
             ));
         }
-        let identity = identity.unwrap_or_else(|| IdentityTable::seeded(self.v5o_seed));
-        let (features, steps) =
-            V2oState::from_snapshot(&revlog, &cards, &decks, rollover_phase_ms, identity)
-                .map_err(py_value_error)?;
+        let identity = identity.unwrap_or_else(|| IdentityTable::seeded(self.id_encoding_seed));
+        let (features, steps) = V2oState::from_snapshot_with_blocks(
+            &revlog,
+            &cards,
+            &decks,
+            rollover_phase_ms,
+            identity,
+            population,
+        )
+        .map_err(py_value_error)?;
         let mut order: Vec<usize> = (0..revlog.len()).collect();
         order.sort_by_key(|&i| (revlog[i].id, i));
-        let history = V2oHistory::of_snapshot(order.iter().map(|&i| &revlog[i]), &cards, &decks)
-            .map_err(py_value_error)?;
-        let weights = self.rnn.v1_weights_handle().map_err(py_value_error)?;
+        let history = V2oHistory::of_snapshot(
+            order.iter().map(|&i| &revlog[i]),
+            &cards,
+            &decks,
+            features.blocks.as_ref(),
+        )
+        .map_err(py_value_error)?;
+        let weights = self.rnn.v1_weights_handle();
         // The replacement starts from empty maps: publish any deferred GPU
         // state into the maps being set aside, and drop the GPU caches.
         self.v2o_sync_gpu_process()?;
@@ -1256,12 +1701,8 @@ impl NativeRuntime {
             // builder, or the module pipeline when predictions are returned.
             execute_steps_detached(&self.rnn, &weights, steps, output, num_threads).map(
                 |(values, deferred)| {
-                    match deferred {
-                        Some(V2oDeferred::StateBuild(mut mutation)) => {
-                            mutation.commit(&mut self.rnn)
-                        }
-                        Some(V2oDeferred::Pipeline(mut mutation)) => mutation.commit(&mut self.rnn),
-                        None => {}
+                    if let Some(deferred) = deferred {
+                        deferred.commit(&mut self.rnn);
                     }
                     values
                 },
@@ -1291,6 +1732,7 @@ impl NativeRuntime {
             features,
             history,
             scope: None,
+            block_scope: None,
         });
         self.install_v2o_rebuild(V2oRebuild {
             previous_state,
@@ -1311,7 +1753,10 @@ impl NativeRuntime {
         fully_resident: bool,
         num_threads: Option<usize>,
     ) -> PyResult<(Vec<Option<f32>>, u64, Option<i64>, String)> {
-        self.require_no_live_session("V2o processing")?;
+        self.require_no_live_session(match self.rnn.model_version() {
+            ModelVersion::V3o => "V3o processing",
+            _ => "V2o processing",
+        })?;
         self.v2o_process_with_live(
             rows,
             output,
@@ -1340,10 +1785,11 @@ impl NativeRuntime {
             | super::live_session::LivePredictionMode::Gpu => "fast",
         };
         let slot = session.candidate_slot(row.cid)?;
+        let label = self.v2o_label();
         let state = self
             .v2o_state
             .as_ref()
-            .ok_or_else(|| py_value_error("the V2o runtime has no collection yet"))?;
+            .ok_or_else(|| py_value_error(format!("the {label} runtime has no collection yet")))?;
         let ctx = state.features.catalog.context(row.cid);
         let phase = state.features.rollover_phase_ms();
         let input = ReviewInput {
@@ -1399,6 +1845,7 @@ impl NativeRuntime {
         num_threads: Option<usize>,
     ) -> PyResult<(Vec<Option<f32>>, u64, Option<i64>, String)> {
         self.require_v2o_transaction()?;
+        let label = self.v2o_label();
         let gpu = mode == "gpu";
         let execution = if gpu {
             V2oExecution::Fast
@@ -1406,26 +1853,26 @@ impl NativeRuntime {
             V2oExecution::parse(mode)?
         };
         if self.v2o_state.is_none() {
-            return Err(py_value_error(
-                "a V2o runtime starts from rebuild_collection (cards, decks, rollover phase and history)",
-            ));
+            return Err(py_value_error(format!(
+                "a {label} runtime starts from rebuild_collection (cards, decks, rollover phase and history)"
+            )));
         }
         if gpu && (undoable || live.is_some()) {
-            return Err(py_value_error(
-                "V2o undoable and Live answers run on the CPU",
-            ));
+            return Err(py_value_error(format!(
+                "{label} undoable and Live answers run on the CPU"
+            )));
         }
         // Found before anything is committed, on every online path.
-        require_id_order(self.v2o_history().last_review_id, &rows)?;
+        require_id_order(label, self.v2o_history().last_review_id, &rows)?;
         if !gpu {
             // CPU execution reads and writes canonical CPU state.
             self.v2o_sync_gpu_process()?;
         }
         if undoable {
             if self.undo_limit == 0 || rows.len() != 1 {
-                return Err(py_value_error(
-                    "V2o undoable processing requires one row and a positive undo_limit",
-                ));
+                return Err(py_value_error(format!(
+                    "{label} undoable processing requires one row and a positive undo_limit"
+                )));
             }
             self.undo_stack
                 .try_reserve(1)
@@ -1442,7 +1889,9 @@ impl NativeRuntime {
         let prepared: Result<(), String> = (|| {
             for (ordinal, row) in rows.iter().enumerate() {
                 let outcome = state.features.append(row, ordinal, Some(&mut undo))?;
-                state.history.advance(row, outcome.placement())?;
+                state
+                    .history
+                    .advance(row, outcome.placement(), outcome.block())?;
                 if let RowOutcome::Retained(step, _) = outcome {
                     step_rows.push(ordinal);
                     steps.push(step);
@@ -1454,7 +1903,9 @@ impl NativeRuntime {
             Err(error) => Err(py_value_error(error)),
             Ok(()) => {
                 let ids: Vec<ReviewIds> = steps.iter().map(|s| s.ids).collect();
-                state.require_scope(&ids)
+                state
+                    .require_scope(&ids)
+                    .and_then(|()| state.require_block_scope(steps.iter().filter_map(|s| s.block)))
             }
         };
         if let Err(error) = scoped {
@@ -1481,7 +1932,7 @@ impl NativeRuntime {
             state.history = history_before;
             return Err(py_value_error(error));
         }
-        let weights = self.rnn.v1_weights_handle().map_err(py_value_error)?;
+        let weights = self.rnn.v1_weights_handle();
         // Fast batches use V1's detached module pipeline (or its state-only
         // builder); scalar and undoable answers keep the per-row executor.
         let detached = execution == V2oExecution::Fast && !undoable && steps.len() > 1;
@@ -1490,7 +1941,8 @@ impl NativeRuntime {
             (BatchRecurrentUndoFrame::capture(&self.rnn, &[]), executed)
         } else {
             let ids: Vec<ReviewIds> = steps.iter().map(|s| s.ids).collect();
-            let recurrent = BatchRecurrentUndoFrame::capture(&self.rnn, &ids);
+            let blocks: Vec<i64> = steps.iter().filter_map(|s| s.block).collect();
+            let recurrent = BatchRecurrentUndoFrame::capture_with_blocks(&self.rnn, &ids, &blocks);
             let executed = execute_steps(
                 &mut self.rnn,
                 &weights,
@@ -1557,19 +2009,20 @@ impl NativeRuntime {
         num_threads: Option<usize>,
     ) -> PyResult<f32> {
         self.require_v2o()?;
+        let label = self.v2o_label();
         if self
             .pending_mutation
             .as_ref()
             .is_some_and(|t| t.has_mutation())
             || self.pending_live_session.is_some()
         {
-            return Err(py_value_error(
-                "V2o prediction cannot observe an unpublished mutation",
-            ));
+            return Err(py_value_error(format!(
+                "{label} prediction cannot observe an unpublished mutation"
+            )));
         }
         self.v2o_state
             .as_mut()
-            .ok_or_else(|| py_value_error("the V2o runtime has no collection yet"))?
+            .ok_or_else(|| py_value_error(format!("the {label} runtime has no collection yet")))?
             .features
             .ensure_statics();
         self.v2o_sync_gpu_process()?;
@@ -1579,20 +2032,31 @@ impl NativeRuntime {
             .features
             .query_into(cid, target_ms, &mut row)
             .map_err(py_value_error)?;
+        let block = state.query_block(cid)?;
         state.require_scope(&[ids])?;
+        state.require_block_scope(block.into_iter())?;
         self.rnn
             .materialize_flat_cpu_state()
             .map_err(py_value_error)?;
-        let weights = self.rnn.v1_weights_handle().map_err(py_value_error)?;
-        let p = predict_feature_row_probability(
-            &self.rnn,
-            &weights,
-            row,
-            ids,
-            PredictManyForwardMode::Oracle,
-            num_threads,
-            &mut None,
-        )?;
+        let weights = self.rnn.v1_weights_handle();
+        let p = match block {
+            Some(block) => predict_row_probability_visits(
+                &self.rnn,
+                &weights,
+                row,
+                RowEntities { ids, block },
+                num_threads,
+            )?,
+            None => predict_feature_row_probability(
+                &self.rnn,
+                &weights,
+                row,
+                ids,
+                PredictManyForwardMode::Oracle,
+                num_threads,
+                &mut None,
+            )?,
+        };
         Ok(clamp_v2o_probability(p) as f32)
     }
 
@@ -1605,6 +2069,7 @@ impl NativeRuntime {
         num_threads: Option<usize>,
     ) -> PyResult<Vec<f32>> {
         self.require_v2o()?;
+        let label = self.v2o_label();
         let gpu = mode == "gpu";
         let execution = if gpu {
             V2oExecution::Oracle
@@ -1620,41 +2085,27 @@ impl NativeRuntime {
             .is_some_and(|t| t.has_mutation())
             || self.pending_live_session.is_some()
         {
-            return Err(py_value_error(
-                "V2o prediction cannot observe an unpublished mutation",
-            ));
+            return Err(py_value_error(format!(
+                "{label} prediction cannot observe an unpublished mutation"
+            )));
         }
         self.v2o_state
             .as_mut()
-            .ok_or_else(|| py_value_error("the V2o runtime has no collection yet"))?
+            .ok_or_else(|| py_value_error(format!("the {label} runtime has no collection yet")))?
             .features
             .ensure_statics();
         self.v2o_sync_gpu_process()?;
         let state = self.v2o_state.as_ref().expect("checked above");
-        if state.scope.is_some() {
-            state.require_scope(&state.query_ids(queries))?;
-        }
+        state.require_query_scope(queries)?;
         if gpu {
-            let probabilities = predict_queries_gpu(
-                &mut self.rnn,
-                &state.features,
-                queries,
-                batch_size,
-                num_threads,
-            )?;
-            return Ok(probabilities.into_iter().map(|p| p as f32).collect());
+            let values =
+                predict_queries_gpu(&mut self.rnn, state, queries, batch_size, num_threads)?;
+            return Ok(values.into_iter().map(|p| p as f32).collect());
         }
-        let (features, ids, without_state) = state_query_rows(&state.features, queries)?;
-        self.rnn
-            .materialize_flat_cpu_state()
-            .map_err(py_value_error)?;
-        let weights = self.rnn.v1_weights_handle().map_err(py_value_error)?;
-        let probabilities = predict_feature_rows(
-            &self.rnn,
-            &weights,
-            features,
-            ids,
-            &without_state,
+        let probabilities = predict_queries_cpu(
+            &mut self.rnn,
+            state,
+            queries,
             batch_size,
             num_threads,
             execution,
@@ -1681,10 +2132,11 @@ impl NativeRuntime {
                 "close the Live session before updating the catalog",
             ));
         }
+        let label = self.v2o_label();
         let state = self
             .v2o_state
             .as_mut()
-            .ok_or_else(|| py_value_error("the V2o runtime has no collection yet"))?;
+            .ok_or_else(|| py_value_error(format!("the {label} runtime has no collection yet")))?;
         state
             .features
             .update_catalog(&cards, &decks, &deleted)
@@ -1699,9 +2151,10 @@ impl NativeRuntime {
     pub(super) fn v2o_history_metadata_impl(&self) -> PyResult<(u64, Option<i64>, String, String)> {
         self.require_v2o()?;
         if self.pending_mutation.is_some() {
-            return Err(py_value_error(
-                "V2o history inspection requires a committed runtime",
-            ));
+            return Err(py_value_error(format!(
+                "{} history inspection requires a committed runtime",
+                self.v2o_label()
+            )));
         }
         let history = self.v2o_history();
         Ok((
@@ -1718,13 +2171,19 @@ impl NativeRuntime {
 /// input position), under the snapshot's cards and decks tables. Returns the
 /// count, the last row ID, the rows digest and the catalog digest, as a
 /// runtime rebuilt from those rows and tables reports them.
+///
+/// With `blocks` the fingerprint is V3o's: its chains, with the creation
+/// block of every committed row as a rebuild of those rows and tables
+/// assigns it (the product's rule over every card).
 #[pyfunction]
+#[pyo3(signature = (revlog, limit, cards, decks, blocks=false))]
 pub(crate) fn v2o_history_fingerprint(
     py: Python<'_>,
     revlog: &[u8],
     limit: u64,
     cards: &[u8],
     decks: &[u8],
+    blocks: bool,
 ) -> PyResult<(u64, Option<i64>, String, String)> {
     const ROW_BYTES: usize = 48;
     if revlog.len() % ROW_BYTES != 0 {
@@ -1753,8 +2212,20 @@ pub(crate) fn v2o_history_fingerprint(
         if rows.windows(2).any(|pair| pair[0].id > pair[1].id) {
             rows.sort_by_key(|row| row.id); // stable: input order breaks ties
         }
-        let history =
-            V2oHistory::of_snapshot(rows.iter(), &cards, &decks).map_err(py_value_error)?;
+        let blocks = if blocks {
+            Some(
+                crate::v2o::state::snapshot_blocks_in_order(
+                    rows.iter(),
+                    &cards,
+                    BlockPopulation::AllCards,
+                )
+                .map_err(py_value_error)?,
+            )
+        } else {
+            None
+        };
+        let history = V2oHistory::of_snapshot(rows.iter(), &cards, &decks, blocks.as_ref())
+            .map_err(py_value_error)?;
         Ok((
             history.count,
             history.last_review_id,
@@ -1781,9 +2252,7 @@ pub(crate) fn v2o_qualification_oracle(
             "the qualification oracle requires a V2o model",
         ));
     }
-    let weights = rnn
-        .v1_weights_handle()
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let weights = rnn.v1_weights_handle();
     let values: &[f32] = bytemuck::try_cast_slice(encoded)
         .map_err(|_| PyValueError::new_err("encoded rows must be little-endian float32"))?;
     let rows = is_query.len();
@@ -1915,10 +2384,12 @@ mod tests {
         )
         .expect("replay");
         let mut history =
-            V2oHistory::of_snapshot(rows[..replayed].iter(), cards, decks).expect("chain");
+            V2oHistory::of_snapshot(rows[..replayed].iter(), cards, decks, None).expect("chain");
         for (ordinal, row) in rows.iter().enumerate().skip(replayed) {
             let outcome = state.append(row, ordinal, None).expect("append");
-            history.advance(row, outcome.placement()).expect("advance");
+            history
+                .advance(row, outcome.placement(), outcome.block())
+                .expect("advance");
         }
         history
     }
@@ -1926,7 +2397,7 @@ mod tests {
     #[test]
     fn replayed_and_online_histories_have_one_fingerprint() {
         let (rows, cards, decks) = fabricated();
-        let checked = V2oHistory::of_snapshot(rows.iter(), &cards, &decks).expect("chain");
+        let checked = V2oHistory::of_snapshot(rows.iter(), &cards, &decks, None).expect("chain");
         assert_ne!(checked.catalog_digest, [0; 32]);
         for replayed in [0, 1, rows.len() / 3, rows.len() - 1, rows.len()] {
             assert_eq!(
@@ -1941,7 +2412,7 @@ mod tests {
     fn the_catalog_chain_follows_the_cards_with_committed_rows() {
         let (rows, cards, decks) = fabricated();
         let chain = |cards: &[CardRow], decks: &[DeckRow]| {
-            V2oHistory::of_snapshot(rows.iter(), cards, decks).expect("chain")
+            V2oHistory::of_snapshot(rows.iter(), cards, decks, None).expect("chain")
         };
         let base = chain(&cards, &decks);
         let differs = |other: V2oHistory| {
@@ -1999,5 +2470,202 @@ mod tests {
             deck: decks[1].id,
         });
         assert_eq!(chain(&grown, &reparented), base);
+    }
+
+    // ---- V3o: the chains cover creation blocks ----
+
+    const T0: i64 = 1_700_000_000_000;
+    const MINUTE: i64 = 60_000;
+
+    fn card(id: i64) -> CardRow {
+        CardRow {
+            id,
+            note: id - 10,
+            deck: T0 - 1_000,
+        }
+    }
+
+    fn one_deck() -> Vec<DeckRow> {
+        vec![DeckRow {
+            id: T0 - 1_000,
+            preset: T0 - 2_000,
+            parent: 0,
+        }]
+    }
+
+    fn review(id: i64, cid: i64, kind: i64) -> RawRevlogRow {
+        RawRevlogRow {
+            id,
+            cid,
+            ease: 3,
+            time: 4_000,
+            kind,
+            factor: 2_500,
+        }
+    }
+
+    /// What a rebuild of the snapshot stores, as the history check computes it.
+    fn v3o_snapshot(rows: &[RawRevlogRow], cards: &[CardRow], decks: &[DeckRow]) -> V2oHistory {
+        let blocks = crate::v2o::state::snapshot_blocks_in_order(
+            rows.iter(),
+            cards,
+            BlockPopulation::AllCards,
+        )
+        .expect("blocks");
+        V2oHistory::of_snapshot(rows.iter(), cards, decks, Some(&blocks)).expect("chain")
+    }
+
+    /// A rebuild of `rows[..replayed]`, then the rest online.
+    fn v3o_online(
+        rows: &[RawRevlogRow],
+        cards: &[CardRow],
+        decks: &[DeckRow],
+        replayed: usize,
+    ) -> (V2oHistory, V2oState) {
+        let (mut state, _) = V2oState::from_snapshot_with_blocks(
+            &rows[..replayed],
+            cards,
+            decks,
+            0,
+            IdentityTable::seeded(5489),
+            Some(BlockPopulation::AllCards),
+        )
+        .expect("replay");
+        let mut history =
+            V2oHistory::of_snapshot(rows[..replayed].iter(), cards, decks, state.blocks.as_ref())
+                .expect("chain");
+        for (ordinal, row) in rows.iter().enumerate().skip(replayed) {
+            let outcome = state.append(row, ordinal, None).expect("append");
+            history
+                .advance(row, outcome.placement(), outcome.block())
+                .expect("advance");
+        }
+        (history, state)
+    }
+
+    /// 60 cards made 30 seconds apart (pieces of 25), all before the first
+    /// review; reviews of 45 of them in a scrambled order, with later learn
+    /// starts, unrated rows and cram rows among them.
+    fn v3o_fabricated() -> (Vec<RawRevlogRow>, Vec<CardRow>, Vec<DeckRow>) {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |n: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let cards: Vec<CardRow> = (0..60).map(|i| card(T0 + i * 30_000)).collect();
+        let mut rows = Vec::new();
+        let mut id = T0 + 86_400_000;
+        for _ in 0..600 {
+            id += 1 + next(50_000) as i64;
+            let cid = cards[next(45) as usize].id;
+            rows.push(RawRevlogRow {
+                id,
+                cid,
+                ease: next(5) as i64,
+                time: next(20_000) as i64,
+                kind: next(4) as i64,
+                factor: if next(4) == 0 { 0 } else { 2_500 },
+            });
+        }
+        (rows, cards, one_deck())
+    }
+
+    #[test]
+    fn v3o_replayed_and_online_histories_have_one_fingerprint() {
+        let (rows, cards, decks) = v3o_fabricated();
+        let checked = v3o_snapshot(&rows, &cards, &decks);
+        assert!(checked.blocks);
+        assert_ne!(checked.catalog_digest, [0; 32]);
+        for replayed in [0, 1, rows.len() / 3, rows.len() - 1, rows.len()] {
+            let (history, state) = v3o_online(&rows, &cards, &decks, replayed);
+            assert_eq!(history, checked, "{replayed} rows replayed");
+            // More than one card shares a block, and more than one block is used.
+            let assigned = &state.blocks.as_ref().expect("blocks").assigned;
+            let keys: std::collections::BTreeSet<i64> = assigned.values().copied().collect();
+            assert!(keys.len() > 1 && keys.len() < assigned.len());
+        }
+    }
+
+    #[test]
+    fn v3o_chains_are_not_v2o_chains() {
+        let (rows, cards, decks) = v3o_fabricated();
+        let v3o = v3o_snapshot(&rows, &cards, &decks);
+        let v2o = V2oHistory::of_snapshot(rows.iter(), &cards, &decks, None).expect("chain");
+        assert_eq!(
+            (v3o.count, v3o.last_review_id),
+            (v2o.count, v2o.last_review_id)
+        );
+        assert_ne!(v3o.digest, v2o.digest);
+        assert_ne!(v3o.catalog_digest, v2o.catalog_digest);
+    }
+
+    /// B6: the check follows the grouping of the cards with committed rows,
+    /// and nothing else about the blocks.
+    #[test]
+    fn the_v3o_catalog_chain_follows_the_grouping_of_reviewed_cards() {
+        // A, then U five minutes later, then B seven minutes after U: one
+        // sitting. Without U the gap from A to B is twelve minutes, over the
+        // first-gap limit of ten, so A and B part. W is hours away.
+        let (a, u, b, w) = (T0, T0 + 5 * MINUTE, T0 + 12 * MINUTE, T0 + 600 * MINUTE);
+        let all = vec![card(a), card(u), card(b), card(w)];
+        let later = T0 + 86_400_000;
+        let rows = vec![
+            review(later, a, 0),
+            review(later + 1_000, b, 0),
+            review(later + 2_000, a, 1),
+        ];
+        let decks = one_deck();
+        let base = v3o_snapshot(&rows, &all, &decks);
+        let without = |gone: i64| {
+            let cards: Vec<CardRow> = all.iter().copied().filter(|c| c.id != gone).collect();
+            v3o_snapshot(&rows, &cards, &decks)
+        };
+        // Deleting the unreviewed card between them regroups A and B.
+        assert_eq!(without(u).digest, base.digest);
+        assert_ne!(without(u).catalog_digest, base.catalog_digest);
+        // Deleting an unreviewed card elsewhere changes nothing.
+        assert_eq!(without(w), base);
+        // An unreviewed card added inside the sitting changes nothing either.
+        let mut grown = all.clone();
+        grown.push(card(T0 + 2 * MINUTE));
+        assert_eq!(v3o_snapshot(&rows, &grown, &decks), base);
+        // The state that processed the rows before U went away still holds
+        // the old grouping: the check of the new snapshot fails for it.
+        let (history, _) = v3o_online(&rows, &all, &decks, 1);
+        assert_eq!(history, base);
+        assert_ne!(history, without(u));
+    }
+
+    /// A rebuild names a block after the first card that online processing
+    /// committed in it, also when the rebuild retains that card's rows only
+    /// from a later learn start.
+    #[test]
+    fn a_rebuild_names_blocks_as_online_processing_does() {
+        let (a, b) = (T0, T0 + MINUTE);
+        let cards = vec![card(a), card(b)];
+        let decks = one_deck();
+        let later = T0 + 86_400_000;
+        // A learns and is reviewed, B learns, then A starts learning again:
+        // the replay keeps A's rows from its last learn start, after B's.
+        let rows = vec![
+            review(later, a, 0),
+            review(later + 1_000, a, 1),
+            review(later + 2_000, b, 0),
+            review(later + 3_000, a, 0),
+            review(later + 4_000, b, 1),
+        ];
+        let checked = v3o_snapshot(&rows, &cards, &decks);
+        for replayed in 0..=rows.len() {
+            let (history, state) = v3o_online(&rows, &cards, &decks, replayed);
+            let blocks = state.blocks.as_ref().expect("blocks");
+            assert_eq!(
+                (blocks.key(a), blocks.key(b)),
+                (Some(a), Some(a)),
+                "{replayed} rows replayed"
+            );
+            assert_eq!(history, checked, "{replayed} rows replayed");
+        }
     }
 }

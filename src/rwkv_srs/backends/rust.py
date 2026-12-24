@@ -15,7 +15,7 @@ from collections import deque
 from collections.abc import Iterable, Mapping, Sized
 from itertools import islice
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, NamedTuple, cast
 
 from rwkv_srs._api_core import (
     _CHECKPOINT_VERSION,
@@ -60,6 +60,8 @@ from rwkv_srs._api_core import (
     _validate_retention_probability,
     _validate_rollover_phase_ms,
     _history_fingerprint_schema,
+    _MODEL_LABELS,
+    _RAW_COLLECTION_MODEL_VERSIONS,
 )
 from rwkv_srs.live import (
     LiveCandidateSeed,
@@ -79,7 +81,6 @@ from rwkv_srs.live import (
 from rwkv_srs.prediction_batch import PredictionBatch
 from rwkv_srs.review_batch import ReviewBatch
 from rwkv_srs.v2o_batch import V2oReviewBatch
-from rwkv_srs.v5o_batch import V5oReviewBatch
 
 DEFAULT_PREDICT_THREADS = _DEFAULT_RUST_SCALAR_THREADS
 DEFAULT_PREDICT_MANY_BATCH_SIZE = _DEFAULT_RUST_PREDICT_MANY_BATCH_SIZE
@@ -100,7 +101,6 @@ FAST_RUST_PROCESS_PROFILE_ENV = {
     CPU_PROFILE_ENV_VAR: "fast",
 }
 _NATIVE_USIZE_MAX = (1 << (struct.calcsize("P") * 8)) - 1
-_NATIVE_U64_MAX = (1 << 64) - 1
 
 _CPU_MODE_LOCK = threading.Lock()
 _CPU_MODE_CLAIMED: CpuMode | None = None
@@ -123,7 +123,7 @@ except ImportError as exc:  # pragma: no cover
         "rust/rwkv-srs-cpu/Cargo.toml` for local debug builds."
     ) from exc
 
-_EXPECTED_NATIVE_API_VERSION = 81
+_EXPECTED_NATIVE_API_VERSION = 87
 
 try:
     _LOADED_NATIVE_API_VERSION = int(_native.native_api_version())
@@ -163,14 +163,14 @@ def gpu_available(operation: GpuOperation = "predict") -> bool:
 def _require_no_catalog(cards: Any, decks: Any) -> None:
     if cards is not None or decks is not None:
         raise ValueError(
-            "cards= and decks= belong to V2o history checks; V1 and V5o rows "
-            "carry their own note, deck and preset IDs."
+            "cards= and decks= belong to V2o and V3o history checks; V1 rows carry "
+            "their own note, deck and preset IDs."
         )
 
 
 def checkpoint_history_mismatch(
     checkpoint: str | Path,
-    reviews: Iterable[ReviewInput] | ReviewBatch | V5oReviewBatch | V2oReviewBatch,
+    reviews: Iterable[ReviewInput] | ReviewBatch | V2oReviewBatch,
     *,
     cards: Iterable[Mapping[str, Any]] | None = None,
     decks: Iterable[Mapping[str, Any]] | None = None,
@@ -179,54 +179,36 @@ def checkpoint_history_mismatch(
 
     ``"rows"``: the reviews are not the ones the checkpoint processed.
 
-    ``"catalog"`` (V2o only): the reviews are the same, but ``cards`` and
+    ``"catalog"`` (V2o and V3o): the reviews are the same, but ``cards`` and
     ``decks`` place a card with committed reviews otherwise than when they
-    were processed (see :meth:`RWKV_SRS.history_mismatch`). V2o needs
-    ``cards`` and ``decks``, the tables ``rebuild_collection`` takes; V1 and
-    V5o rows carry their note, deck and preset IDs themselves and report
-    every difference as ``"rows"``.
+    were processed (see :meth:`RWKV_SRS.history_mismatch`). Both need
+    ``cards`` and ``decks``, the tables ``rebuild_collection`` takes; V1 rows
+    carry their note, deck and preset IDs themselves and report every
+    difference as ``"rows"``.
 
     This reads only the Rust checkpoint's bounded JSON metadata. It does not
     construct a model runtime or load recurrent state. V1 can keep parsing and
-    hashing in :class:`~rwkv_srs.ReviewBatch`; V5o mapping rows use their
-    distinct timestamp-aware canonicalization in this facade, and V2o hashes
-    natively.
+    hashing in :class:`~rwkv_srs.ReviewBatch`; V2o and V3o hash natively.
     """
     metadata = _load_checkpoint_dict(checkpoint)
     fingerprint = metadata.get("history_fingerprint")
     if fingerprint is None:
         raise ValueError("This checkpoint does not contain a history fingerprint.")
     model_version = _checkpoint_model_version(metadata)
-    if model_version == "v2o":
+    if model_version in _RAW_COLLECTION_MODEL_VERSIONS:
         from rwkv_srs.backends import _v2o
 
-        last_review_id, count, digest = _v2o.checkpoint_history(metadata)
+        last_review_id, count, digest = _v2o.checkpoint_history(
+            metadata, model_version=model_version
+        )
         return _v2o.history_mismatch(
             (count, last_review_id, digest, _v2o.checkpoint_catalog_digest(metadata)),
             reviews,
             cards,
             decks,
-        )
-    _require_no_catalog(cards, decks)
-    if model_version == "v5o":
-        from rwkv_srs.backends import _v5o
-
-        (
-            expected_last_review_id,
-            expected_processed_review_count,
-            expected_digest,
-        ) = _v5o.checkpoint_history(metadata)
-        actual = _fingerprint_reviews(
-            cast(Iterable[ReviewInput], reviews),
-            limit=expected_processed_review_count,
             model_version=model_version,
         )
-        matches = (
-            actual["digest"] == expected_digest
-            and actual["processed_review_count"] == expected_processed_review_count
-            and actual["last_review_id"] == expected_last_review_id
-        )
-        return None if matches else "rows"
+    _require_no_catalog(cards, decks)
     _validate_fingerprint_metadata(fingerprint, model_version=model_version)
     expected_last_review_id = fingerprint["last_review_id"]
     expected_processed_review_count = int(fingerprint["processed_review_count"])
@@ -248,7 +230,7 @@ def checkpoint_history_mismatch(
 
 def check_checkpoint_history_consistency(
     checkpoint: str | Path,
-    reviews: Iterable[ReviewInput] | ReviewBatch | V5oReviewBatch | V2oReviewBatch,
+    reviews: Iterable[ReviewInput] | ReviewBatch | V2oReviewBatch,
     *,
     cards: Iterable[Mapping[str, Any]] | None = None,
     decks: Iterable[Mapping[str, Any]] | None = None,
@@ -314,8 +296,8 @@ _MODEL_CAPABILITY_CONTRACTS = {
         supports_curves=False,
         output_kind="immediate_pass_probability",
     ),
-    "v5o": ModelCapabilities(
-        feature_width=275,
+    "v3o": ModelCapabilities(
+        feature_width=166,
         supports_curves=False,
         output_kind="immediate_pass_probability",
     ),
@@ -487,7 +469,7 @@ def _checkpoint_model_version(metadata: Mapping[str, Any]) -> str:
 
 
 def inspect_model_artifact(model: str | Path) -> ModelArtifactInfo:
-    """Validate model metadata and its complete V1 or V5o weight schema.
+    """Validate model metadata and its complete weight schema.
 
     This read-only operation does not construct a runtime or claim a CPU mode.
     """
@@ -530,16 +512,6 @@ def _translate_native_gpu_error(
             partial_results=partial_results,
             state_recoverable=recoverable,
             retryable_on_cpu=recoverable,
-        )
-    if isinstance(exc, _native.NativeGpuStateLostError):
-        return GpuExecutionError(
-            str(exc),
-            operation=operation,
-            phase=phase,
-            committed_rows=committed_rows,
-            partial_results=partial_results,
-            state_recoverable=False,
-            retryable_on_cpu=False,
         )
     if not isinstance(exc, _native.NativeGpuError):
         return None
@@ -595,11 +567,13 @@ _ReturnCurvesArgument = bool | _ModelDefaultReturnCurves
 _RUST_CHECKPOINT_FORMAT = "rwkv-p-rust-checkpoint-v1"
 _RUST_CHECKPOINT_BIN_MAGIC = b"RWKVPCPUBINCHK1"
 _RUST_CHECKPOINT_BIN_VERSION = 2
-_V5O_RUST_CHECKPOINT_BIN_VERSION = 4
 _FP16_RUST_CHECKPOINT_BIN_VERSION = 5
-_V5O_FP16_RUST_CHECKPOINT_BIN_VERSION = 6
 _V2O_RUST_CHECKPOINT_BIN_VERSION = 7
 _V2O_FP16_RUST_CHECKPOINT_BIN_VERSION = 8
+_V3O_RUST_CHECKPOINT_BIN_VERSION = 9
+_V3O_FP16_RUST_CHECKPOINT_BIN_VERSION = 10
+# Containers of the removed V5o model (FP32, FP16). Never reuse the numbers.
+_REMOVED_V5O_CHECKPOINT_BIN_VERSIONS = (4, 6)
 _PROCESS_REVIEW_PAYLOAD_MAGIC = b"RWSRSP01"
 _PROCESS_REVIEW_PAYLOAD_HEADER = struct.Struct("<8sQ")
 _PROCESS_REVIEW_PAYLOAD_RECORD = struct.Struct("<qqqqqqqqdddqdd")
@@ -676,17 +650,6 @@ def _native_usize(value: Any, name: str) -> int:
     return result
 
 
-def _gpu_prediction_state_limit_bytes(value: Any) -> int | None:
-    if value is None:
-        return None
-    result = _positive_int(value, "gpu_prediction_state_limit_bytes")
-    if result > _NATIVE_U64_MAX:
-        raise OverflowError(
-            "gpu_prediction_state_limit_bytes must fit in an unsigned 64-bit integer."
-        )
-    return result
-
-
 def _native_i64(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, numbers.Integral):
         raise TypeError(f"{name} must be an integer.")
@@ -747,8 +710,6 @@ def _create_rnn_and_claim_cpu_mode(
     seed: int | None,
     undo_limit: int,
     runtime_owner_thread: bool,
-    gpu_prediction_state_limit_bytes: int | None,
-    allow_gpu_prediction_state_streaming: bool,
     state_precision: str = "fp32",
     gpu_prediction_math: str | None = None,
     restore_path: str | Path | None = None,
@@ -760,9 +721,6 @@ def _create_rnn_and_claim_cpu_mode(
     its final CPU warm-up. Serializing the environment override with the claim
     prevents concurrent constructors from observing a different profile and
     lets malformed inputs fail before native's process-wide profile is read.
-    V5o's CPU executors dispatch per runtime and do not use or claim the V1
-    process profile, so a V5o Oracle or Fast runtime can coexist with either
-    V1 mode.
     """
 
     global _CPU_MODE_CLAIMED
@@ -778,8 +736,6 @@ def _create_rnn_and_claim_cpu_mode(
                 seed=seed,
                 undo_limit=undo_limit,
                 runtime_owner_thread=runtime_owner_thread,
-                gpu_prediction_state_limit_bytes=gpu_prediction_state_limit_bytes,
-                allow_gpu_prediction_state_streaming=allow_gpu_prediction_state_streaming,
                 state_precision=state_precision,
                 gpu_prediction_math=gpu_prediction_math,
                 restore_path=restore_path,
@@ -789,17 +745,7 @@ def _create_rnn_and_claim_cpu_mode(
             # native runtime. A separate path preflight would read and hash the
             # full safetensors artifact twice and would still require this
             # post-load check to close a replacement race.
-            loaded_info = rnn.model_info()
-            if loaded_info.model_version in {"v5o"}:
-                # V5o selects Oracle/Fast explicitly at each native call and
-                # never reads the process-wide V1 CPU profile. Do not let a
-                # V5o runtime claim or conflict with V1's Fast/Oracle OnceLock.
-                # Restore the constructor-only override on successful creation.
-                if previous is None:
-                    os.environ.pop(CPU_PROFILE_ENV_VAR, None)
-                else:
-                    os.environ[CPU_PROFILE_ENV_VAR] = previous
-                return rnn
+            rnn.model_info()
 
             if _CPU_MODE_CLAIMED is not None and _CPU_MODE_CLAIMED != mode:
                 raise RuntimeError(
@@ -978,14 +924,26 @@ class RustLivePredictionSession:
         select_limit: int = 2,
         exclude_card_ids: Iterable[int] = (),
     ) -> LiveRefreshResult:
-        """Return compact selections from the current rank without predicting."""
+        """Return compact selections from the current rank.
+
+        Every returned value is current. A pick whose stored prediction is
+        older than the latest answer or refresh target is re-predicted at the
+        stored target, and the selection is made again. This call predicts
+        only then; ``verified_count`` says how many cards it predicted.
+        """
 
         self._require_open()
-        value = self._runtime._rnn.live_current_selection(
-            self._token,
-            select_limit=_non_negative_int(select_limit, "select_limit"),
-            exclude_card_ids=_coerce_card_ids(exclude_card_ids),
-        )
+        select_limit = _non_negative_int(select_limit, "select_limit")
+        excluded = _coerce_card_ids(exclude_card_ids)
+
+        def run() -> dict[str, Any]:
+            return self._runtime._rnn.live_current_selection(
+                self._token,
+                select_limit=select_limit,
+                exclude_card_ids=excluded,
+            )
+
+        value = self._run_prediction_with_fallback(run)
         result = _refresh_result_from_mapping(value)
         self._generation = result.generation
         return result
@@ -1005,7 +963,8 @@ class RustLivePredictionSession:
         Stateless seed/index inputs preserve read and undo determinism. Exclusions
         apply to both branches; priority IDs lead the normal branch only. A random
         draw bypasses retention, but requires a prior review before the current day.
-        Returned probabilities are ranking snapshots, as with current_selection().
+        As with current_selection(), every returned value is current: stale
+        picks, random ones included, are re-predicted before they are returned.
         """
         self._require_open()
         probability = _finite_float(random_card_probability, "random_card_probability")
@@ -1021,16 +980,25 @@ class RustLivePredictionSession:
                 or not 0 <= selection_value < 2**64
             ):
                 raise ValueError(f"{name} must be an unsigned 64-bit integer")
-        value = self._runtime._rnn.live_mixed_selection(
-            self._token,
-            _non_negative_int(select_limit, "select_limit"),
-            _coerce_card_ids(exclude_card_ids),
-            _coerce_card_ids(priority_card_ids),
-            probability,
-            random_seed,
-            selection_index,
-        )
-        return _refresh_result_from_mapping(value)
+        select_limit = _non_negative_int(select_limit, "select_limit")
+        excluded = _coerce_card_ids(exclude_card_ids)
+        priority = _coerce_card_ids(priority_card_ids)
+
+        def run() -> dict[str, Any]:
+            return self._runtime._rnn.live_mixed_selection(
+                self._token,
+                select_limit,
+                excluded,
+                priority,
+                probability,
+                random_seed,
+                selection_index,
+            )
+
+        value = self._run_prediction_with_fallback(run)
+        result = _refresh_result_from_mapping(value)
+        self._generation = result.generation
+        return result
 
     def refresh(
         self,
@@ -1046,9 +1014,9 @@ class RustLivePredictionSession:
     ) -> LiveRefreshResult:
         """Refresh native-selected membership and return compact selections.
 
-        V1 requires ``target_timestamp_seconds``. V5o instead require the
-        exact integer ``target_timestamp_ms`` plus ``rollover_phase_ms``.
-        V5o derives its day from those values, so omit ``target_day_offset``.
+        V1 requires ``target_timestamp_seconds`` and ``target_day_offset``.
+        V2o and V3o instead require the exact integer ``target_timestamp_ms``
+        and derive the day from it and the collection's rollover phase.
         """
         self._require_open()
         timestamp_seconds, timestamp_ms = self._runtime._live_target_timestamp(
@@ -1103,8 +1071,8 @@ class RustLivePredictionSession:
         Unlike :meth:`replace_candidates`, this operation preserves paired
         answer undo. Undoing across the boundary restores the exact universe
         and rank that existed before the corresponding answer. V1 targets use
-        seconds; V5o targets use exact integer milliseconds. V5o derives
-        its day internally.
+        seconds; V2o and V3o targets use exact integer milliseconds, from
+        which the day is derived.
         """
 
         self._require_open()
@@ -1161,8 +1129,8 @@ class RustLivePredictionSession:
         ``card_ids`` is the complete desired universe in stable transport
         order. Supply seeds only for new candidates or existing candidates
         whose identities, anchors, targets, or tie-breaker changed.
-        V1 targets use seconds; V5o targets use exact integer milliseconds.
-        V5o derives its day internally.
+        V1 targets use seconds; V2o and V3o targets use exact integer
+        milliseconds, from which the day is derived.
         """
 
         self._require_open()
@@ -1213,16 +1181,12 @@ class RustLivePredictionSession:
     ) -> _ProcessResult:
         """Undoably process one answer and update/remove its native candidate.
 
-        V1 returns its curve by default. V5o default to the immediate Pass
-        probability because those models have no curve head. V5o GPU sessions keep
-        ranking/refresh prediction on the GPU but commit answers through the
-        CPU Fast undoable path, so model and Live-index undo remain one paired
-        transaction. A V5o candidate's cached probability is only an
-        ahead-of-time ranking snapshot: the completed row supplies the
-        authoritative question start, and this method returns the freshly
-        evaluated causal probability without requiring those timestamps to
-        match. V5o follows the same ranking-versus-answer separation and also
-        atomically publishes its compact state and native history fingerprint.
+        V1 returns its curve by default. V2o and V3o have no curve head and
+        return the immediate Pass probability. GPU sessions keep ranking and
+        refresh prediction on the GPU but commit answers on the CPU, so model
+        and Live-index undo remain one paired transaction. A candidate's cached
+        probability is only a ranking snapshot: V2o and V3o return the
+        probability freshly evaluated at the completed row's own time.
         """
         self._require_open()
         if not isinstance(requeue_after_prediction, bool):
@@ -1410,6 +1374,26 @@ class RustLivePredictionSession:
             raise RuntimeError("live prediction session is closed")
 
 
+class _BackingCheckpoint(NamedTuple):
+    """The complete checkpoint a selectively loaded runtime saves over.
+
+    A save copies every entity the runtime did not load from this file, so the
+    native writer refuses a file whose history is no longer ``history_json``:
+    its history metadata when this runtime loaded or last saved it.
+    """
+
+    path: Path
+    history_json: bytes
+
+    @classmethod
+    def from_metadata(
+        cls, path: str | Path, metadata: Mapping[str, Any]
+    ) -> _BackingCheckpoint:
+        fields = ("history_fingerprint", "processed_review_count", "last_review_id")
+        history = {field: metadata.get(field) for field in fields}
+        return cls(Path(path).resolve(), json.dumps(history).encode("utf-8"))
+
+
 class RWKV_SRS:
     """Rust-backed RWKV-SRS inference state.
 
@@ -1420,14 +1404,7 @@ class RWKV_SRS:
     5489. The generic runtime wheel does not bundle model weights. A downstream
     distribution may install repository-owned weights under
     ``rwkv_srs/pretrained`` for named lookup; direct wheel users pass an
-    explicit ``.safetensors`` path through ``model=``. V5o GPU prediction
-    attempts to retain the complete requested recurrent-state membership by
-    default. ``gpu_prediction_state_limit_bytes`` imposes an optional total
-    ceiling across all typed arenas (and all V5o partitions). Exceeding that
-    ceiling, a device binding limit, or available memory raises a retryable GPU
-    error so ``fallback_mode`` can select CPU. Set
-    ``allow_gpu_prediction_state_streaming=True`` only to opt into the slower
-    bounded state-upload fallback.
+    explicit ``.safetensors`` path through ``model=``.
 
     ``state_precision="fp16"`` stores canonical card/note recurrent tensors in
     half precision on CPU and processing GPUs. The default is ``"fp32"``;
@@ -1436,9 +1413,9 @@ class RWKV_SRS:
     immutable option must be selected explicitly when reloading FP16 state. GPU
     prediction mirror precision is separate from canonical state storage.
 
-    ``gpu_prediction_math="fp16"`` opts V1, V2o and V5o GPU predictions,
-    including Live refreshes, into optimized half arithmetic (V2o runs V1's
-    kernels). Omission uses FP32 by default;
+    ``gpu_prediction_math="fp16"`` opts V1, V2o and V3o GPU predictions,
+    including Live refreshes, into optimized half arithmetic (V2o and V3o run
+    V1's kernels). Omission uses FP32 by default;
     explicit ``"fp32"`` also overrides private diagnostic environment selectors.
     The selection is immutable and independent of ``state_precision``. GPU
     initialization tries optimized FP16, compatible FP16, then FP32 kernels;
@@ -1468,8 +1445,6 @@ class RWKV_SRS:
         undo_limit: int = DEFAULT_UNDO_LIMIT,
         runtime_owner_thread: bool = False,
         cpu_mode: CpuMode = "oracle",
-        gpu_prediction_state_limit_bytes: int | None = None,
-        allow_gpu_prediction_state_streaming: bool = False,
         state_precision: str = "fp32",
         gpu_prediction_math: Literal["fp32", "fp16"] | None = None,
     ) -> None:
@@ -1485,14 +1460,6 @@ class RWKV_SRS:
         self.cpu_mode = _validate_cpu_mode(cpu_mode)
         self._state_precision = _validate_state_precision(state_precision)
         self._gpu_prediction_math = _validate_gpu_prediction_math(gpu_prediction_math)
-        self._gpu_prediction_state_limit_bytes = _gpu_prediction_state_limit_bytes(
-            gpu_prediction_state_limit_bytes
-        )
-        if not isinstance(allow_gpu_prediction_state_streaming, bool):
-            raise TypeError("allow_gpu_prediction_state_streaming must be a bool.")
-        self._allow_gpu_prediction_state_streaming = (
-            allow_gpu_prediction_state_streaming
-        )
         self.device = _normalize_device(device)
         self.dtype = _normalize_dtype(dtype)
         self.model_id: str | None = None
@@ -1504,7 +1471,7 @@ class RWKV_SRS:
         self._seed = seed
         self._undo_metadata_stack: deque[dict[str, Any]] = deque()
         self._state_scope: _CheckpointCardScope | None = None
-        self._backing_checkpoint_path: Path | None = None
+        self._backing_checkpoint: _BackingCheckpoint | None = None
         self._live_session_ref: (
             weakref.ReferenceType[RustLivePredictionSession] | None
         ) = None
@@ -1526,8 +1493,6 @@ class RWKV_SRS:
             seed=seed,
             undo_limit=self.undo_limit,
             runtime_owner_thread=self.runtime_owner_thread,
-            gpu_prediction_state_limit_bytes=self._gpu_prediction_state_limit_bytes,
-            allow_gpu_prediction_state_streaming=self._allow_gpu_prediction_state_streaming,
             state_precision=self._state_precision,
             gpu_prediction_math=self._gpu_prediction_math,
         )
@@ -1553,18 +1518,6 @@ class RWKV_SRS:
         """
 
         return self._rnn._native_runtime.state_storage_info()
-
-    @property
-    def gpu_prediction_state_limit_bytes(self) -> int | None:
-        """Return the optional V5o complete-membership residency ceiling."""
-
-        return self._gpu_prediction_state_limit_bytes
-
-    @property
-    def allow_gpu_prediction_state_streaming(self) -> bool:
-        """Return whether V5o may stream state after residency cannot fit."""
-
-        return self._allow_gpu_prediction_state_streaming
 
     @property
     def model_info(self) -> ModelArtifactInfo:
@@ -1627,7 +1580,7 @@ class RWKV_SRS:
         candidates: Iterable[LiveCandidateSeed],
     ) -> list[LiveCandidateSeed]:
         # The native Live parser owns the version-specific row contract. In
-        # particular, V5o seeds contain only the card identity;
+        # particular, V2o and V3o seeds contain only the card identity;
         # their operation-owned timing is derived from native state.
         return _materialize_native_live_seeds(candidates)
 
@@ -1637,20 +1590,15 @@ class RWKV_SRS:
         *,
         operation: str,
     ) -> int | None:
-        if self.model_version == "v2o":
+        if self.model_version in _RAW_COLLECTION_MODEL_VERSIONS:
             # V2o owns its rollover phase (set by rebuild_collection).
+            label = _MODEL_LABELS[self.model_version]
             phase = self._rnn._native_runtime.v2o_rollover_phase_ms()
             if phase is None:
-                raise ValueError(f"V2o {operation} requires a collection (rebuild_collection).")
+                raise ValueError(f"{label} {operation} requires a collection (rebuild_collection).")
             if value is not None and _validate_rollover_phase_ms(value) != phase:
-                raise ValueError("V2o rollover_phase_ms differs from the runtime's phase.")
+                raise ValueError(f"{label} rollover_phase_ms differs from the runtime's phase.")
             return phase
-        if self.model_version in {"v5o"}:
-            if value is None:
-                raise ValueError(
-                    f"{self.model_version.upper()} {operation} requires rollover_phase_ms."
-                )
-            return _validate_rollover_phase_ms(value)
         if value is not None:
             raise ValueError(f"V1 {operation} does not accept rollover_phase_ms.")
         return None
@@ -1672,7 +1620,7 @@ class RWKV_SRS:
         milliseconds_name = (
             "initial_target_timestamp_ms" if initial else "target_timestamp_ms"
         )
-        if self.model_version in {"v5o", "v2o"}:
+        if self.model_version in _RAW_COLLECTION_MODEL_VERSIONS:
             if target_timestamp_seconds is not None:
                 raise ValueError(
                     f"{self.model_version.upper()} Live prediction accepts {milliseconds_name}, "
@@ -1700,7 +1648,7 @@ class RWKV_SRS:
         initial: bool,
     ) -> float:
         name = "initial_target_day_offset" if initial else "target_day_offset"
-        if self.model_version not in {"v5o", "v2o"}:
+        if self.model_version not in _RAW_COLLECTION_MODEL_VERSIONS:
             if value is None:
                 raise ValueError(f"{self.model_version.upper()} Live requires {name}.")
             return _finite_float(value, name)
@@ -1824,10 +1772,6 @@ class RWKV_SRS:
         """Release model/state GPU buffers while retaining canonical CPU state."""
         return self._rnn.release_gpu()
 
-    def v5o_cpu_kernel(self) -> str:
-        """Return the selected V5o Fast CPU kernel without changing modes."""
-        return self._rnn.v5o_cpu_kernel()
-
     def __enter__(self) -> RWKV_SRS:
         return self
 
@@ -1847,7 +1791,7 @@ class RWKV_SRS:
         num_threads: int | None = None,
     ) -> float:
         """Return the immediate success probability without modifying state."""
-        if self.model_version == "v2o":
+        if self.model_version in _RAW_COLLECTION_MODEL_VERSIONS:
             from rwkv_srs.backends import _v2o
 
             return _v2o.predict_one(
@@ -1857,18 +1801,6 @@ class RWKV_SRS:
                     num_threads, default=DEFAULT_PREDICT_THREADS
                 ),
             )
-        if self.model_version == "v5o":
-            from rwkv_srs.backends import _v5o
-
-            return _v5o.predict_many(
-                self,
-                [review],
-                batch_size=1,
-                mode=self.cpu_mode,
-                num_threads=_native_num_threads(
-                    num_threads, default=DEFAULT_PREDICT_THREADS
-                ),
-            )[0]
         row = self._coerce_predict_row(review)
         self._require_loaded_state(row)
         return self._predict_row(
@@ -1881,7 +1813,7 @@ class RWKV_SRS:
 
     def predict_many(
         self,
-        reviews: Iterable[ReviewInput] | PredictionBatch | V5oReviewBatch,
+        reviews: Iterable[ReviewInput] | PredictionBatch,
         *,
         batch_size: int | None = None,
         num_threads: int | None = None,
@@ -1897,29 +1829,14 @@ class RWKV_SRS:
         follow the constructor's process-wide ``cpu_mode``. GPU errors remain
         strict by default. Supplying ``fallback_mode="oracle"`` or ``"fast"``
         releases the failed GPU cache and retries the immutable call on CPU.
-        For V5o this includes a complete prediction membership that cannot fit
-        the runtime's optional residency ceiling; state streaming is attempted
-        only when explicitly enabled at construction.
         A prebuilt :class:`~rwkv_srs.PredictionBatch` bypasses repeated Python
-        mapping materialization and native field parsing on every call. V5o
-        uses its distinct versioned :class:`~rwkv_srs.V5oReviewBatch`; mapping
-        inputs are parsed into that transport once, and all three executors
-        honor the requested native batch bound. For V5o GPU calls this bound is
-        capped internally at the portable 1,024-row streaming hint. Once the
-        complete immutable membership is resident, capable adapters may
-        coalesce as many as 131,072 rows into one dispatch. ``num_threads`` also
-        controls the stable-order CPU feature-preparation pool used to feed
-        those GPU dispatches.
-        V5o accepts :class:`~rwkv_srs.V5oReviewBatch` or mappings and uses the
-        same complete-membership policy, with residency partitioned across
-        per-buffer limits. GPU prediction uses capability-validated FP16
-        observational state/weight storage when available, falling back to
-        FP32 storage; arithmetic and recurrent processing state stay FP32.
-        Small explicit batch sizes remain dispatch bounds; larger resident
-        calls coalesce within each partition. Predictions never mutate V5o's
-        recurrent state, compact correction memory, or history fingerprint.
+        mapping materialization and native field parsing on every V1 call.
+        ``num_threads`` also controls the stable-order CPU feature-preparation
+        pool used to feed GPU dispatches. V2o and V3o take query rows
+        (``card_id`` and ``target_timestamp_ms``) or a query
+        :class:`~rwkv_srs.V2oReviewBatch`.
         """
-        if self.model_version == "v2o":
+        if self.model_version in _RAW_COLLECTION_MODEL_VERSIONS:
             from rwkv_srs.backends import _v2o
 
             return _v2o.predict_many(
@@ -1932,21 +1849,6 @@ class RWKV_SRS:
                 mode="oracle" if mode is None else mode,
                 fallback_mode=fallback_mode,
             )
-        if self.model_version == "v5o":
-            from rwkv_srs.backends import _v5o
-
-            return _v5o.predict_many(
-                self,
-                reviews,
-                batch_size=batch_size,
-                num_threads=_native_num_threads(
-                    num_threads, default=DEFAULT_PREDICT_MANY_THREADS
-                ),
-                mode="oracle" if mode is None else mode,
-                fallback_mode=fallback_mode,
-            )
-        if isinstance(reviews, V5oReviewBatch):
-            raise ValueError("V5oReviewBatch requires a V5o model runtime.")
         mode = "oracle" if mode is None else _validate_execution_mode(mode)
         fallback_mode = (
             None if fallback_mode is None else _validate_cpu_mode(fallback_mode)
@@ -2022,7 +1924,7 @@ class RWKV_SRS:
 
     def predict_many_f32(
         self,
-        reviews: Iterable[ReviewInput] | PredictionBatch | V5oReviewBatch,
+        reviews: Iterable[ReviewInput] | PredictionBatch,
         *,
         batch_size: int | None = None,
         num_threads: int | None = None,
@@ -2037,11 +1939,6 @@ class RWKV_SRS:
         executors produce FP32 probabilities before widening them for the
         ordinary Python list contract, so the compact result preserves those
         exact FP32 values. ``"oracle"`` is intentionally unsupported.
-        V5o accepts :class:`~rwkv_srs.V5oReviewBatch` or mappings parsed into one
-        once and forwards the complete immutable prediction transaction to
-        native code. It uses the same GPU precision policy and
-        capability-derived dispatches as its list-returning API across resident
-        shards; result values are FP32 regardless of cache storage precision.
 
         Callers that need a normal ``list[float]`` should continue using
         :meth:`predict_many`; converting this array back into a list merely
@@ -2055,7 +1952,7 @@ class RWKV_SRS:
         performance surface.
         """
         validated_mode = _validate_execution_mode(mode)
-        if self.model_version == "v2o":
+        if self.model_version in _RAW_COLLECTION_MODEL_VERSIONS:
             from rwkv_srs.backends import _v2o
 
             return _v2o.predict_many_f32(
@@ -2067,20 +1964,6 @@ class RWKV_SRS:
                 ),
                 mode=validated_mode,
             )
-        if self.model_version == "v5o":
-            from rwkv_srs.backends import _v5o
-
-            return _v5o.predict_many_f32(
-                self,
-                reviews,
-                batch_size=batch_size,
-                num_threads=_native_num_threads(
-                    num_threads, default=DEFAULT_PREDICT_MANY_THREADS
-                ),
-                mode=validated_mode,
-            )
-        if isinstance(reviews, V5oReviewBatch):
-            raise ValueError("V5oReviewBatch requires a V5o model runtime.")
         if validated_mode == "oracle":
             raise ValueError(
                 "predict_many_f32 mode must be 'fast' or 'gpu'; "
@@ -2141,14 +2024,10 @@ class RWKV_SRS:
         those rows or probabilities in Python. With ``mode="gpu"``, an explicit
         CPU ``fallback_mode`` retries recoverable prediction failures and leaves
         the session in that CPU mode; strict GPU behavior remains the default.
-        V5o GPU sessions use the portable 1,024-row hint for bounded input
-        preparation/streaming. Complete resident memberships can coalesce
-        larger dispatches up to the adapter's validated limit; explicit
-        batch sizes below that hint remain dispatch bounds.
-        V1 requires ``initial_target_timestamp_seconds``; V5o requires the exact
-        integer ``initial_target_timestamp_ms`` and
-        ``initial_rollover_phase_ms``. V5o derives the day internally and needs
-        only ``card_id`` in each seed row.
+        V1 requires ``initial_target_timestamp_seconds``. V2o and V3o require
+        the exact integer ``initial_target_timestamp_ms``, derive the day from
+        it and the collection's rollover phase, and need only ``card_id`` in
+        each seed row.
         """
         active = self._active_live_session()
         if active is not None:
@@ -2160,10 +2039,6 @@ class RWKV_SRS:
         )
         if fallback_mode is not None and mode != "gpu":
             raise ValueError("fallback_mode is only valid when mode='gpu'.")
-        if self.model_version == "v5o":
-            from rwkv_srs.backends import _v5o
-
-            _v5o.execution_mode(mode, fallback_mode, prediction=True)
         refresh_limit = _positive_int(refresh_limit, "refresh_limit")
         if not isinstance(profiling, bool):
             raise TypeError("profiling must be a bool.")
@@ -2272,32 +2147,20 @@ class RWKV_SRS:
     ) -> _ProcessResult:
         """Return the immediate probability, then update inference state.
 
-        V1 returns its curve by default. V5o defaults to its immediate Pass
-        probability because that model has no curve head. Pass
-        ``return_curves=False`` explicitly to request the compact V1 result.
-        V5o returns ``None`` for an unpredicted first retained answer, and an
-        immediate Pass probability for subsequent answers.
+        V1 returns its curve by default; pass ``return_curves=False`` to
+        request the compact result. V2o and V3o have no curve head: they return
+        the immediate Pass probability, or ``None`` for an answer that is not
+        predicted.
         """
         self._require_no_active_live_session("process")
         return_curves = self._resolve_return_curves(
             return_curves,
             operation="process",
         )
-        if self.model_version == "v2o":
+        if self.model_version in _RAW_COLLECTION_MODEL_VERSIONS:
             from rwkv_srs.backends import _v2o
 
             return _v2o.process_one(
-                self,
-                review,
-                undoable=False,
-                num_threads=_native_num_threads(
-                    num_threads, default=DEFAULT_PROCESS_THREADS
-                ),
-            )
-        if self.model_version == "v5o":
-            from rwkv_srs.backends import _v5o
-
-            return _v5o.process_one(
                 self,
                 review,
                 undoable=False,
@@ -2343,29 +2206,18 @@ class RWKV_SRS:
     ) -> _ProcessResult:
         """Process one review and record enough Rust state to undo it.
 
-        V1 returns its curve by default. V5o defaults to its immediate Pass
-        probability because that model has no curve head.
+        V1 returns its curve by default. V2o and V3o have no curve head and
+        return the immediate Pass probability.
         """
         self._require_no_active_live_session("undoable_process")
         return_curves = self._resolve_return_curves(
             return_curves,
             operation="undoable_process",
         )
-        if self.model_version == "v2o":
+        if self.model_version in _RAW_COLLECTION_MODEL_VERSIONS:
             from rwkv_srs.backends import _v2o
 
             return _v2o.process_one(
-                self,
-                review,
-                undoable=True,
-                num_threads=_native_num_threads(
-                    num_threads, default=DEFAULT_PROCESS_THREADS
-                ),
-            )
-        if self.model_version == "v5o":
-            from rwkv_srs.backends import _v5o
-
-            return _v5o.process_one(
                 self,
                 review,
                 undoable=True,
@@ -2448,7 +2300,7 @@ class RWKV_SRS:
 
     def process_many(
         self,
-        reviews: Iterable[ReviewInput] | ReviewBatch | V5oReviewBatch,
+        reviews: Iterable[ReviewInput] | ReviewBatch,
         *,
         batch_size: int | None = None,
         return_curves: bool = False,
@@ -2481,17 +2333,11 @@ class RWKV_SRS:
         complete successful prefix of this public call. For V1, a process
         fallback mode must match the runtime's constructor ``cpu_mode``.
 
-        V5o has no curves. Its mapping rows are parsed once into a versioned
-        :class:`~rwkv_srs.V5oReviewBatch`, and Oracle, Fast, and GPU share those
-        typed inputs. V5o CPU selection is per call and does not claim V1's
-        process-wide profile. Each V5o GPU chunk is transactional: a failure
-        commits zero rows from that chunk, reports complete earlier chunks,
-        and an explicit fallback retries only the uncommitted chunk and suffix.
-        The public V5o GPU path limits native transactions to 1,024 rows for
-        portability; a larger ``batch_size`` remains a valid upper bound.
+        V2o and V3o have no curves. They take answer rows or an answer
+        :class:`~rwkv_srs.V2oReviewBatch`.
         """
         self._require_no_active_live_session("process_many")
-        if self.model_version == "v2o":
+        if self.model_version in _RAW_COLLECTION_MODEL_VERSIONS:
             from rwkv_srs.backends import _v2o
 
             self._resolve_return_curves(return_curves, operation="process_many")
@@ -2506,23 +2352,6 @@ class RWKV_SRS:
                 ),
                 fallback_mode=fallback_mode,
             )
-        if self.model_version == "v5o":
-            from rwkv_srs.backends import _v5o
-
-            self._resolve_return_curves(return_curves, operation="process_many")
-            return _v5o.process_many(
-                self,
-                reviews,
-                output=True,
-                batch_size=batch_size,
-                mode=mode,
-                num_threads=_native_num_threads(
-                    num_threads, default=DEFAULT_PROCESS_MANY_THREADS
-                ),
-                fallback_mode=fallback_mode,
-            )
-        if isinstance(reviews, V5oReviewBatch):
-            raise ValueError("V5oReviewBatch requires a V5o model runtime.")
         mode = self.cpu_mode if mode is None else _validate_execution_mode(mode)
         fallback_mode = (
             None if fallback_mode is None else _validate_cpu_mode(fallback_mode)
@@ -2576,7 +2405,7 @@ class RWKV_SRS:
         mode: ExecutionMode | None = None,
         num_threads: int | None = None,
     ) -> int:
-        """Replace all V2o state by a replay of a complete collection snapshot.
+        """Replace all V2o or V3o state by a replay of a complete collection snapshot.
 
         ``revlog`` holds every raw revlog row (``id``, ``cid``, ``ease``,
         ``time``, ``type``, ``factor``; any order, ease-0 and cram rows
@@ -2592,10 +2421,14 @@ class RWKV_SRS:
         runtime is first populated, and it can be repeated later to remove
         the drift of incremental catalog changes. The replacement is atomic and
         not undoable; it clears undo history. Returns the number of raw rows.
+
+        V3o also groups the cards into creation blocks here. Every card of
+        ``cards`` counts, reviewed or not, together with the deleted cards
+        that have reviews; a card's block depends on creation times alone.
         """
         self._require_no_active_live_session("rebuild_collection")
-        if self.model_version != "v2o":
-            raise ValueError("rebuild_collection requires a V2o model.")
+        if self.model_version not in _RAW_COLLECTION_MODEL_VERSIONS:
+            raise ValueError("rebuild_collection requires a V2o or V3o model.")
         from rwkv_srs.backends import _v2o
 
         return _v2o.rebuild_collection(
@@ -2617,7 +2450,7 @@ class RWKV_SRS:
         decks: Iterable[Mapping[str, Any]] = (),
         deleted_card_ids: Iterable[int] = (),
     ) -> None:
-        """Apply V2o catalog changes for later reviews (V1-style: nothing is replayed).
+        """Apply V2o or V3o catalog changes for later reviews (V1-style: nothing is replayed).
 
         Upsert ``cards`` (``card_id``, ``note_id``, home ``deck_id``) and
         ``decks`` (``deck_id``, ``preset_id``), and note deleted cards. A
@@ -2637,74 +2470,33 @@ class RWKV_SRS:
         different from a rebuilt one. ``check_history_consistency`` with the
         new tables is false from then on, before and after this call, until
         ``rebuild_collection``.
+
+        In V3o a new card joins a creation block when it is added here: the
+        latest block, or a new one after a break or a full block. A card with
+        committed reviews keeps its block until the next
+        ``rebuild_collection``. An import of cards with older IDs or a
+        deletion can move the cuts between blocks. When that would group
+        cards with committed reviews differently, ``check_history_consistency``
+        is false in the same way, until ``rebuild_collection``.
         """
         self._require_no_active_live_session("update_catalog")
-        if self.model_version != "v2o":
-            raise ValueError("update_catalog requires a V2o model.")
+        if self.model_version not in _RAW_COLLECTION_MODEL_VERSIONS:
+            raise ValueError("update_catalog requires a V2o or V3o model.")
         from rwkv_srs.backends import _v2o
 
         _v2o.update_catalog(
             self, cards=cards, decks=decks, deleted_card_ids=deleted_card_ids
         )
 
-    def rebuild_retained_history(
-        self,
-        reviews: Iterable[ReviewInput] | V5oReviewBatch,
-        *,
-        cards: Iterable[ReviewInput],
-        rollover_phase_ms: int,
-        batch_size: int | None = None,
-        num_threads: int | None = None,
-        mode: ExecutionMode | None = None,
-    ) -> int:
-        """Atomically replace V5o state using the complete retained history.
-
-        Use this after card deletions or changes to note/deck/preset/creation
-        metadata. ``cards`` is the complete current catalog, including unreviewed
-        cards. Its metadata and the explicit rollover phase override values in
-        review rows. Rows absent from that catalog are discarded before answer
-        parsing; surviving rows must be ordered by finish time/source ordinal.
-
-        Replay restarts causal identity allocation from the persisted seed,
-        using Oracle, Fast, or GPU execution. The return value is the number of
-        retained reviews. Success clears undo and any selective-checkpoint scope
-        or backing dependency. Close an active Live Session before rebuilding.
-
-        Failure publishes no prefix and preserves the previous logical state,
-        history and undo. GPU cache residency may change. Atomic replacement
-        temporarily holds old and new state plus parsed retained rows in RAM;
-        ``batch_size`` bounds execution chunks, not that total memory cost.
-        """
-        self._require_no_active_live_session("rebuild_retained_history")
-        if self.model_version != "v5o":
-            raise ValueError("rebuild_retained_history requires a V5o model.")
-        from rwkv_srs.backends import _v5o
-
-        return _v5o.rebuild_retained_history(
-            self,
-            reviews,
-            cards=cards,
-            rollover_phase_ms=rollover_phase_ms,
-            batch_size=batch_size,
-            mode=mode,
-            num_threads=_native_num_threads(
-                num_threads, default=DEFAULT_PROCESS_MANY_THREADS
-            ),
-        )
-
     def build_state_only(
         self,
-        reviews: Iterable[ReviewInput] | ReviewBatch | V5oReviewBatch,
+        reviews: Iterable[ReviewInput] | ReviewBatch,
         *,
         batch_size: int | None = None,
         num_threads: int | None = None,
         mode: ExecutionMode | None = None,
     ) -> int:
         """Build canonical state from answers without returning predictions.
-
-        V5o still evaluates eligible immediate predictions internally because
-        their error updates compact memory. Skipping those predictions would
-        produce different state from process_many().
 
         This consumes the same ordered review rows and updates the same history
         metadata as :meth:`process_many`, but returns only the number of
@@ -2724,16 +2516,9 @@ class RWKV_SRS:
         input batch fails, earlier successful batches remain committed and the
         runtime metadata continues to describe that committed prefix.
 
-        V5o accepts mappings or :class:`~rwkv_srs.V5oReviewBatch`, supports
-        Oracle, Fast, and GPU modes, and omits result transport rather than the
-        predictions required for compact-state updates. Its GPU chunks are all-or-nothing;
-        a translated :class:`GpuError` reports the complete earlier prefix so
-        callers can explicitly resume the remaining suffix on CPU.
-        Public V5o GPU transactions are limited to 1,024 rows; larger requested
-        batch bounds are split while CPU modes retain their existing defaults.
         """
         self._require_no_active_live_session("build_state_only")
-        if self.model_version == "v2o":
+        if self.model_version in _RAW_COLLECTION_MODEL_VERSIONS:
             from rwkv_srs.backends import _v2o
 
             return _v2o.process_many(
@@ -2746,21 +2531,6 @@ class RWKV_SRS:
                     num_threads, default=DEFAULT_PROCESS_MANY_THREADS
                 ),
             )
-        if self.model_version == "v5o":
-            from rwkv_srs.backends import _v5o
-
-            return _v5o.process_many(
-                self,
-                reviews,
-                output=False,
-                batch_size=batch_size,
-                mode=mode,
-                num_threads=_native_num_threads(
-                    num_threads, default=DEFAULT_PROCESS_MANY_THREADS
-                ),
-            )
-        if isinstance(reviews, V5oReviewBatch):
-            raise ValueError("V5oReviewBatch requires a V5o model runtime.")
         mode = self.cpu_mode if mode is None else _validate_execution_mode(mode)
         if mode == "gpu":
             return self._build_state_only_gpu_scan_impl(
@@ -3163,21 +2933,10 @@ class RWKV_SRS:
             raise UndoUnavailableError(
                 "live process_answer is disabled because undo_limit=0."
             )
-        if self.model_version == "v2o":
+        if self.model_version in _RAW_COLLECTION_MODEL_VERSIONS:
             from rwkv_srs.backends import _v2o
 
             return _v2o.process_live_answer(
-                self,
-                token,
-                review,
-                facade=facade,
-                requeue=requeue_after_prediction,
-                num_threads=num_threads,
-            )
-        if self.model_version == "v5o":
-            from rwkv_srs.backends import _v5o
-
-            return _v5o.process_live_answer(
                 self,
                 token,
                 review,
@@ -3544,8 +3303,7 @@ class RWKV_SRS:
         GPU recovery tests and downstream adapters use this narrow helper when
         simulating a native committed prefix. Keep ReviewBatch on its native
         V1 fingerprint path; mapping rows use the loaded model's versioned
-        canonicalization so the helper cannot silently apply V1 hashing to
-        V5o timestamp-aware rows.
+        canonicalization.
         """
 
         if isinstance(rows, ReviewBatch):
@@ -3571,7 +3329,7 @@ class RWKV_SRS:
 
     def history_mismatch(
         self,
-        reviews: Iterable[ReviewInput] | ReviewBatch | V5oReviewBatch | V2oReviewBatch,
+        reviews: Iterable[ReviewInput] | ReviewBatch | V2oReviewBatch,
         *,
         cards: Iterable[Mapping[str, Any]] | None = None,
         decks: Iterable[Mapping[str, Any]] | None = None,
@@ -3580,39 +3338,44 @@ class RWKV_SRS:
 
         ``"rows"``: the reviews are not the prefix this state processed.
 
-        ``"catalog"`` (V2o only): the reviews are the same, but ``cards`` and
+        ``"catalog"`` (V2o and V3o): the reviews are the same, but ``cards`` and
         ``decks`` place a card with committed reviews otherwise than when
         those reviews were processed, so the state is not the one
         ``rebuild_collection`` builds from this snapshot. What counts for
         such a card: its note, its home deck, that deck's preset, whether it
         has a cards row at all, and its order among its note's cards (an
         earlier card of the note was added or removed). It stays that way
-        after ``update_catalog`` until a rebuild. V2o needs ``cards`` and
-        ``decks``, the tables ``rebuild_collection`` takes. Other cards and
-        decks, and deck parents, do not matter.
+        after ``update_catalog`` until a rebuild. V2o and V3o need ``cards``
+        and ``decks``, the tables ``rebuild_collection`` takes. For V2o, other
+        cards and decks, and deck parents, do not matter.
 
-        V1 and V5o rows carry their note, deck and preset IDs, so every
-        difference is ``"rows"``. A V1 :class:`~rwkv_srs.ReviewBatch` keeps
-        parsing, canonicalization and chained SHA-256 work in Rust. Ordinary
-        iterables use the matching versioned Python canonicalization; V5o
-        rejects the V1 fixed record. V2o hashes natively.
+        For V3o the creation blocks of the cards with committed reviews count
+        too, and a block depends on every card's creation time. So pass the
+        complete cards table: a deletion or an import of any card, also one
+        without reviews, can give ``"catalog"`` when a rebuild would group
+        such cards differently.
+
+        V1 rows carry their note, deck and preset IDs, so every difference is
+        ``"rows"``. A V1 :class:`~rwkv_srs.ReviewBatch` keeps parsing,
+        canonicalization and chained SHA-256 work in Rust. Ordinary iterables
+        use the matching versioned Python canonicalization. V2o and V3o
+        hash natively.
         """
         if self._history_digest is None:
             raise ValueError("This checkpoint does not contain a history fingerprint.")
-        if self.model_version == "v2o":
+        if self.model_version in _RAW_COLLECTION_MODEL_VERSIONS:
             from rwkv_srs.backends import _v2o
 
             return _v2o.history_mismatch(
-                _v2o.runtime_history(self), reviews, cards, decks
+                _v2o.runtime_history(self),
+                reviews,
+                cards,
+                decks,
+                model_version=self.model_version,
             )
         _require_no_catalog(cards, decks)
         expected = self._history_fingerprint_dict()
         assert expected is not None
-        if self.model_version == "v5o":
-            actual = _fingerprint_reviews(
-                reviews, limit=self.processed_review_count, model_version="v5o"
-            )
-            return None if actual == expected else "rows"
         if isinstance(reviews, ReviewBatch):
             matches = reviews._matches_history_fingerprint(
                 digest=str(expected["digest"]),
@@ -3634,7 +3397,7 @@ class RWKV_SRS:
 
     def check_history_consistency(
         self,
-        reviews: Iterable[ReviewInput] | ReviewBatch | V5oReviewBatch | V2oReviewBatch,
+        reviews: Iterable[ReviewInput] | ReviewBatch | V2oReviewBatch,
         *,
         cards: Iterable[Mapping[str, Any]] | None = None,
         decks: Iterable[Mapping[str, Any]] | None = None,
@@ -3675,9 +3438,7 @@ class RWKV_SRS:
         It excludes transient undo, live-session, and GPU state.
 
         A nonempty canonical history stores at least one note, deck, and preset
-        state. V1 represents missing identities with its established sentinels;
-        V5o retains missing note state per card and shared missing deck/preset
-        state without placing synthetic IDs in selective-scope identity sets.
+        state. V1 represents missing identities with its established sentinels.
 
         For V2o the result is V1's calculation and is an estimate, within
         about 0.5% when the counts are the numbers of cards, notes, decks and
@@ -3687,6 +3448,11 @@ class RWKV_SRS:
         cards add reconstructed notes and decks). The native
         ``expected_checkpoint_bin_size`` documents what an exact V2o
         calculation needs.
+
+        For V3o it is an estimate in the same way. The runtime adds the
+        creation blocks that have reviews by now, which no caller can count;
+        a runtime that is not populated yet has none, so its estimate leaves
+        them out.
         """
         counts = {
             "card_count": _native_usize(card_count, "card_count"),
@@ -3702,7 +3468,8 @@ class RWKV_SRS:
 
     def _write_checkpoint_bin(self, path: str | Path) -> None:
         metadata_json = self._checkpoint_metadata_json()
-        if self._backing_checkpoint_path is None:
+        backing = self._backing_checkpoint
+        if backing is None:
             with _atomic_output_path(Path(path)) as temporary_path:
                 self._rnn.write_checkpoint_bin(temporary_path, metadata_json)
         else:
@@ -3710,28 +3477,19 @@ class RWKV_SRS:
                 raise RuntimeError(
                     "A backed selective runtime is missing its state scope."
                 )
-            if self.model_version == "v5o":
-                # The qualified native writer owns its temporary and atomic
-                # replacement; wrapping it again adds a redundant replacement.
+            with _atomic_output_path(Path(path)) as temporary_path:
                 self._rnn.write_merged_checkpoint_bin(
-                    self._backing_checkpoint_path,
-                    path,
+                    backing,
+                    temporary_path,
                     metadata_json,
                     self._state_scope,
                 )
-            else:
-                with _atomic_output_path(Path(path)) as temporary_path:
-                    self._rnn.write_merged_checkpoint_bin(
-                        self._backing_checkpoint_path,
-                        temporary_path,
-                        metadata_json,
-                        self._state_scope,
-                    )
-        if self._backing_checkpoint_path is not None:
-            self._backing_checkpoint_path = Path(path).resolve()
+            self._backing_checkpoint = _BackingCheckpoint.from_metadata(
+                path, json.loads(metadata_json)
+            )
 
     def _checkpoint_metadata_json(self) -> bytes:
-        if self.model_version == "v2o":
+        if self.model_version in _RAW_COLLECTION_MODEL_VERSIONS:
             native = self._rnn._native_runtime.v2o_history_metadata()
             if native[:3] != (
                 self.processed_review_count,
@@ -3739,17 +3497,8 @@ class RWKV_SRS:
                 self._history_digest,
             ):
                 raise RuntimeError(
-                    "Cannot serialize V2o checkpoint: facade/native history metadata disagree."
-                )
-        if self.model_version == "v5o":
-            native = self._rnn._native_runtime.v5o_history_metadata()
-            if native != (
-                self.processed_review_count,
-                self.last_review_id,
-                self._history_digest,
-            ):
-                raise RuntimeError(
-                    "Cannot serialize V5o checkpoint: facade/native history metadata disagree."
+                    f"Cannot serialize {_MODEL_LABELS[self.model_version]} checkpoint: "
+                    "facade/native history metadata disagree."
                 )
         binary_version = {
             "v1": (
@@ -3762,16 +3511,16 @@ class RWKV_SRS:
                 if self.state_precision == "fp16"
                 else _V2O_RUST_CHECKPOINT_BIN_VERSION
             ),
-            "v5o": (
-                _V5O_FP16_RUST_CHECKPOINT_BIN_VERSION
+            "v3o": (
+                _V3O_FP16_RUST_CHECKPOINT_BIN_VERSION
                 if self.state_precision == "fp16"
-                else _V5O_RUST_CHECKPOINT_BIN_VERSION
+                else _V3O_RUST_CHECKPOINT_BIN_VERSION
             ),
         }[self.model_version]
         metadata = self._checkpoint_metadata_dict(
             storage_format=f"rwkv-p-rust-checkpoint-bin-v{binary_version}",
         )
-        if self._backing_checkpoint_path is not None:
+        if self._backing_checkpoint is not None:
             metadata["state_scope"] = None
         return json.dumps(
             metadata,
@@ -3818,12 +3567,16 @@ class RWKV_SRS:
             "processed_review_count": self.processed_review_count,
             "digest": self._history_digest,
         }
-        if self.model_version == "v2o":
+        if self.model_version in _RAW_COLLECTION_MODEL_VERSIONS:
             from rwkv_srs.backends import _v2o
 
             # The facade mirrors the rows chain; the catalog chain lives in
             # the native history alone.
-            return _v2o.history_fingerprint(fingerprint, _v2o.runtime_history(self)[3])
+            return _v2o.history_fingerprint(
+                fingerprint,
+                _v2o.runtime_history(self)[3],
+                model_version=self.model_version,
+            )
         return fingerprint
 
     def _undo_metadata_snapshot(self) -> dict[str, Any]:
@@ -3966,17 +3719,11 @@ class RWKV_SRS:
         last_review_id: Any
         processed_review_count: int
         history_digest: str | None
-        if model_version == "v5o":
-            from rwkv_srs.backends import _v5o
-
-            last_review_id, processed_review_count, history_digest = (
-                _v5o.checkpoint_history(checkpoint)
-            )
-        if model_version == "v2o":
+        if model_version in _RAW_COLLECTION_MODEL_VERSIONS:
             from rwkv_srs.backends import _v2o
 
             last_review_id, processed_review_count, history_digest = (
-                _v2o.checkpoint_history(checkpoint)
+                _v2o.checkpoint_history(checkpoint, model_version=model_version)
             )
             catalog_digest = _v2o.checkpoint_catalog_digest(checkpoint)
         requested_scope = (
@@ -4003,7 +3750,9 @@ class RWKV_SRS:
             requested_scope if requested_scope is not None else stored_scope
         )
         if requested_scope is not None and stored_scope is None:
-            self._backing_checkpoint_path = path.resolve()
+            self._backing_checkpoint = _BackingCheckpoint.from_metadata(
+                path, checkpoint
+            )
 
         if checkpoint_model is not None:
             # Override only the locator, never the recorded identity. Native
@@ -4020,7 +3769,7 @@ class RWKV_SRS:
             else:
                 raise ValueError("Checkpoint is missing model_id/model_path metadata.")
 
-        if model_version not in {"v5o", "v2o"}:
+        if model_version not in _RAW_COLLECTION_MODEL_VERSIONS:
             last_review_id = checkpoint.get(
                 "last_review_id",
                 checkpoint.get("last_review_th", None),
@@ -4046,8 +3795,6 @@ class RWKV_SRS:
             seed=self._seed,
             undo_limit=self.undo_limit,
             runtime_owner_thread=self.runtime_owner_thread,
-            gpu_prediction_state_limit_bytes=self._gpu_prediction_state_limit_bytes,
-            allow_gpu_prediction_state_streaming=self._allow_gpu_prediction_state_streaming,
             state_precision=self._state_precision,
             gpu_prediction_math=self._gpu_prediction_math,
             restore_path=path,
@@ -4055,13 +3802,7 @@ class RWKV_SRS:
         )
         try:
             model_info = rnn.model_info()
-            if model_version == "v5o":
-                native = rnn._native_runtime.v5o_history_metadata()
-                if native != (processed_review_count, last_review_id, history_digest):
-                    raise ValueError(
-                        "V5o checkpoint history differs from authoritative native state."
-                    )
-            if model_version == "v2o":
+            if model_version in _RAW_COLLECTION_MODEL_VERSIONS:
                 native = rnn._native_runtime.v2o_history_metadata()
                 if native != (
                     processed_review_count,
@@ -4070,12 +3811,13 @@ class RWKV_SRS:
                     catalog_digest,
                 ):
                     raise ValueError(
-                        "V2o checkpoint history differs from authoritative native state."
+                        f"{_MODEL_LABELS[model_version]} checkpoint history differs "
+                        "from authoritative native state."
                     )
         except BaseException:
             # A constructor failure must not leak an unsendable runtime or its
             # optional owner thread. The partially initialized public facade is
-            # never exposed, and V5o does not claim V1's process-wide CPU mode.
+            # never exposed.
             try:
                 rnn.close()
             except BaseException:
@@ -4131,8 +3873,6 @@ class _OwnerThreadNativeRuntime:
         note_ids: list[int] | None,
         deck_ids: list[int] | None,
         preset_ids: list[int] | None,
-        gpu_prediction_state_limit_bytes: int | None,
-        allow_gpu_prediction_state_streaming: bool,
         state_precision: str,
         gpu_prediction_math: str | None,
     ) -> None:
@@ -4152,8 +3892,6 @@ class _OwnerThreadNativeRuntime:
                 note_ids,
                 deck_ids,
                 preset_ids,
-                gpu_prediction_state_limit_bytes,
-                allow_gpu_prediction_state_streaming,
                 state_precision,
                 gpu_prediction_math,
                 ready,
@@ -4229,8 +3967,6 @@ def _owner_thread_runtime_main(
     note_ids: list[int] | None,
     deck_ids: list[int] | None,
     preset_ids: list[int] | None,
-    gpu_prediction_state_limit_bytes: int | None,
-    allow_gpu_prediction_state_streaming: bool,
     state_precision: str,
     gpu_prediction_math: str | None,
     ready: queue.Queue,
@@ -4246,8 +3982,6 @@ def _owner_thread_runtime_main(
             note_ids,
             deck_ids,
             preset_ids,
-            gpu_prediction_state_limit_bytes,
-            allow_gpu_prediction_state_streaming,
             state_precision,
             gpu_prediction_math,
         )
@@ -4318,8 +4052,6 @@ class RustRNNProcess:
         seed: int | None = None,
         undo_limit: int = DEFAULT_UNDO_LIMIT,
         runtime_owner_thread: bool = False,
-        gpu_prediction_state_limit_bytes: int | None = None,
-        allow_gpu_prediction_state_streaming: bool = False,
         restore_path: str | Path | None = None,
         restore_scope: _CheckpointCardScope | None = None,
         state_precision: str = "fp32",
@@ -4337,18 +4069,6 @@ class RustRNNProcess:
             self,
             "runtime_owner_thread",
             _validate_runtime_owner_thread(runtime_owner_thread),
-        )
-        object.__setattr__(
-            self,
-            "gpu_prediction_state_limit_bytes",
-            _gpu_prediction_state_limit_bytes(gpu_prediction_state_limit_bytes),
-        )
-        if not isinstance(allow_gpu_prediction_state_streaming, bool):
-            raise TypeError("allow_gpu_prediction_state_streaming must be a bool.")
-        object.__setattr__(
-            self,
-            "allow_gpu_prediction_state_streaming",
-            allow_gpu_prediction_state_streaming,
         )
         object.__setattr__(
             self,
@@ -4382,8 +4102,6 @@ class RustRNNProcess:
             DEFAULT_RUST_SEED if seed is None else int(seed),
             undo_limit,
             *restore_args,
-            self.gpu_prediction_state_limit_bytes,
-            self.allow_gpu_prediction_state_streaming,
             self.state_precision,
             self.gpu_prediction_math,
         )
@@ -4522,9 +4240,6 @@ class RustRNNProcess:
     def release_gpu(self) -> bool:
         self.synchronize_gpu_process_state()
         return bool(self._native_runtime.release_gpu())
-
-    def v5o_cpu_kernel(self) -> str:
-        return str(self._native_runtime.v5o_cpu_kernel())
 
     def imm_predict_many(
         self,
@@ -4783,13 +4498,26 @@ class RustRNNProcess:
         select_limit: int,
         exclude_card_ids: list[int],
     ) -> dict[str, Any]:
-        return dict(
-            self._native_runtime.live_current_selection(
-                token,
-                select_limit,
-                exclude_card_ids,
+        # Re-predicting a stale pick can fail on the GPU like a refresh can;
+        # the native call has then rolled back, so CPU fallback may retry it.
+        try:
+            return dict(
+                self._native_runtime.live_current_selection(
+                    token,
+                    select_limit,
+                    exclude_card_ids,
+                )
             )
-        )
+        except BaseException as exc:
+            translated = _translate_native_gpu_error(
+                exc,
+                operation="predict",
+                phase="live_current_selection",
+                state_recoverable=True,
+            )
+            if translated is None:
+                raise
+            raise translated from exc
 
     def live_mixed_selection(
         self,
@@ -4801,17 +4529,28 @@ class RustRNNProcess:
         random_seed: int,
         selection_index: int,
     ) -> dict[str, Any]:
-        return dict(
-            self._native_runtime.live_mixed_selection(
-                token,
-                select_limit,
-                exclude_card_ids,
-                priority_card_ids,
-                random_card_probability,
-                random_seed,
-                selection_index,
+        try:
+            return dict(
+                self._native_runtime.live_mixed_selection(
+                    token,
+                    select_limit,
+                    exclude_card_ids,
+                    priority_card_ids,
+                    random_card_probability,
+                    random_seed,
+                    selection_index,
+                )
             )
-        )
+        except BaseException as exc:
+            translated = _translate_native_gpu_error(
+                exc,
+                operation="predict",
+                phase="live_mixed_selection",
+                state_recoverable=True,
+            )
+            if translated is None:
+                raise
+            raise translated from exc
 
     def live_refresh(
         self,
@@ -6072,14 +5811,15 @@ class RustRNNProcess:
 
     def write_merged_checkpoint_bin(
         self,
-        backing_path: str | Path,
+        backing: _BackingCheckpoint,
         path: str | Path,
         metadata_json: bytes,
         scope: _CheckpointCardScope,
     ) -> None:
         self.synchronize_gpu_process_state()
         self._native_runtime.write_merged_checkpoint_bin(
-            Path(backing_path),
+            backing.path,
+            backing.history_json,
             Path(path),
             metadata_json,
             sorted(scope.card_ids),
@@ -6198,7 +5938,7 @@ def _resolve_rust_model(model: str | Path | None) -> tuple[str | None, Path]:
 _REPOSITORY_MODEL_PATHS = {
     "rwkv-p-v2o": Path("rwkv-p-v2o/model/v2o-w1-9000.safetensors"),
     "rwkv-p-v2o-e15": Path("rwkv-p-v2o-e15/model/v2o-w1-9000e15.safetensors"),
-    "rwkv-p-v5o": Path("rwkv-p-v5o/model/v5o-a.safetensors"),
+    "rwkv-p-v3o": Path("rwkv-p-v3o/model/v3o-acd-sym-w1-9900.safetensors"),
 }
 
 
@@ -6264,27 +6004,33 @@ def _load_checkpoint_bin_metadata(path: Path) -> dict[str, Any]:
         if magic != _RUST_CHECKPOINT_BIN_MAGIC:
             raise ValueError("Unsupported Rust binary checkpoint magic.")
         version = int.from_bytes(f.read(4), "little")
+        if version in _REMOVED_V5O_CHECKPOINT_BIN_VERSIONS:
+            raise ValueError(
+                f"This is a V5o checkpoint (version {version}): V5o is no longer "
+                "supported; RWKV-SRS 0.1.2 was the last release with it. V2o "
+                "supersedes it."
+            )
         if version not in {
             1,
             _RUST_CHECKPOINT_BIN_VERSION,
-            _V5O_RUST_CHECKPOINT_BIN_VERSION,
             _FP16_RUST_CHECKPOINT_BIN_VERSION,
-            _V5O_FP16_RUST_CHECKPOINT_BIN_VERSION,
             _V2O_RUST_CHECKPOINT_BIN_VERSION,
             _V2O_FP16_RUST_CHECKPOINT_BIN_VERSION,
+            _V3O_RUST_CHECKPOINT_BIN_VERSION,
+            _V3O_FP16_RUST_CHECKPOINT_BIN_VERSION,
         }:
             raise ValueError(
                 "Unsupported Rust binary checkpoint version "
-                f"{version}; expected 1, 2, 4, 5, 6, 7, or 8."
+                f"{version}; expected 1, 2, 5, 7, 8, 9, or 10."
             )
         metadata_len = int.from_bytes(f.read(8), "little")
         if (
             version
             in {
-                _V5O_RUST_CHECKPOINT_BIN_VERSION,
-                _V5O_FP16_RUST_CHECKPOINT_BIN_VERSION,
                 _V2O_RUST_CHECKPOINT_BIN_VERSION,
                 _V2O_FP16_RUST_CHECKPOINT_BIN_VERSION,
+                _V3O_RUST_CHECKPOINT_BIN_VERSION,
+                _V3O_FP16_RUST_CHECKPOINT_BIN_VERSION,
             }
             and metadata_len > 1024 * 1024
         ):
@@ -6310,8 +6056,8 @@ def _load_checkpoint_bin_metadata(path: Path) -> dict[str, Any]:
         if version
         in {
             _FP16_RUST_CHECKPOINT_BIN_VERSION,
-            _V5O_FP16_RUST_CHECKPOINT_BIN_VERSION,
             _V2O_FP16_RUST_CHECKPOINT_BIN_VERSION,
+            _V3O_FP16_RUST_CHECKPOINT_BIN_VERSION,
         }
         else "fp32"
     )
@@ -6320,14 +6066,14 @@ def _load_checkpoint_bin_metadata(path: Path) -> dict[str, Any]:
             "Checkpoint state_precision differs from its binary container."
         )
     model_version = _checkpoint_model_version(checkpoint)
-    if (model_version == "v5o") != (
-        version
-        in {_V5O_RUST_CHECKPOINT_BIN_VERSION, _V5O_FP16_RUST_CHECKPOINT_BIN_VERSION}
-    ):
-        raise ValueError("Checkpoint model version differs from its binary container.")
     if (model_version == "v2o") != (
         version
         in {_V2O_RUST_CHECKPOINT_BIN_VERSION, _V2O_FP16_RUST_CHECKPOINT_BIN_VERSION}
+    ):
+        raise ValueError("Checkpoint model version differs from its binary container.")
+    if (model_version == "v3o") != (
+        version
+        in {_V3O_RUST_CHECKPOINT_BIN_VERSION, _V3O_FP16_RUST_CHECKPOINT_BIN_VERSION}
     ):
         raise ValueError("Checkpoint model version differs from its binary container.")
     return checkpoint

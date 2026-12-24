@@ -14,40 +14,24 @@ use crate::state::{ExactReviewContext, FeatureState, MaybeId, ReviewInput};
 use crate::weights::ModelVersion;
 
 mod v2o;
-mod v5o;
 
 /// Borrow model-owned feature state without copying history into the index.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct LiveModelFeatures<'a> {
-    pub(crate) v5o: Option<&'a crate::v5o::runtime::RuntimeState>,
     pub(crate) v2o: Option<&'a super::v2o_runtime::V2oRuntimeState>,
-}
-
-impl<'a> From<Option<&'a crate::v5o::runtime::RuntimeState>> for LiveModelFeatures<'a> {
-    fn from(v5o: Option<&'a crate::v5o::runtime::RuntimeState>) -> Self {
-        Self { v5o, v2o: None }
-    }
 }
 
 impl LiveModelFeatures<'_> {
     fn validate_phase(self, model: ModelVersion, phase: Option<i64>) -> PyResult<()> {
-        if model == ModelVersion::V5o
-            && self
-                .v5o
-                .is_some_and(|state| Some(state.rollover_phase_ms()) != phase)
-        {
-            return Err(py_value_error(
-                "V5o Live rollover phase differs from committed runtime phase",
-            ));
-        }
-        if model == ModelVersion::V2o
+        if model.reads_raw_collection()
             && self
                 .v2o
                 .is_some_and(|state| Some(state.features.rollover_phase_ms()) != phase)
         {
-            return Err(py_value_error(
-                "V2o Live rollover phase differs from committed runtime phase",
-            ));
+            return Err(py_value_error(format!(
+                "{} Live rollover phase differs from committed runtime phase",
+                model.label()
+            )));
         }
         Ok(())
     }
@@ -68,8 +52,8 @@ const ROLLOVER_PHASE_PERIOD_MS: i64 = 86_400_000;
 
 /// Model-specific exact target time for one live prediction operation.
 ///
-/// V1's learned contract is expressed in floating-point seconds. V5o's
-/// causal contract is expressed in integer milliseconds; `seconds` is only a
+/// V1's learned contract is expressed in floating-point seconds. V2o's and
+/// V3o's is expressed in integer milliseconds; `seconds` is only a
 /// derived compatibility/diagnostic view for the generic candidate surface.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LiveTargetTimestamp {
@@ -109,12 +93,8 @@ impl LiveTargetTimestamp {
                     milliseconds: None,
                 })
             }
-            ModelVersion::V2o | ModelVersion::V5o => {
-                let model = if model_version == ModelVersion::V2o {
-                    "V2o"
-                } else {
-                    "V5o"
-                };
+            ModelVersion::V2o | ModelVersion::V3o => {
+                let model = model_version.label();
                 if seconds.is_some() {
                     return Err(py_value_error(format!(
                         "{model} live prediction accepts {milliseconds_field}, not {seconds_field}"
@@ -284,7 +264,7 @@ pub(crate) struct LiveCandidate {
     pub(crate) queried_elapsed_seconds: f64,
 }
 
-/// Exact context for V5o Live candidates.
+/// Exact context for V2o and V3o Live candidates.
 ///
 /// This lives in a session-level optional parallel vector instead of inside
 /// `LiveCandidate`. V1 ranking consequently keeps its established compact
@@ -292,10 +272,8 @@ pub(crate) struct LiveCandidate {
 /// never reads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LiveExactCandidateContext {
-    // Only binary model needs creation in its compatibility query carrier. V5o looks
-    // up all metadata in its committed runtime and never reads that carrier.
-    // V5o identity-only seeds do not supply a historical review identifier.
-    // Do not expose the compatibility carrier's zero as an invented ID.
+    // Identity-only seeds do not supply a historical review identifier. Do not
+    // expose the compatibility carrier's zero as an invented ID.
     review_id_known: bool,
     last_review_finish_ms: Option<i64>,
     query_timestamp_ms: i64,
@@ -319,26 +297,19 @@ impl LiveCandidate {
             last_review_day_offset,
             exact,
         ) = match model_version {
-            ModelVersion::V2o => {
+            ModelVersion::V2o | ModelVersion::V3o => {
                 return v2o::candidate_from_seed(
                     seed,
                     target_timestamp,
                     target_rollover_phase_ms,
                     features.v2o,
-                );
-            }
-            ModelVersion::V5o => {
-                return v5o::candidate_from_seed(
-                    seed,
-                    target_timestamp,
-                    target_rollover_phase_ms,
-                    features.v5o,
+                    model_version.label(),
                 );
             }
             ModelVersion::V1 => {
                 if seed.row.exact.is_some() {
                     return Err(py_value_error(format!(
-                        "V1 live candidate {} must not provide binary-model timestamp context",
+                        "V1 live candidate {} must not provide exact timestamp context",
                         seed.row.card_id
                     )));
                 }
@@ -429,7 +400,7 @@ impl LiveCandidate {
 
     /// Preserve the established allocation-free V1 hot-path body. In
     /// particular, V1 refresh does not enter exact-millisecond validation or
-    /// construct any binary-model context.
+    /// construct any exact context.
     fn prediction_input_v1(
         &self,
         target_timestamp_seconds: f64,
@@ -461,7 +432,11 @@ impl LiveCandidate {
     ) -> PyResult<ReviewInput> {
         let (elapsed_days, elapsed_seconds) = if self.has_prior_review {
             let elapsed_ms = (i128::from(target_timestamp_ms)
-                - i128::from(exact.last_review_finish_ms.expect("reviewed V5o candidate")))
+                - i128::from(
+                    exact
+                        .last_review_finish_ms
+                        .expect("reviewed exact-clock candidate"),
+                ))
             .max(0) as f64;
             (
                 (target_day_offset
@@ -482,7 +457,7 @@ impl LiveCandidate {
                 review_start_ms: target_timestamp_ms,
                 review_finish_ms: None,
                 rollover_phase_ms: target_rollover_phase_ms.ok_or_else(|| {
-                    py_value_error("binary-model live refresh requires rollover_phase_ms")
+                    py_value_error("this model's live refresh requires rollover_phase_ms")
                 })?,
             }),
         ))
@@ -546,6 +521,8 @@ pub(crate) struct LiveCandidateValue {
     random_key: u64,
     status: CandidateStatus,
     eligible: bool,
+    /// Prediction epoch of `prediction`; zero when it was never current.
+    epoch: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -558,12 +535,14 @@ struct LiveRefreshUndoValue {
     prediction: f64,
     status: CandidateStatus,
     eligible: bool,
+    epoch: u64,
 }
 
 #[derive(Debug)]
 pub(crate) struct LiveIndexUndoFrame {
     pub(crate) session_token: u64,
     previous_generation: u64,
+    previous_prediction_epoch: u64,
     previous_retention_extra: f64,
     previous_target_timestamp: LiveTargetTimestamp,
     previous_target_day_offset: f64,
@@ -593,6 +572,8 @@ struct LiveReconciliationUndoState {
     statuses: Vec<CandidateStatus>,
     eligibilities: Vec<bool>,
     ordered_slots: Vec<usize>,
+    slot_epochs: Vec<u64>,
+    prediction_epoch: u64,
     retention_extra: f64,
     target_timestamp: LiveTargetTimestamp,
     target_day_offset: f64,
@@ -617,6 +598,7 @@ impl LiveReconciliationUndoState {
             &self.statuses,
             &self.eligibilities,
             &self.ordered_slots,
+            &self.slot_epochs,
         )
     }
 }
@@ -634,6 +616,7 @@ impl LiveIndexUndoFrame {
         Self {
             session_token: state.token,
             previous_generation: state.generation,
+            previous_prediction_epoch: state.prediction_epoch,
             previous_retention_extra: state.retention_extra,
             previous_target_timestamp: state.target_timestamp,
             previous_target_day_offset: state.target_day_offset,
@@ -679,6 +662,21 @@ impl LiveIndexUndoFrame {
             self.refresh_deltas
                 .push((slot, state.refresh_undo_value(slot)));
             self.recorded_slots[slot] = UNDO_SLOT_REFRESH_DELTA;
+        }
+    }
+
+    /// Position to which `discard_refresh_records_since` can return.
+    fn refresh_record_mark(&self) -> usize {
+        self.refresh_deltas.len()
+    }
+
+    /// Forget the refresh records of a call that failed and was rolled back.
+    ///
+    /// A refresh or selection call only adds refresh deltas for slots that
+    /// were unrecorded, so every delta after `mark` belongs to that call.
+    fn discard_refresh_records_since(&mut self, mark: usize) {
+        for (slot, _) in self.refresh_deltas.drain(mark..) {
+            self.recorded_slots[slot] = UNDO_SLOT_UNRECORDED;
         }
     }
 
@@ -736,13 +734,14 @@ impl LiveRefreshUndoValue {
             let exact = value
                 .exact
                 .as_mut()
-                .expect("binary-model refresh delta restores a binary-model candidate");
+                .expect("exact-clock refresh delta restores an exact-clock candidate");
             exact.query_timestamp_ms = query_timestamp_ms;
             exact.query_rollover_phase_ms = query_rollover_phase_ms;
         }
         value.prediction = self.prediction;
         value.status = self.status;
         value.eligible = self.eligible;
+        value.epoch = self.epoch;
     }
 }
 
@@ -761,8 +760,13 @@ pub(crate) struct LiveRefreshProfile {
     /// Replacement swap plus optional first reconciliation undo snapshot.
     pub(crate) commit_snapshot_ns: u128,
     pub(crate) final_selection_ns: u128,
+    /// Re-predicting picks whose values were not current, and choosing again.
+    pub(crate) verification_ns: u128,
     pub(crate) python_result_ns: u128,
     pub(crate) refreshed_count: u64,
+    /// Cards re-predicted after the refresh so every pick rests on a current value.
+    pub(crate) verified_count: u64,
+    pub(crate) verification_rounds: u64,
     pub(crate) selected_count: u64,
     pub(crate) partial_merge_count: u64,
     pub(crate) full_rebuild_count: u64,
@@ -781,8 +785,11 @@ impl LiveRefreshProfile {
         self.ordering_ns += other.ordering_ns;
         self.commit_snapshot_ns += other.commit_snapshot_ns;
         self.final_selection_ns += other.final_selection_ns;
+        self.verification_ns += other.verification_ns;
         self.python_result_ns += other.python_result_ns;
         self.refreshed_count += other.refreshed_count;
+        self.verified_count += other.verified_count;
+        self.verification_rounds += other.verification_rounds;
         self.selected_count += other.selected_count;
         self.partial_merge_count += other.partial_merge_count;
         self.full_rebuild_count += other.full_rebuild_count;
@@ -802,6 +809,11 @@ pub(crate) struct LiveSessionProfile {
     pub(crate) reconcile_last: LiveRefreshProfile,
     pub(crate) failed_reconcile_cumulative: LiveRefreshProfile,
     pub(crate) failed_reconcile_last: LiveRefreshProfile,
+    /// `current_selection` and `mixed_selection` calls that re-predicted picks.
+    pub(crate) selection_verification_calls: u64,
+    pub(crate) failed_selection_verification_calls: u64,
+    pub(crate) selection_verified_count: u64,
+    pub(crate) selection_verification_rounds: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
@@ -828,6 +840,8 @@ pub(crate) struct LiveSelectionValue {
 pub(crate) struct LiveRefreshOutput {
     pub(crate) generation: u64,
     pub(crate) refreshed_count: usize,
+    /// Extra predictions made so that every pick rests on a current value.
+    pub(crate) verified_count: usize,
     pub(crate) eligible_count: usize,
     pub(crate) active_count: usize,
     pub(crate) selected: Vec<LiveSelectionValue>,
@@ -877,6 +891,12 @@ pub(crate) struct LivePredictionSessionState {
     ordered_slots: Vec<usize>,
     transport_slots: Vec<usize>,
     generation: u64,
+    /// A prediction is current when its slot epoch equals this value. An
+    /// answer, or a refresh at a different target, moves to a new epoch.
+    prediction_epoch: u64,
+    /// Last epoch issued. Never moves back, so undo cannot reissue an epoch.
+    epoch_counter: u64,
+    slot_epochs: Vec<u64>,
     retention_extra: f64,
     target_timestamp: LiveTargetTimestamp,
     target_day_offset: f64,
@@ -895,6 +915,10 @@ pub(crate) struct LivePredictionSessionState {
     update_mark_generation: u64,
     last_membership_slots: Vec<usize>,
     last_transport_slots: Vec<usize>,
+    verification_slots_scratch: Vec<usize>,
+    /// Pre-call values of every slot a refresh or selection call predicted,
+    /// so a failed verification round can return the session unchanged.
+    call_journal: Vec<(usize, LiveRefreshUndoValue)>,
     pub(crate) profile: LiveSessionProfile,
 }
 
@@ -984,6 +1008,9 @@ impl LivePredictionSessionState {
             ordered_slots: Vec::with_capacity(candidate_capacity),
             transport_slots: Vec::with_capacity(refresh_capacity),
             generation: 1,
+            prediction_epoch: 1,
+            epoch_counter: 1,
+            slot_epochs: Vec::with_capacity(candidate_capacity),
             retention_extra: 0.0,
             target_timestamp,
             target_day_offset,
@@ -1002,6 +1029,8 @@ impl LivePredictionSessionState {
             update_mark_generation: 0,
             last_membership_slots: Vec::with_capacity(refresh_capacity),
             last_transport_slots: Vec::with_capacity(refresh_capacity),
+            verification_slots_scratch: Vec::new(),
+            call_journal: Vec::with_capacity(refresh_capacity),
             profile: LiveSessionProfile {
                 enabled: profiling,
                 ..LiveSessionProfile::default()
@@ -1022,6 +1051,8 @@ impl LivePredictionSessionState {
             statuses: self.statuses,
             eligibilities: self.eligibilities,
             ordered_slots: self.ordered_slots,
+            slot_epochs: self.slot_epochs,
+            prediction_epoch: self.prediction_epoch,
             retention_extra: self.retention_extra,
             target_timestamp: self.target_timestamp,
             target_day_offset: self.target_day_offset,
@@ -1029,6 +1060,8 @@ impl LivePredictionSessionState {
         }
     }
 
+    /// The restored universe keeps its epochs; `epoch_counter` stays where it
+    /// is, so no epoch issued after the snapshot can be reissued.
     fn restore_reconciliation_undo_state(&mut self, previous: LiveReconciliationUndoState) {
         self.candidates = previous.candidates;
         self.exact_contexts = previous.exact_contexts;
@@ -1041,6 +1074,8 @@ impl LivePredictionSessionState {
         self.statuses = previous.statuses;
         self.eligibilities = previous.eligibilities;
         self.ordered_slots = previous.ordered_slots;
+        self.slot_epochs = previous.slot_epochs;
+        self.prediction_epoch = previous.prediction_epoch;
         self.retention_extra = previous.retention_extra;
         self.target_timestamp = previous.target_timestamp;
         self.target_day_offset = previous.target_day_offset;
@@ -1050,6 +1085,8 @@ impl LivePredictionSessionState {
         // slot-indexed scratch value from the replaced universe.
         let candidate_count = self.candidates.len();
         let refresh_capacity = self.refresh_limit.min(candidate_count);
+        self.verification_slots_scratch.clear();
+        self.call_journal.clear();
         self.transport_slots.clear();
         self.transport_slots.reserve(refresh_capacity);
         self.selected_scratch.clear();
@@ -1096,6 +1133,7 @@ impl LivePredictionSessionState {
             random_key: seed.random_key,
             status: CandidateStatus::PendingRefresh,
             eligible: false,
+            epoch: 0,
         })
     }
 
@@ -1128,6 +1166,7 @@ impl LivePredictionSessionState {
         value.prediction = f64::NAN;
         value.status = CandidateStatus::PendingRefresh;
         value.eligible = false;
+        value.epoch = 0;
         self.push_value(value)
     }
 
@@ -1157,6 +1196,7 @@ impl LivePredictionSessionState {
         self.random_keys.push(value.random_key);
         self.statuses.push(value.status);
         self.eligibilities.push(value.eligible);
+        self.slot_epochs.push(value.epoch);
         self.update_marks.push(0);
         Ok(slot)
     }
@@ -1182,12 +1222,37 @@ impl LivePredictionSessionState {
             &self.statuses,
             &self.eligibilities,
             &self.ordered_slots,
+            &self.slot_epochs,
         )
     }
 
     pub(crate) fn advance_generation(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1);
         self.generation
+    }
+
+    /// Make every stored prediction out of date: a later one is current.
+    fn advance_prediction_epoch(&mut self) {
+        self.epoch_counter += 1;
+        self.prediction_epoch = self.epoch_counter;
+    }
+
+    /// Give a freshly built replacement universe an epoch never issued before.
+    fn continue_epochs_from(&mut self, previous: &Self) {
+        self.epoch_counter = previous.epoch_counter;
+        self.advance_prediction_epoch();
+    }
+
+    fn target_differs(
+        &self,
+        target_timestamp: LiveTargetTimestamp,
+        target_day_offset: f64,
+        target_rollover_phase_ms: Option<i64>,
+    ) -> bool {
+        self.target_timestamp.seconds.to_bits() != target_timestamp.seconds.to_bits()
+            || self.target_timestamp.milliseconds != target_timestamp.milliseconds
+            || self.target_day_offset.to_bits() != target_day_offset.to_bits()
+            || self.target_rollover_phase_ms != target_rollover_phase_ms
     }
 
     pub(crate) fn order(&self) -> LiveOrder {
@@ -1249,7 +1314,7 @@ impl LivePredictionSessionState {
         let answer_timestamp_seconds = match self.model_version {
             ModelVersion::V1 => self.candidates[slot]
                 .answer_timestamp_seconds(self.target_timestamp.seconds, input.elapsed_seconds),
-            ModelVersion::V2o | ModelVersion::V5o => {
+            ModelVersion::V2o | ModelVersion::V3o => {
                 input
                     .exact
                     .and_then(|context| context.review_finish_ms)
@@ -1278,6 +1343,7 @@ impl LivePredictionSessionState {
 
         self.predictions[slot] = f64::NAN;
         self.eligibilities[slot] = false;
+        self.slot_epochs[slot] = 0;
         if requeue_after_prediction {
             self.statuses[slot] = if self.statuses[slot].is_excluded() {
                 CandidateStatus::ExcludedPendingRefresh
@@ -1288,16 +1354,17 @@ impl LivePredictionSessionState {
             self.statuses[slot] = CandidateStatus::Removed;
             self.slot_by_card_id.remove(&candidate.card_id);
         }
+        // The answer changed the model state, so every stored prediction is
+        // now older than the latest answer.
+        self.advance_prediction_epoch();
         self.generation = self.generation.wrapping_add(1);
         self.update_order_after_refresh(&[slot], false);
     }
 
     /// Validate the compatibility timestamp reconstructed only by V1 Live.
     ///
-    /// V5o deliberately does not enter this helper. Its ranking cache may have
-    /// been evaluated before the card was presented, while its completed-row
-    /// processor uses the answer's exact question-start timestamp and applies
-    /// the ordinary transactional V5o state validation.
+    /// V2o and V3o deliberately do not enter this helper: their answers carry
+    /// an exact clock.
     pub(crate) fn validate_v1_answer_update(
         &self,
         slot: usize,
@@ -1306,7 +1373,7 @@ impl LivePredictionSessionState {
         debug_assert_eq!(self.model_version, ModelVersion::V1);
         if input.exact.is_some() {
             return Err(py_value_error(
-                "V1 live answer must not provide binary-model context",
+                "V1 live answer must not provide exact timestamp context",
             ));
         }
         let timestamp = self.candidates[slot]
@@ -1362,17 +1429,28 @@ impl LivePredictionSessionState {
                 }
             }
         }
+        // The model state and the target are back to before the answer, so
+        // the predictions current then are current again.
+        self.prediction_epoch = frame.previous_prediction_epoch;
         self.generation = next_generation.max(frame.previous_generation.wrapping_add(1));
         if retention_changed {
             self.recompute_all_eligibilities();
             self.rebuild_order();
         } else {
+            // A slot's eligibility was recorded under the `retention_extra` in
+            // force at that moment. That value can have changed after the
+            // answer and come back, so the recorded flags are not restored as
+            // they are. Every other slot already follows the current value.
+            for &slot in &restored_slots {
+                self.eligibilities[slot] = self.calculate_eligibility(slot);
+            }
             self.update_order_after_refresh(&restored_slots, false);
         }
         restored_slots.clear();
         self.commit_slots_scratch = restored_slots;
         self.last_membership_slots.clear();
         self.last_transport_slots.clear();
+        self.call_journal.clear();
         Ok(())
     }
 
@@ -1493,6 +1571,7 @@ impl LivePredictionSessionState {
                 self.random_keys.push(value.random_key);
                 self.statuses.push(value.status);
                 self.eligibilities.push(value.eligible);
+                self.slot_epochs.push(value.epoch);
                 self.update_marks.push(0);
             }
         }
@@ -1598,6 +1677,7 @@ impl LivePredictionSessionState {
             random_key: self.random_keys[slot],
             status: self.statuses[slot],
             eligible: self.eligibilities[slot],
+            epoch: self.slot_epochs[slot],
         }
     }
 
@@ -1615,6 +1695,7 @@ impl LivePredictionSessionState {
             prediction: self.predictions[slot],
             status: self.statuses[slot],
             eligible: self.eligibilities[slot],
+            epoch: self.slot_epochs[slot],
         }
     }
 
@@ -1628,13 +1709,14 @@ impl LivePredictionSessionState {
             let context = &mut self
                 .exact_contexts
                 .as_mut()
-                .expect("binary-model refresh delta restores a binary-model session")[slot];
+                .expect("exact-clock refresh delta restores an exact-clock session")[slot];
             context.query_timestamp_ms = query_timestamp_ms;
             context.query_rollover_phase_ms = query_rollover_phase_ms;
         }
         self.predictions[slot] = value.prediction;
         self.statuses[slot] = value.status;
         self.eligibilities[slot] = value.eligible;
+        self.slot_epochs[slot] = value.epoch;
     }
 
     fn restore_value(&mut self, slot: usize, value: LiveCandidateValue) {
@@ -1657,6 +1739,7 @@ impl LivePredictionSessionState {
         self.random_keys[slot] = value.random_key;
         self.statuses[slot] = value.status;
         self.eligibilities[slot] = value.eligible;
+        self.slot_epochs[slot] = value.epoch;
     }
 
     fn snapshot_slot(&self, slot: usize) -> LiveCandidateSnapshot {
@@ -2025,6 +2108,7 @@ impl LivePredictionSessionState {
         LiveRefreshOutput {
             generation: self.generation,
             refreshed_count: self.candidates.len(),
+            verified_count: 0,
             eligible_count,
             active_count,
             selected,
@@ -2032,6 +2116,8 @@ impl LivePredictionSessionState {
         }
     }
 
+    /// Picks from the stored ranking as it stands, without predicting.
+    /// `current_selection_live` is the public read: it makes the picks current.
     pub(crate) fn current_selection_output(
         &mut self,
         select_limit: usize,
@@ -2046,6 +2132,7 @@ impl LivePredictionSessionState {
         LiveRefreshOutput {
             generation: self.generation,
             refreshed_count: 0,
+            verified_count: 0,
             eligible_count,
             active_count,
             selected,
@@ -2199,6 +2286,407 @@ impl LivePredictionSessionState {
         }
         (required > self.retention_extra).then_some(required)
     }
+
+    fn prediction_is_current(&self, slot: usize) -> bool {
+        self.slot_epochs[slot] == self.prediction_epoch
+    }
+
+    /// Start journaling a refresh or selection call that may predict.
+    fn begin_call(&mut self, undo: Option<&LiveIndexUndoFrame>) -> LiveCallStart {
+        self.call_journal.clear();
+        LiveCallStart {
+            retention_extra: self.retention_extra,
+            target_timestamp: self.target_timestamp,
+            target_day_offset: self.target_day_offset,
+            target_rollover_phase_ms: self.target_rollover_phase_ms,
+            prediction_epoch: self.prediction_epoch,
+            undo_mark: undo.map(LiveIndexUndoFrame::refresh_record_mark),
+        }
+    }
+
+    /// Record a slot's value before the current call first predicts it.
+    fn journal_slot(&mut self, slot: usize) {
+        let value = self.refresh_undo_value(slot);
+        self.call_journal.push((slot, value));
+    }
+
+    /// Return the session to where `start` found it after a failed call.
+    ///
+    /// The journal holds the pre-call value of every slot the call predicted.
+    /// Eligibility depends on `retention_extra`, which the call may have
+    /// changed, so it is recomputed; the ranking is a total order of those
+    /// values, so a rebuild reproduces the pre-call order exactly.
+    /// `epoch_counter` keeps the epochs the failed call issued.
+    fn roll_back_call(&mut self, start: &LiveCallStart, undo: Option<&mut LiveIndexUndoFrame>) {
+        let mut journal = std::mem::take(&mut self.call_journal);
+        for &(slot, value) in journal.iter().rev() {
+            self.restore_refresh_value(slot, value);
+        }
+        journal.clear();
+        self.call_journal = journal;
+        self.retention_extra = start.retention_extra;
+        self.target_timestamp = start.target_timestamp;
+        self.target_day_offset = start.target_day_offset;
+        self.target_rollover_phase_ms = start.target_rollover_phase_ms;
+        self.prediction_epoch = start.prediction_epoch;
+        self.recompute_all_eligibilities();
+        self.rebuild_order();
+        if let (Some(undo), Some(mark)) = (undo, start.undo_mark) {
+            undo.discard_refresh_records_since(mark);
+        }
+    }
+
+    /// Prediction rows for `slots` at the session's stored target.
+    fn build_prediction_inputs(
+        &self,
+        slots: &[usize],
+        inputs: &mut Vec<ReviewInput>,
+    ) -> PyResult<()> {
+        inputs.clear();
+        if let Some(contexts) = self.exact_contexts.as_ref() {
+            let target_timestamp_ms = self.target_timestamp.milliseconds();
+            for &slot in slots {
+                inputs.push(self.candidates[slot].prediction_input_exact(
+                    &contexts[slot],
+                    target_timestamp_ms,
+                    self.target_day_offset,
+                    self.target_rollover_phase_ms,
+                )?);
+            }
+        } else {
+            inputs.extend(slots.iter().map(|&slot| {
+                self.candidates[slot]
+                    .prediction_input_v1(self.target_timestamp.seconds, self.target_day_offset)
+            }));
+        }
+        if let Some(error) = inputs.iter().find_map(live_prediction_input_error) {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Store predictions made at the session's stored target as current.
+    fn apply_predictions(&mut self, slots: &[usize], predictions: &[f64], inputs: &[ReviewInput]) {
+        let epoch = self.prediction_epoch;
+        let query_timestamp_seconds = self.target_timestamp.seconds;
+        let query_day_offset = self.target_day_offset;
+        for ((&slot, &prediction), input) in slots.iter().zip(predictions).zip(inputs) {
+            let candidate = &mut self.candidates[slot];
+            candidate.query_timestamp_seconds = query_timestamp_seconds;
+            candidate.query_day_offset = query_day_offset;
+            candidate.queried_elapsed_days = input.elapsed_days;
+            candidate.queried_elapsed_seconds = input.elapsed_seconds;
+            if let Some(input_exact) = input.exact {
+                let context = &mut self
+                    .exact_contexts
+                    .as_mut()
+                    .expect("exact-clock prediction input belongs to an exact-clock session")[slot];
+                context.query_timestamp_ms = input_exact.review_start_ms;
+                context.query_rollover_phase_ms = input_exact.rollover_phase_ms;
+            }
+            self.predictions[slot] = prediction;
+            self.statuses[slot] = self.statuses[slot].refreshed();
+            self.slot_epochs[slot] = epoch;
+        }
+        for &slot in slots {
+            self.eligibilities[slot] = self.calculate_eligibility(slot);
+        }
+    }
+
+    /// The slots one verification round predicts; empty when every pick is
+    /// current.
+    ///
+    /// The round takes the stale picks in pick order, then the next stale
+    /// active candidates in rank order (the likeliest picks once the stale
+    /// ones move), up to a limit that starts at `refresh_limit` (or the
+    /// number of picks, if larger) and doubles each round (D30). Prediction
+    /// costs less per row in larger batches, so a long walk takes a few large
+    /// rounds rather than many small ones; a round predicts at most about
+    /// twice the rows the walk needs.
+    fn collect_verification_batch(
+        &mut self,
+        output: &LiveRefreshOutput,
+        round: usize,
+        excluded_card_ids: &[i64],
+        excluded: &mut Option<HashSet<i64>>,
+        batch: &mut Vec<usize>,
+    ) {
+        batch.clear();
+        for selection in &output.selected {
+            if let Some(&slot) = self.slot_by_card_id.get(&selection.card_id) {
+                if !self.prediction_is_current(slot) {
+                    batch.push(slot);
+                }
+            }
+        }
+        if batch.is_empty() {
+            return;
+        }
+        let mut limit = self.refresh_limit.max(output.selected.len()).max(1);
+        for _ in 0..round {
+            limit = limit.saturating_mul(2);
+        }
+        if batch.len() >= limit {
+            return;
+        }
+        self.advance_update_mark();
+        let mark = self.update_mark_generation;
+        for &slot in batch.iter() {
+            self.update_marks[slot] = mark;
+        }
+        if excluded.is_none() && !excluded_card_ids.is_empty() {
+            *excluded = Some(excluded_card_ids.iter().copied().collect());
+        }
+        let epoch = self.prediction_epoch;
+        for &slot in &self.ordered_slots {
+            if batch.len() >= limit {
+                break;
+            }
+            if self.statuses[slot] != CandidateStatus::Active
+                || self.slot_epochs[slot] == epoch
+                || self.update_marks[slot] == mark
+                || excluded
+                    .as_ref()
+                    .is_some_and(|set| set.contains(&self.candidates[slot].card_id))
+            {
+                continue;
+            }
+            batch.push(slot);
+        }
+    }
+}
+
+/// What a refresh or selection call restores if it fails part way.
+struct LiveCallStart {
+    retention_extra: f64,
+    target_timestamp: LiveTargetTimestamp,
+    target_day_offset: f64,
+    target_rollover_phase_ms: Option<i64>,
+    prediction_epoch: u64,
+    /// Refresh records in the paired undo frame before the call.
+    undo_mark: Option<usize>,
+}
+
+/// Work done to make every pick rest on a current prediction.
+#[derive(Clone, Copy, Debug, Default)]
+struct LiveVerification {
+    rows: usize,
+    rounds: usize,
+    ns: u128,
+}
+
+/// Choose with `select`, then re-predict every pick whose prediction is not
+/// current at the session's stored target, and choose again, until every pick
+/// rests on a current prediction.
+///
+/// A stored prediction is current when no answer was processed and the target
+/// did not change since it was made. A ranking built from older values can
+/// pick a card that a current value would not rank there; re-predicting the
+/// picks before returning them means a caller never receives, nor records, an
+/// out-of-date value. Each round makes at least one stale pick current and no
+/// prediction goes stale inside the loop, so it ends. On error the caller rolls
+/// the call back through its journal.
+fn select_with_current_predictions<P, S>(
+    state: &mut LivePredictionSessionState,
+    predict: &mut P,
+    mut undo: Option<&mut LiveIndexUndoFrame>,
+    excluded_card_ids: &[i64],
+    mut select: S,
+) -> PyResult<(LiveRefreshOutput, LiveVerification)>
+where
+    P: FnMut(&LivePredictionSessionState, &[ReviewInput]) -> PyResult<Vec<f64>>,
+    S: FnMut(&mut LivePredictionSessionState) -> PyResult<LiveRefreshOutput>,
+{
+    let mut verification = LiveVerification::default();
+    let mut excluded = None;
+    let mut started: Option<Instant> = None;
+    loop {
+        let output = select(state)?;
+        let mut batch = std::mem::take(&mut state.verification_slots_scratch);
+        state.collect_verification_batch(
+            &output,
+            verification.rounds,
+            excluded_card_ids,
+            &mut excluded,
+            &mut batch,
+        );
+        if batch.is_empty() {
+            state.verification_slots_scratch = batch;
+            if let Some(started) = started {
+                verification.ns = started.elapsed().as_nanos();
+            }
+            return Ok((output, verification));
+        }
+        started.get_or_insert_with(Instant::now);
+        // Same stable session order as a refresh's transport.
+        batch.sort_unstable();
+        let mut inputs = std::mem::take(&mut state.input_scratch);
+        let predicted = state
+            .build_prediction_inputs(&batch, &mut inputs)
+            .and_then(|()| predict(state, &inputs))
+            .and_then(|predictions| {
+                if predictions.len() == batch.len() {
+                    Ok(predictions)
+                } else {
+                    Err(py_value_error(format!(
+                        "live verification returned {} predictions for {} candidates",
+                        predictions.len(),
+                        batch.len()
+                    )))
+                }
+            });
+        let predictions = match predicted {
+            Ok(predictions) => predictions,
+            Err(error) => {
+                inputs.clear();
+                state.input_scratch = inputs;
+                batch.clear();
+                state.verification_slots_scratch = batch;
+                return Err(error);
+            }
+        };
+        if let Some(undo) = undo.as_deref_mut() {
+            for &slot in &batch {
+                undo.record_refresh_slot(state, slot);
+            }
+        }
+        for &slot in &batch {
+            state.journal_slot(slot);
+        }
+        state.apply_predictions(&batch, &predictions, &inputs);
+        inputs.clear();
+        state.input_scratch = inputs;
+        state.update_order_after_refresh(&batch, false);
+        verification.rows += batch.len();
+        verification.rounds += 1;
+        batch.clear();
+        state.verification_slots_scratch = batch;
+    }
+}
+
+/// Run a read-only selection, making its picks current first.
+#[allow(clippy::too_many_arguments)]
+fn selection_with_current_predictions<S>(
+    state: &mut LivePredictionSessionState,
+    rnn: &mut NativeRnn,
+    deterministic: &mut FeatureState,
+    features: LiveModelFeatures<'_>,
+    excluded_card_ids: &[i64],
+    mut undo: Option<&mut LiveIndexUndoFrame>,
+    select: S,
+) -> PyResult<LiveRefreshOutput>
+where
+    S: FnMut(&mut LivePredictionSessionState) -> PyResult<LiveRefreshOutput>,
+{
+    let call_start = state.begin_call(undo.as_deref());
+    // A selection fails only on invalid arguments, so on the first call or
+    // never; an error after a selection succeeded is a failed verification.
+    let mut select = select;
+    let mut selected = false;
+    let select = |state: &mut LivePredictionSessionState| {
+        let output = select(state);
+        selected |= output.is_ok();
+        output
+    };
+    let mut predict = |state: &LivePredictionSessionState, inputs: &[ReviewInput]| {
+        predict_live_inputs(
+            state.model_version,
+            state.mode,
+            state.batch_size,
+            state.num_threads,
+            rnn,
+            deterministic,
+            features,
+            inputs,
+        )
+    };
+    match select_with_current_predictions(
+        state,
+        &mut predict,
+        undo.as_deref_mut(),
+        excluded_card_ids,
+        select,
+    ) {
+        Ok((mut output, verification)) => {
+            state.call_journal.clear();
+            if verification.rows > 0 {
+                state.generation = state.generation.wrapping_add(1);
+                output.generation = state.generation;
+                state.profile.selection_verification_calls += 1;
+                state.profile.selection_verified_count += verification.rows as u64;
+                state.profile.selection_verification_rounds += verification.rounds as u64;
+            }
+            output.verified_count = verification.rows;
+            Ok(output)
+        }
+        Err(error) => {
+            if !state.call_journal.is_empty() {
+                state.roll_back_call(&call_start, undo);
+            }
+            if selected {
+                state.profile.failed_selection_verification_calls += 1;
+            }
+            Err(error)
+        }
+    }
+}
+
+/// `current_selection`: the stored ranking's picks, each re-predicted at the
+/// stored target first if its prediction is not current.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn current_selection_live(
+    state: &mut LivePredictionSessionState,
+    rnn: &mut NativeRnn,
+    deterministic: &mut FeatureState,
+    features: LiveModelFeatures<'_>,
+    select_limit: usize,
+    excluded_card_ids: &[i64],
+    undo: Option<&mut LiveIndexUndoFrame>,
+) -> PyResult<LiveRefreshOutput> {
+    selection_with_current_predictions(
+        state,
+        rnn,
+        deterministic,
+        features,
+        excluded_card_ids,
+        undo,
+        |state| Ok(state.current_selection_output(select_limit, excluded_card_ids)),
+    )
+}
+
+/// `mixed_selection` with every normal and random pick current.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mixed_selection_live(
+    state: &mut LivePredictionSessionState,
+    rnn: &mut NativeRnn,
+    deterministic: &mut FeatureState,
+    features: LiveModelFeatures<'_>,
+    select_limit: usize,
+    excluded_card_ids: &[i64],
+    priority_card_ids: &[i64],
+    probability: f64,
+    seed: u64,
+    selection_index: u64,
+    undo: Option<&mut LiveIndexUndoFrame>,
+) -> PyResult<LiveRefreshOutput> {
+    selection_with_current_predictions(
+        state,
+        rnn,
+        deterministic,
+        features,
+        excluded_card_ids,
+        undo,
+        |state| {
+            state.mixed_selection_output(
+                select_limit,
+                excluded_card_ids,
+                priority_card_ids,
+                probability,
+                seed,
+                selection_index,
+            )
+        },
+    )
 }
 
 // SplitMix64, isolated from model RNG. Rejection keeps sampling uniform even
@@ -2238,6 +2726,7 @@ fn tracked_candidate_capacity_bytes(
     statuses: &Vec<CandidateStatus>,
     eligibilities: &Vec<bool>,
     ordered_slots: &Vec<usize>,
+    slot_epochs: &Vec<u64>,
 ) -> usize {
     let vector_bytes = [
         candidates
@@ -2272,6 +2761,9 @@ fn tracked_candidate_capacity_bytes(
         ordered_slots
             .capacity()
             .saturating_mul(std::mem::size_of::<usize>()),
+        slot_epochs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u64>()),
     ]
     .into_iter()
     .fold(0usize, usize::saturating_add);
@@ -2294,7 +2786,7 @@ pub(crate) fn refresh_live_session(
     excluded_card_ids: &[i64],
     excluded_refresh_card_ids: &[i64],
     retention_extra: f64,
-    undo: Option<&mut LiveIndexUndoFrame>,
+    mut undo: Option<&mut LiveIndexUndoFrame>,
 ) -> PyResult<LiveRefreshOutput> {
     features.validate_phase(state.model_version, rollover_phase_ms)?;
     validate_target_time(target_timestamp, target_day_offset)?;
@@ -2308,7 +2800,7 @@ pub(crate) fn refresh_live_session(
     validate_retention_extra(retention_extra)?;
     let target_rollover_phase_ms = match state.model_version {
         ModelVersion::V1 => None,
-        ModelVersion::V2o | ModelVersion::V5o => rollover_phase_ms,
+        ModelVersion::V2o | ModelVersion::V3o => rollover_phase_ms,
     };
 
     let membership_start = Instant::now();
@@ -2380,37 +2872,31 @@ pub(crate) fn refresh_live_session(
     }
 
     let application_start = Instant::now();
+    let call_start = state.begin_call(undo.as_deref());
     let retention_changed = state.retention_extra.to_bits() != retention_extra.to_bits();
-    if let Some(undo) = undo {
-        for &slot in &state.transport_slots {
+    let transport = std::mem::take(&mut state.transport_slots);
+    if let Some(undo) = undo.as_deref_mut() {
+        for &slot in &transport {
             undo.record_refresh_slot(state, slot);
         }
+    }
+    for &slot in &transport {
+        state.journal_slot(slot);
+    }
+    if state.target_differs(
+        target_timestamp,
+        target_day_offset,
+        target_rollover_phase_ms,
+    ) {
+        // Every prediction made at another target is out of date.
+        state.advance_prediction_epoch();
     }
     state.retention_extra = retention_extra;
     state.target_timestamp = target_timestamp;
     state.target_day_offset = target_day_offset;
     state.target_rollover_phase_ms = target_rollover_phase_ms;
-    for ((&slot, &prediction), input) in state.transport_slots.iter().zip(&predictions).zip(&inputs)
-    {
-        let candidate = &mut state.candidates[slot];
-        candidate.query_timestamp_seconds = target_timestamp.seconds;
-        candidate.query_day_offset = target_day_offset;
-        candidate.queried_elapsed_days = input.elapsed_days;
-        candidate.queried_elapsed_seconds = input.elapsed_seconds;
-        if let Some(input_exact) = input.exact {
-            let context = &mut state
-                .exact_contexts
-                .as_mut()
-                .expect("binary-model prediction input belongs to a binary-model session")[slot];
-            context.query_timestamp_ms = input_exact.review_start_ms;
-            context.query_rollover_phase_ms = input_exact.rollover_phase_ms;
-        }
-        state.predictions[slot] = prediction;
-        state.statuses[slot] = state.statuses[slot].refreshed();
-    }
-    for &slot in &state.transport_slots {
-        state.eligibilities[slot] = state.calculate_eligibility(slot);
-    }
+    state.apply_predictions(&transport, &predictions, &inputs);
+    state.transport_slots = transport;
     inputs.clear();
     state.input_scratch = inputs;
     if retention_changed {
@@ -2419,7 +2905,6 @@ pub(crate) fn refresh_live_session(
     let mut updated_slots = std::mem::take(&mut state.commit_slots_scratch);
     updated_slots.clear();
     updated_slots.extend_from_slice(&state.transport_slots);
-    state.commit_refresh_debug();
     let application_ns = application_start.elapsed().as_nanos();
 
     let ordering_start = Instant::now();
@@ -2428,14 +2913,42 @@ pub(crate) fn refresh_live_session(
     state.commit_slots_scratch = updated_slots;
     let ordering_ns = ordering_start.elapsed().as_nanos();
 
+    // Membership came from the previous ranking, so a candidate outside it
+    // can now rank first on a value from before this refresh. Re-predict
+    // such picks before returning them.
     let final_start = Instant::now();
-    let (eligible_count, active_count, selected, next_retention_extra) =
-        if excluded_card_ids.is_empty() {
-            state.final_selection_no_exclusion(select_limit)
-        } else {
-            state.final_selection_marked_exclusion(select_limit, excluded_card_ids)
-        };
-    let final_selection_ns = final_start.elapsed().as_nanos();
+    let mut predict = |state: &LivePredictionSessionState, inputs: &[ReviewInput]| {
+        predict_live_inputs(
+            state.model_version,
+            state.mode,
+            state.batch_size,
+            state.num_threads,
+            rnn,
+            deterministic,
+            features,
+            inputs,
+        )
+    };
+    let (output, verification) = match select_with_current_predictions(
+        state,
+        &mut predict,
+        undo.as_deref_mut(),
+        excluded_card_ids,
+        |state| Ok(state.current_selection_output(select_limit, excluded_card_ids)),
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            state.roll_back_call(&call_start, undo);
+            state.profile.failed_refresh_calls += 1;
+            return Err(error);
+        }
+    };
+    let final_selection_ns = final_start
+        .elapsed()
+        .as_nanos()
+        .saturating_sub(verification.ns);
+    state.call_journal.clear();
+    state.commit_refresh_debug();
     state.generation = state.generation.wrapping_add(1);
 
     let last = LiveRefreshProfile {
@@ -2445,9 +2958,12 @@ pub(crate) fn refresh_live_session(
         application_ns,
         ordering_ns,
         final_selection_ns,
+        verification_ns: verification.ns,
         python_result_ns: 0,
         refreshed_count: predictions.len() as u64,
-        selected_count: selected.len() as u64,
+        verified_count: verification.rows as u64,
+        verification_rounds: verification.rounds as u64,
+        selected_count: output.selected.len() as u64,
         partial_merge_count: u64::from(!full_rebuild),
         full_rebuild_count: u64::from(full_rebuild),
         ..LiveRefreshProfile::default()
@@ -2461,10 +2977,8 @@ pub(crate) fn refresh_live_session(
     Ok(LiveRefreshOutput {
         generation: state.generation,
         refreshed_count: predictions.len(),
-        eligible_count,
-        active_count,
-        selected,
-        next_retention_extra,
+        verified_count: verification.rows,
+        ..output
     })
 }
 
@@ -2513,9 +3027,11 @@ pub(crate) fn initialize_live_session_predictions(
         )));
     }
     let application_start = Instant::now();
+    let epoch = state.prediction_epoch;
     for (slot, prediction) in predictions.into_iter().enumerate() {
         state.predictions[slot] = prediction;
         state.statuses[slot] = CandidateStatus::Active;
+        state.slot_epochs[slot] = epoch;
     }
     state.recompute_all_eligibilities();
     let application_ns = application_start.elapsed().as_nanos();
@@ -2562,6 +3078,7 @@ fn predicted_replacement_from_state(
         features,
     )?;
     replacement.retention_extra = retention_extra;
+    replacement.continue_epochs_from(state);
     let candidate_construction_ns = construction_start.elapsed().as_nanos();
     let mut profile =
         initialize_live_session_predictions(&mut replacement, rnn, deterministic, features)?;
@@ -2599,6 +3116,7 @@ fn predicted_membership_replacement_from_state(
         state.profile.enabled,
     )?;
     replacement.retention_extra = retention_extra;
+    replacement.continue_epochs_from(state);
 
     let mut changed_by_card_id = HashMap::with_capacity(changed_candidates.len());
     for (index, seed) in changed_candidates.iter().enumerate() {
@@ -2716,7 +3234,7 @@ pub(crate) fn reconcile_live_session_candidates(
             target_day_offset,
             match state.model_version {
                 ModelVersion::V1 => None,
-                ModelVersion::V2o | ModelVersion::V5o => rollover_phase_ms,
+                ModelVersion::V2o | ModelVersion::V3o => rollover_phase_ms,
             },
             retention_extra,
         )
@@ -2769,7 +3287,7 @@ pub(crate) fn reconcile_live_session_membership(
             target_day_offset,
             match state.model_version {
                 ModelVersion::V1 => None,
-                ModelVersion::V2o | ModelVersion::V5o => rollover_phase_ms,
+                ModelVersion::V2o | ModelVersion::V3o => rollover_phase_ms,
             },
             retention_extra,
         )
@@ -2845,6 +3363,7 @@ fn candidate_value_from_seed(
         random_key: seed.random_key,
         status: CandidateStatus::PendingRefresh,
         eligible,
+        epoch: 0,
     })
 }
 
@@ -3046,8 +3565,9 @@ fn predict_live_inputs(
     inputs: &[ReviewInput],
 ) -> PyResult<Vec<f64>> {
     match model_version {
-        ModelVersion::V2o => v2o::predict(rnn, features.v2o, inputs, batch_size, num_threads, mode),
-        ModelVersion::V5o => v5o::predict(rnn, features.v5o, inputs, batch_size, num_threads, mode),
+        ModelVersion::V2o | ModelVersion::V3o => {
+            v2o::predict(rnn, features.v2o, inputs, batch_size, num_threads, mode)
+        }
         ModelVersion::V1 => match mode {
             LivePredictionMode::Oracle | LivePredictionMode::Fast => predict_review_inputs_cpu(
                 rnn,
@@ -3085,14 +3605,15 @@ fn validate_model_target(
     if model_version == ModelVersion::V1 {
         return Ok(());
     }
-    let phase =
-        rollover_phase_ms.ok_or_else(|| py_value_error("V5o Live requires rollover_phase_ms"))?;
+    let label = model_version.label();
+    let phase = rollover_phase_ms
+        .ok_or_else(|| py_value_error(format!("{label} Live requires rollover_phase_ms")))?;
     if !(0..ROLLOVER_PHASE_PERIOD_MS).contains(&phase)
-        || day_offset != v5o::day(timestamp.milliseconds(), phase) as f64
+        || day_offset != v2o::day(timestamp.milliseconds(), phase) as f64
     {
-        return Err(py_value_error(
-            "V5o Live day must be derived from the exact target and canonical rollover phase",
-        ));
+        return Err(py_value_error(format!(
+            "{label} Live day must be derived from the exact target and canonical rollover phase"
+        )));
     }
     Ok(())
 }
@@ -3750,6 +4271,350 @@ mod tests {
         assert_eq!(current.update_marks, vec![0; old_seeds.len()]);
         assert!(current.last_membership_slots.is_empty());
         assert!(current.last_transport_slots.is_empty());
+    }
+
+    /// `activate`, with every prediction current at the session's epoch.
+    fn activate_current(state: &mut LivePredictionSessionState, predictions: &[f64]) {
+        activate(state, predictions);
+        let epoch = state.prediction_epoch;
+        state.slot_epochs.fill(epoch);
+    }
+
+    /// The membership step of `refresh_live_session` at the stored target.
+    fn refresh_cards(state: &mut LivePredictionSessionState, fresh: &[(i64, f64)]) {
+        let slots: Vec<usize> = fresh
+            .iter()
+            .map(|(card_id, _)| state.slot_by_card_id[card_id])
+            .collect();
+        let values: Vec<f64> = fresh.iter().map(|&(_, value)| value).collect();
+        let mut inputs = Vec::new();
+        state.build_prediction_inputs(&slots, &mut inputs).unwrap();
+        state.apply_predictions(&slots, &values, &inputs);
+        state.update_order_after_refresh(&slots, false);
+    }
+
+    fn picks(output: &LiveRefreshOutput) -> Vec<(i64, f64)> {
+        output
+            .selected
+            .iter()
+            .map(|selection| (selection.card_id, selection.retrievability))
+            .collect()
+    }
+
+    #[test]
+    fn a_pick_on_a_value_from_before_the_latest_answer_is_repredicted() {
+        // Ascending order picks the lowest retrievability below 0.9.
+        let seeds: Vec<_> = (1..=4).map(|id| seed(id, 2.0, 0.9, 0.9, 0)).collect();
+        let mut live = state(&seeds, LiveOrder::RetrievabilityAscending, 2);
+        activate_current(&mut live, &[0.50, 0.55, 0.60, 0.65]);
+        // An answer leaves every stored value out of date. The refresh then
+        // re-predicts only cards 2 and 3, which rise past card 1's old value,
+        // so the stored ranking picks card 1 on its value from before.
+        live.advance_prediction_epoch();
+        refresh_cards(&mut live, &[(2, 0.70), (3, 0.75)]);
+        assert_eq!(
+            picks(&live.current_selection_output(1, &[])),
+            vec![(1, 0.50)]
+        );
+
+        // After the answer, card 1 is 0.80 and card 4 0.68: card 4 is the pick.
+        let fresh = HashMap::from([(1, 0.80), (4, 0.68)]);
+        let mut calls = Vec::new();
+        let mut predict = |_: &LivePredictionSessionState, inputs: &[ReviewInput]| {
+            calls.push(inputs.iter().map(|input| input.card_id).collect::<Vec<_>>());
+            Ok(inputs.iter().map(|input| fresh[&input.card_id]).collect())
+        };
+        let (output, verification) =
+            select_with_current_predictions(&mut live, &mut predict, None, &[], |state| {
+                Ok(state.current_selection_output(1, &[]))
+            })
+            .unwrap();
+        assert_eq!(picks(&output), vec![(4, 0.68)]);
+        // One round of refresh_limit (2) rows: the stale pick, then the next
+        // stale card in rank order.
+        assert_eq!(calls, vec![vec![1, 4]]);
+        assert_eq!((verification.rows, verification.rounds), (2, 1));
+        assert!((0..4).all(|slot| live.prediction_is_current(slot)));
+        assert_eq!(
+            live.candidate(4).unwrap().query_timestamp_seconds,
+            live.target_timestamp.seconds
+        );
+    }
+
+    #[test]
+    fn current_picks_are_returned_without_predicting() {
+        let seeds: Vec<_> = (1..=4).map(|id| seed(id, 2.0, 0.9, 0.9, 0)).collect();
+        let mut live = state(&seeds, LiveOrder::RetrievabilityAscending, 2);
+        activate_current(&mut live, &[0.50, 0.55, 0.60, 0.65]);
+        live.advance_prediction_epoch();
+        refresh_cards(&mut live, &[(1, 0.52), (2, 0.56)]);
+        let mut predict =
+            |_: &LivePredictionSessionState, _: &[ReviewInput]| -> PyResult<Vec<f64>> {
+                panic!("current picks must not be predicted again")
+            };
+        let (output, verification) =
+            select_with_current_predictions(&mut live, &mut predict, None, &[], |state| {
+                Ok(state.current_selection_output(2, &[]))
+            })
+            .unwrap();
+        assert_eq!(picks(&output), vec![(1, 0.52), (2, 0.56)]);
+        assert_eq!((verification.rows, verification.rounds), (0, 0));
+    }
+
+    #[test]
+    fn verification_rounds_start_at_the_refresh_limit_and_double_past_it() {
+        // Only card 12 is current; every other card's fresh value ranks after it.
+        let seeds: Vec<_> = (1..=12).map(|id| seed(id, 2.0, 0.95, 0.95, 0)).collect();
+        let mut live = state(&seeds, LiveOrder::RetrievabilityAscending, 3);
+        let mut values: Vec<f64> = (1..=11).map(|id| id as f64 / 20.0).collect();
+        values.push(0.85);
+        activate_current(&mut live, &values);
+        live.advance_prediction_epoch();
+        refresh_cards(&mut live, &[(12, 0.85)]);
+        let mut batches = Vec::new();
+        let mut predict = |_: &LivePredictionSessionState, inputs: &[ReviewInput]| {
+            batches.push(inputs.iter().map(|input| input.card_id).collect::<Vec<_>>());
+            Ok(inputs
+                .iter()
+                .map(|input| 0.86 + input.card_id as f64 / 1_000.0)
+                .collect())
+        };
+        let (output, verification) =
+            select_with_current_predictions(&mut live, &mut predict, None, &[], |state| {
+                Ok(state.current_selection_output(1, &[]))
+            })
+            .unwrap();
+        assert_eq!(picks(&output), vec![(12, 0.85)]);
+        // The stale pick plus the next stale cards in rank order, in rounds of
+        // refresh_limit (3), then 6, then up to 12, of which two cards remain.
+        assert_eq!(
+            batches,
+            vec![vec![1, 2, 3], vec![4, 5, 6, 7, 8, 9], vec![10, 11]]
+        );
+        assert_eq!((verification.rows, verification.rounds), (11, 3));
+    }
+
+    #[test]
+    fn verification_extension_skips_caller_exclusions_and_inactive_cards() {
+        let seeds: Vec<_> = (1..=6).map(|id| seed(id, 2.0, 0.9, 0.9, 0)).collect();
+        let mut live = state(&seeds, LiveOrder::RetrievabilityAscending, 2);
+        activate_current(&mut live, &[0.10, 0.20, 0.30, 0.40, 0.50, 0.60]);
+        live.advance_prediction_epoch();
+        refresh_cards(&mut live, &[(1, 0.10)]);
+        live.statuses[2] = CandidateStatus::Excluded;
+        let mut batches = Vec::new();
+        let mut predict = |_: &LivePredictionSessionState, inputs: &[ReviewInput]| {
+            batches.push(inputs.iter().map(|input| input.card_id).collect::<Vec<_>>());
+            Ok(inputs
+                .iter()
+                .map(|input| input.card_id as f64 / 100.0)
+                .collect())
+        };
+        // Picks: card 1 (current) and card 4 (stale). The round's second place
+        // goes past card 2 (excluded by the caller) and card 3 (excluded
+        // status) to card 5.
+        let (output, _) =
+            select_with_current_predictions(&mut live, &mut predict, None, &[2], |state| {
+                Ok(state.current_selection_output(2, &[2]))
+            })
+            .unwrap();
+        assert_eq!(picks(&output), vec![(4, 0.04), (5, 0.05)]);
+        assert_eq!(batches, vec![vec![4, 5]]);
+        assert!(!live.prediction_is_current(1));
+        assert!(!live.prediction_is_current(2));
+        assert!(!live.prediction_is_current(5));
+    }
+
+    #[test]
+    fn random_picks_are_repredicted_and_still_drawn() {
+        let seeds: Vec<_> = (1..=6).map(|id| seed(id, 2.0, 0.9, 0.9, 0)).collect();
+        let mut live = state(&seeds, LiveOrder::RetrievabilityAscending, 6);
+        activate_current(&mut live, &[0.50, 0.55, 0.60, 0.65, 0.70, 0.75]);
+        live.advance_prediction_epoch();
+        let before = live
+            .mixed_selection_output(2, &[], &[], 1.0, 5489, 7)
+            .unwrap();
+        assert!(before.selected.iter().all(|value| value.randomly_selected));
+        let mut predict = |_: &LivePredictionSessionState, inputs: &[ReviewInput]| {
+            Ok(inputs
+                .iter()
+                .map(|input| 0.30 + input.card_id as f64 / 100.0)
+                .collect())
+        };
+        let (output, verification) =
+            select_with_current_predictions(&mut live, &mut predict, None, &[], |state| {
+                state.mixed_selection_output(2, &[], &[], 1.0, 5489, 7)
+            })
+            .unwrap();
+        let drawn: Vec<i64> = before.selected.iter().map(|value| value.card_id).collect();
+        assert_eq!(
+            output
+                .selected
+                .iter()
+                .map(|value| value.card_id)
+                .collect::<Vec<_>>(),
+            drawn
+        );
+        for value in &output.selected {
+            assert!(value.randomly_selected);
+            assert_eq!(value.retrievability, 0.30 + value.card_id as f64 / 100.0);
+            assert!(live.prediction_is_current(live.slot_by_card_id[&value.card_id]));
+        }
+        // The round fills up to refresh_limit (6) with the other stale cards.
+        assert_eq!((verification.rows, verification.rounds), (6, 1));
+    }
+
+    #[test]
+    fn answer_makes_values_stale_and_undo_makes_them_current_again() {
+        let seeds: Vec<_> = (1..=4).map(|id| seed(id, 2.0, 0.9, 0.9, 0)).collect();
+        let mut live = state(&seeds, LiveOrder::RetrievabilityAscending, 4);
+        activate_current(&mut live, &[0.50, 0.55, 0.60, 0.65]);
+        let original_predictions = live.predictions.clone();
+        let original_order = live.ordered_slots.clone();
+        let original_epoch = live.prediction_epoch;
+
+        let mut frame = live.begin_answer_undo(0);
+        live.apply_answer(0, &seeds[0].row, true);
+        assert_ne!(live.prediction_epoch, original_epoch);
+        assert!((0..4).all(|slot| !live.prediction_is_current(slot)));
+        // A selection after the answer re-predicts its picks and records them.
+        let mut predict = |_: &LivePredictionSessionState, inputs: &[ReviewInput]| {
+            Ok(inputs.iter().map(|_| 0.40).collect())
+        };
+        let (output, _) = select_with_current_predictions(
+            &mut live,
+            &mut predict,
+            Some(&mut frame),
+            &[],
+            |state| Ok(state.current_selection_output(2, &[])),
+        )
+        .unwrap();
+        assert_eq!(picks(&output), vec![(2, 0.40), (3, 0.40)]);
+        let answered_epoch = live.prediction_epoch;
+
+        live.restore_undo(frame).unwrap();
+        assert_eq!(live.prediction_epoch, original_epoch);
+        assert!((0..4).all(|slot| live.prediction_is_current(slot)));
+        assert_eq!(live.predictions, original_predictions);
+        assert_eq!(live.ordered_slots, original_order);
+
+        // A later answer never reissues an epoch from before the undo.
+        let _frame = live.begin_answer_undo(1);
+        live.apply_answer(1, &seeds[1].row, true);
+        assert!(live.prediction_epoch > answered_epoch);
+    }
+
+    #[test]
+    fn undo_recomputes_eligibility_recorded_under_another_retention_extra() {
+        // One value makes every card eligible and the other makes none.
+        for (target, other) in [(0.9, -0.9), (0.0, 0.9)] {
+            let seeds: Vec<_> = (1..=6).map(|id| seed(id, 2.0, target, target, 0)).collect();
+            let mut live = state(&seeds, LiveOrder::RetrievabilityAscending, 6);
+            activate_current(&mut live, &[0.50, 0.55, 0.60, 0.65, 0.70, 0.75]);
+            let original_flags = live.eligibilities.clone();
+            let original_order = live.ordered_slots.clone();
+            assert_eq!(original_flags, vec![target > 0.0; 6]);
+
+            let mut frame = live.begin_answer_undo(0);
+            live.apply_answer(0, &seeds[0].row, true);
+            live.set_retention_extra(other, Some(&mut frame)).unwrap();
+            // Slot 1 is recorded as a refreshed card, slot 2 as a full
+            // candidate, and slot 3 as the first and then the second.
+            frame.record_refresh_slot(&live, 1);
+            frame.record_slot(&live, 2);
+            frame.record_refresh_slot(&live, 3);
+            frame.record_slot(&live, 3);
+            live.set_retention_extra(0.0, Some(&mut frame)).unwrap();
+            let mut inputs = Vec::new();
+            live.build_prediction_inputs(&[1, 2, 3], &mut inputs)
+                .unwrap();
+            live.apply_predictions(&[1, 2, 3], &[0.95, 0.96, 0.97], &inputs);
+            live.rebuild_order();
+
+            live.restore_undo(frame).unwrap();
+            assert_eq!(live.eligibilities, original_flags);
+            assert_eq!(live.ordered_slots, original_order);
+        }
+    }
+
+    #[test]
+    fn a_failed_verification_round_rolls_the_whole_call_back() {
+        let seeds: Vec<_> = (1..=4).map(|id| seed(id, 2.0, 0.9, 0.9, 0)).collect();
+        let mut live = state(&seeds, LiveOrder::RetrievabilityAscending, 2);
+        activate_current(&mut live, &[0.50, 0.55, 0.60, 0.65]);
+        let mut frame = live.begin_answer_undo(3);
+        live.apply_answer(3, &seeds[3].row, true);
+        let observe = |live: &LivePredictionSessionState| {
+            (
+                live.predictions
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                live.slot_epochs.clone(),
+                live.eligibilities.clone(),
+                live.statuses.clone(),
+                live.ordered_slots.clone(),
+                live.prediction_epoch,
+                live.retention_extra.to_bits(),
+                live.target_day_offset.to_bits(),
+                live.target_timestamp,
+            )
+        };
+        let before = observe(&live);
+        let records_before = frame.refresh_record_mark();
+
+        // As refresh_live_session does: journal the membership, move to a new
+        // target and retention, store the membership's values, then verify.
+        let start = live.begin_call(Some(&frame));
+        for slot in [1, 2] {
+            frame.record_refresh_slot(&live, slot);
+            live.journal_slot(slot);
+        }
+        live.advance_prediction_epoch();
+        live.retention_extra = 0.05;
+        live.target_day_offset += 0.5;
+        live.target_timestamp = v1_target(live.target_timestamp.seconds + 43_200.0);
+        let mut inputs = Vec::new();
+        live.build_prediction_inputs(&[1, 2], &mut inputs).unwrap();
+        live.apply_predictions(&[1, 2], &[0.70, 0.75], &inputs);
+        live.recompute_all_eligibilities();
+        live.rebuild_order();
+        // Card 1 is now picked on its old value, and predicting it fails.
+        let mut predict = |_: &LivePredictionSessionState,
+                           _: &[ReviewInput]|
+         -> PyResult<Vec<f64>> { Err(py_value_error("device lost")) };
+        let failed = select_with_current_predictions(
+            &mut live,
+            &mut predict,
+            Some(&mut frame),
+            &[],
+            |state| Ok(state.current_selection_output(1, &[])),
+        );
+        assert!(failed.is_err());
+        live.roll_back_call(&start, Some(&mut frame));
+
+        assert_eq!(observe(&live), before);
+        assert_eq!(frame.refresh_record_mark(), records_before);
+        assert!(live.call_journal.is_empty());
+    }
+
+    #[test]
+    fn replacement_universes_never_reuse_an_epoch() {
+        let seeds: Vec<_> = (1..=3).map(|id| seed(id, 2.0, 0.9, 0.9, 0)).collect();
+        let mut previous = state(&seeds, LiveOrder::RetrievabilityAscending, 3);
+        previous.advance_prediction_epoch();
+        previous.advance_prediction_epoch();
+        let mut replacement = state(&seeds, LiveOrder::RetrievabilityAscending, 3);
+        replacement.continue_epochs_from(&previous);
+        assert!(replacement.prediction_epoch > previous.epoch_counter);
+        // Undoing the replacement restores the old universe's epochs but keeps
+        // the counter, so the next answer gets an epoch never issued before.
+        let issued = replacement.epoch_counter;
+        let previous_epoch = previous.prediction_epoch;
+        replacement.restore_reconciliation_undo_state(previous.into_reconciliation_undo_state());
+        assert_eq!(replacement.prediction_epoch, previous_epoch);
+        replacement.advance_prediction_epoch();
+        assert!(replacement.prediction_epoch > issued);
     }
 
     #[test]

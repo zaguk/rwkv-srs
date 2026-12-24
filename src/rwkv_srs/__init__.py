@@ -28,7 +28,6 @@ from rwkv_srs.live import (
 from rwkv_srs.prediction_batch import PredictionBatch
 from rwkv_srs.review_batch import ReviewBatch
 from rwkv_srs.v2o_batch import V2oReviewBatch, V2oRowKind
-from rwkv_srs.v5o_batch import V5oReviewBatch, V5oRowKind
 
 
 def _load_backend_attr(name: str) -> Any:
@@ -77,7 +76,7 @@ def check_checkpoint_history_consistency(
 ) -> bool:
     """Compare a snapshot with a Rust checkpoint without loading its state.
 
-    V2o needs ``cards`` and ``decks``, the tables ``rebuild_collection``
+    V2o and V3o need ``cards`` and ``decks``, the tables ``rebuild_collection``
     takes; see :func:`checkpoint_history_mismatch`.
     """
     return (
@@ -92,10 +91,10 @@ def checkpoint_history_mismatch(
     """Say how a snapshot differs from a Rust checkpoint's history.
 
     ``None``: it matches. ``"rows"``: the reviews differ. ``"catalog"`` (V2o
-    only): the reviews match, but ``cards`` and ``decks`` place a card with
+    and V3o): the reviews match, but ``cards`` and ``decks`` place a card with
     committed reviews otherwise than when they were processed: another note,
     home deck or preset, no cards row, or another order among its note's
-    cards. Reads only the checkpoint's metadata.
+    cards; for V3o also another creation block. Reads only the checkpoint's metadata.
     """
     from rwkv_srs.backends.rust import (
         checkpoint_history_mismatch as rust_checkpoint_history_mismatch,
@@ -144,8 +143,6 @@ __all__ = [
     "ReviewBatch",
     "V2oReviewBatch",
     "V2oRowKind",
-    "V5oReviewBatch",
-    "V5oRowKind",
     "LiveCandidateSeed",
     "LiveCandidateSnapshot",
     "LiveCandidateStatus",

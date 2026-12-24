@@ -33,7 +33,7 @@ class ModelCapabilities:
     """Immutable behavior advertised by one validated model artifact.
 
     ``output_kind`` is a stable machine-readable identifier.  It distinguishes
-    the V1 curve/rating heads from V5o's immediate binary Pass probability
+    the V1 curve/rating heads from V2o's immediate binary Pass probability
     without making callers infer behavior from tensor shapes or filenames.
     """
 
@@ -242,27 +242,6 @@ _V1_HISTORY_FINGERPRINT_SCHEMA = _HistoryFingerprintSchema(
     integer_fields=frozenset(_HISTORY_INTEGER_FIELDS),
     float_fields=frozenset(_HISTORY_FLOAT_FIELDS),
 )
-_V5O_HISTORY_FINGERPRINT_SCHEMA = _HistoryFingerprintSchema(
-    version=3,
-    canonicalization="rwkv-p-v5o-review-le-v1",
-    fields=(
-        "review_id",
-        "card_id",
-        "note_id",
-        "deck_id",
-        "preset_id",
-        "card_creation_ms",
-        "review_start_ms",
-        "review_finish_ms",
-        "duration_ms",
-        "source_ordinal",
-        "rollover_phase_ms",
-        "rating",
-        "is_original_first_review",
-    ),
-    integer_fields=frozenset(),  # V5o serialization is native fixed-width LE, not JSON.
-    float_fields=frozenset(),
-)
 
 
 # Version 2 adds a second chain over the catalog placement of each committed
@@ -278,13 +257,30 @@ _V2O_HISTORY_FINGERPRINT_SCHEMA = _HistoryFingerprintSchema(
 )
 
 
+# V3o reads V2o's raw rows and has its own chains (version 1). Its catalog
+# chain also covers each committed row's creation block; see
+# ``rwkv_srs.backends._v2o``.
+_V3O_HISTORY_FINGERPRINT_SCHEMA = _HistoryFingerprintSchema(
+    version=1,
+    canonicalization="rwkv-p-v3o-revlog-le-v1",
+    fields=("id", "cid", "ease", "time", "type", "factor"),
+    integer_fields=frozenset(),  # Fixed-width LE, as V2o's.
+    float_fields=frozenset(),
+)
+
+# The models that take V2o's raw collection inputs (revlog rows, cards and
+# decks tables) and share its public dispatch.
+_RAW_COLLECTION_MODEL_VERSIONS = frozenset({"v2o", "v3o"})
+_MODEL_LABELS = {"v1": "V1", "v2o": "V2o", "v3o": "V3o"}
+
+
 def _history_fingerprint_schema(model_version: str) -> _HistoryFingerprintSchema:
     if model_version == "v1":
         return _V1_HISTORY_FINGERPRINT_SCHEMA
     if model_version == "v2o":
         return _V2O_HISTORY_FINGERPRINT_SCHEMA
-    if model_version == "v5o":
-        return _V5O_HISTORY_FINGERPRINT_SCHEMA
+    if model_version == "v3o":
+        return _V3O_HISTORY_FINGERPRINT_SCHEMA
     raise ValueError(f"Unsupported model version {model_version!r}.")
 
 
@@ -319,15 +315,18 @@ class _CheckpointCardScope:
         *,
         model_version: str = "v1",
     ) -> _CheckpointCardScope:
-        if model_version not in {"v1", "v5o", "v2o"}:
+        if model_version not in {"v1", "v2o", "v3o"}:
             raise ValueError(f"Unsupported model version {model_version!r}.")
         ids: dict[str, set[int]] = {field: set() for field in _CHECKPOINT_CARD_COLUMNS}
-        if model_version == "v2o":
+        if model_version in _RAW_COLLECTION_MODEL_VERSIONS:
             # V2o selects by card ID; the native restore resolves each card's
-            # note, deck and preset entities from the checkpoint's own state.
+            # note, deck and preset entities (and V3o's creation block) from
+            # the checkpoint's own state.
             for card in cards:
                 if not isinstance(card, Mapping) or "card_id" not in card:
-                    raise ValueError("V2o cards= rows need a card_id.")
+                    raise ValueError(
+                        f"{_MODEL_LABELS[model_version]} cards= rows need a card_id."
+                    )
                 ids["card_id"].add(_checkpoint_required_id(card["card_id"], "card_id"))
             return cls(
                 card_ids=frozenset(ids["card_id"]),
@@ -341,24 +340,11 @@ class _CheckpointCardScope:
             _require_columns(row, _CHECKPOINT_CARD_COLUMNS)
             card_id = _checkpoint_required_id(row["card_id"], "card_id")
             ids["card_id"].add(card_id)
-            if model_version == "v1":
-                ids["note_id"].add(
-                    _checkpoint_optional_id(row["note_id"], "note_id", card_id=card_id)
-                )
-                ids["deck_id"].add(_checkpoint_optional_id(row["deck_id"], "deck_id"))
-                ids["preset_id"].add(
-                    _checkpoint_optional_id(row["preset_id"], "preset_id")
-                )
-                continue
-
-            # V5o retain missing note state per selected card and shared
-            # missing deck/preset state separately. These sets therefore hold
-            # only genuine present identities: manufacturing V1 sentinels here
-            # would both collide with real IDs and can overflow near i64::MAX.
-            for field in ("note_id", "deck_id", "preset_id"):
-                value = _unwrap_scalar(row[field])
-                if not _is_missing(value):
-                    ids[field].add(_checkpoint_required_id(value, field))
+            ids["note_id"].add(
+                _checkpoint_optional_id(row["note_id"], "note_id", card_id=card_id)
+            )
+            ids["deck_id"].add(_checkpoint_optional_id(row["deck_id"], "deck_id"))
+            ids["preset_id"].add(_checkpoint_optional_id(row["preset_id"], "preset_id"))
         return cls(
             card_ids=frozenset(ids["card_id"]),
             note_ids=frozenset(ids["note_id"]),
@@ -374,7 +360,7 @@ class _CheckpointCardScope:
         *,
         model_version: str = "v1",
     ) -> _CheckpointCardScope:
-        if model_version not in {"v1", "v5o"}:
+        if model_version != "v1":
             raise ValueError(f"Unsupported model version {model_version!r}.")
         expected = {
             "card_ids": "card_id",
@@ -420,37 +406,21 @@ class _CheckpointCardScope:
     def require_review(self, row: Mapping[str, Any]) -> None:
         _require_columns(row, _CHECKPOINT_CARD_COLUMNS)
         card_id = _checkpoint_required_id(row["card_id"], "card_id")
-        if self.model_version in {"v5o"}:
-            identities: dict[str, tuple[int, frozenset[int]]] = {
-                "card_id": (card_id, self.card_ids)
-            }
-            for field, available in (
-                ("note_id", self.note_ids),
-                ("deck_id", self.deck_ids),
-                ("preset_id", self.preset_ids),
-            ):
-                value = _unwrap_scalar(row[field])
-                if not _is_missing(value):
-                    identities[field] = (
-                        _checkpoint_required_id(value, field),
-                        available,
-                    )
-        else:
-            identities = {
-                "card_id": (card_id, self.card_ids),
-                "note_id": (
-                    _checkpoint_optional_id(row["note_id"], "note_id", card_id=card_id),
-                    self.note_ids,
-                ),
-                "deck_id": (
-                    _checkpoint_optional_id(row["deck_id"], "deck_id"),
-                    self.deck_ids,
-                ),
-                "preset_id": (
-                    _checkpoint_optional_id(row["preset_id"], "preset_id"),
-                    self.preset_ids,
-                ),
-            }
+        identities: dict[str, tuple[int, frozenset[int]]] = {
+            "card_id": (card_id, self.card_ids),
+            "note_id": (
+                _checkpoint_optional_id(row["note_id"], "note_id", card_id=card_id),
+                self.note_ids,
+            ),
+            "deck_id": (
+                _checkpoint_optional_id(row["deck_id"], "deck_id"),
+                self.deck_ids,
+            ),
+            "preset_id": (
+                _checkpoint_optional_id(row["preset_id"], "preset_id"),
+                self.preset_ids,
+            ),
+        }
         unavailable = [
             f"{field}={identity}"
             for field, (identity, available) in identities.items()
@@ -565,22 +535,22 @@ def _require_columns(row: Mapping[str, Any], columns: tuple[str, ...]) -> None:
 
 
 def _signed_i64(value: Any, field: str) -> int:
-    """Normalize one required V5o integer without accepting bools or NaNs."""
+    """Normalize one required integer without accepting bools or NaNs."""
 
     value = _unwrap_scalar(value)
     if isinstance(value, bool):
-        raise TypeError(f"V5o review field {field!r} must be an integer, not bool.")
+        raise TypeError(f"Review field {field!r} must be an integer, not bool.")
     if isinstance(value, numbers.Integral):
         result = int(value)
     elif isinstance(value, numbers.Real):
         numeric = float(value)
         if not math.isfinite(numeric) or not numeric.is_integer():
-            raise ValueError(f"V5o review field {field!r} must be an integer.")
+            raise ValueError(f"Review field {field!r} must be an integer.")
         result = int(numeric)
     else:
-        raise TypeError(f"V5o review field {field!r} must be an integer.")
+        raise TypeError(f"Review field {field!r} must be an integer.")
     if result < _SIGNED_I64_MIN or result > _SIGNED_I64_MAX:
-        raise OverflowError(f"V5o review field {field!r} must fit signed 64-bit.")
+        raise OverflowError(f"Review field {field!r} must fit signed 64-bit.")
     return result
 
 
@@ -588,7 +558,7 @@ def _validate_rollover_phase_ms(value: Any) -> int:
     result = _signed_i64(value, "rollover_phase_ms")
     if not 0 <= result < _ROLLOVER_PHASE_PERIOD_MS:
         raise ValueError(
-            "V5o review field 'rollover_phase_ms' must be in "
+            "Review field 'rollover_phase_ms' must be in "
             f"[0, {_ROLLOVER_PHASE_PERIOD_MS})."
         )
     return result
@@ -718,31 +688,12 @@ def _fingerprint_reviews(
     count = 0
     last_review_id = None
 
-    if model_version == "v2o":
+    if model_version in _RAW_COLLECTION_MODEL_VERSIONS:
         # A V2o fingerprint also depends on the snapshot's cards and decks.
         raise ValueError(
-            "V2o history is fingerprinted with its catalog; "
+            f"{_MODEL_LABELS[model_version]} history is fingerprinted with its catalog; "
             "use the history checks with cards= and decks=."
         )
-
-    if model_version == "v5o":
-        from rwkv_srs.v5o_batch import V5oReviewBatch
-
-        batch = (
-            reviews
-            if isinstance(reviews, V5oReviewBatch)
-            else V5oReviewBatch(islice(reviews, limit), kind="answer")
-        )
-        count, last_review_id, digest = batch._native_batch.history_prefix(limit)
-        return {
-            "version": schema.version,
-            "algorithm": _HISTORY_FINGERPRINT_ALGORITHM,
-            "canonicalization": schema.canonicalization,
-            "fields": list(schema.fields),
-            "last_review_id": last_review_id,
-            "processed_review_count": count,
-            "digest": digest,
-        }
 
     # Bound the iterator itself. Checking ``count`` inside a normal ``for``
     # loop obtains one extra item before the loop body can break, which is
@@ -783,8 +734,6 @@ def _canonical_review_bytes(
     *,
     schema: _HistoryFingerprintSchema = _V1_HISTORY_FINGERPRINT_SCHEMA,
 ) -> bytes:
-    if schema is _V5O_HISTORY_FINGERPRINT_SCHEMA:
-        raise ValueError("V5o history uses native fixed-width serialization, not JSON.")
     record = {
         field: _canonical_review_value(field, row[field], schema=schema)
         for field in schema.fields

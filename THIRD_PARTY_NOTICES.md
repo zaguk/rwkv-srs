@@ -23,7 +23,7 @@ This inventory was generated from `rust/rwkv-srs-cpu/Cargo.lock`. It covers the
 complete locked graph, including target-specific dependencies for supported
 Linux, macOS, and Windows builds; an individual wheel can contain a subset.
 
-- Cargo.lock SHA-256: `8d00a7b8cb6e98f33f1aed48d3da77e4d21f8f492b53717067ed748e01f38c8b`
+- Cargo.lock SHA-256: `eeecb5f8a6bb260ed73ec10ae821bf819bec8cb762f6e513b2eaff5be695725f`
 - Third-party packages: 183
 - Unique bundled license/notice texts: 109
 

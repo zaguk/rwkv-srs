@@ -1,4 +1,9 @@
-"""V2o public dispatch; lifecycle publication stays shared with the Rust facade."""
+"""V2o public dispatch; lifecycle publication stays shared with the Rust facade.
+
+V3o takes V2o's inputs unchanged (raw revlog rows, cards and decks tables,
+card and time queries) and is dispatched here too. Its creation blocks are
+derived natively from the same tables; no caller supplies one.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +17,7 @@ from rwkv_srs._api_core import (
     GpuError,
     _CHECKPOINT_VERSION,
     _INITIAL_HISTORY_DIGEST,
+    _MODEL_LABELS,
     _validate_fingerprint_metadata,
     UndoUnavailableError,
     _validate_batch_size,
@@ -375,12 +381,24 @@ def rebuild_collection(
     num_threads: int | None,
     _return_predictions: bool = False,
     _qualification: tuple[Any, Any] | None = None,
+    _qualification_blocks: Mapping[int, int] | None = None,
 ) -> int | tuple[int, list[float]]:
     """``_return_predictions`` also returns the replay's query probabilities
     (model-row order); ``_qualification`` injects frozen (identity, baselines)
-    draws. Both are qualification hooks, not public API."""
+    draws. ``_qualification_blocks`` (V3o) replaces the block rule over every
+    card with a mapping that gives each card's block label. All three are
+    qualification hooks, not public API."""
     mode = state_mode(runtime, mode, "rebuild_collection")
     identity, baselines = _qualification or (None, None)
+    block_table = None
+    if _qualification_blocks is not None:
+        pairs = array("q")
+        for card_id, label in _qualification_blocks.items():
+            pairs.append(card_id)
+            pairs.append(label)
+        if sys.byteorder != "little":
+            pairs.byteswap()
+        block_table = pairs.tobytes()
     _validate_num_threads(num_threads)
     if type(rollover_phase_ms) is bool or not isinstance(rollover_phase_ms, int):
         raise TypeError("rollover_phase_ms must be an integer.")
@@ -389,10 +407,10 @@ def rebuild_collection(
     batch = as_batch(revlog, "revlog")
     cards_bytes, decks_bytes = pack_cards(cards), pack_decks(decks)
     before = runtime._mutation_publication_snapshot()
-    old_scope, old_backing = runtime._state_scope, runtime._backing_checkpoint_path
+    old_scope, old_backing = runtime._state_scope, runtime._backing_checkpoint
 
     def restore_scope() -> None:
-        runtime._state_scope, runtime._backing_checkpoint_path = old_scope, old_backing
+        runtime._state_scope, runtime._backing_checkpoint = old_scope, old_backing
 
     token = runtime._rnn.begin_mutation()
     try:
@@ -407,6 +425,7 @@ def rebuild_collection(
                 _return_predictions,
                 identity,
                 baselines,
+                block_table,
             )
         )
         runtime.last_review_id = last_id
@@ -414,7 +433,7 @@ def rebuild_collection(
         runtime._history_digest = digest
         runtime._undo_metadata_stack = deque()
         runtime._state_scope = None
-        runtime._backing_checkpoint_path = None
+        runtime._backing_checkpoint = None
         runtime._prepare_process_publication(count, None)
     except BaseException as exc:
         if runtime._abort_native_mutation(token, before):
@@ -472,27 +491,61 @@ CATALOG_FIELDS = (
     "note_first_batch",
 )
 
+# V3o's chains have their own names. Its catalog chain covers every committed
+# row, also a row of a card without a cards row, and adds two values after
+# ``cid``: ``block_id``, the key of the card's creation block, and ``placed``
+# (1 when the card had a cards row, and then the five placement values follow
+# as in V2o; 0 otherwise, followed by five zeros).
+#
+# A block's key is the ID of the first card that committed a row in it. A
+# snapshot is given the keys a rebuild of it would assign: the block rule over
+# every card of ``cards`` and every deleted card with committed rows, named in
+# the order the cards first commit. Two histories of the same rows therefore
+# have the same keys exactly when they group the cards with committed rows
+# the same way. Cards without committed rows have no key and do not count.
+V3O_CATALOG_CANONICALIZATION = "rwkv-p-v3o-catalog-le-v1"
+V3O_CATALOG_FIELDS = (
+    "id",
+    "cid",
+    "block_id",
+    "placed",
+    "note_id",
+    "deck_id",
+    "preset_id",
+    "note_rank",
+    "note_first_batch",
+)
+
 HistoryMismatch = Literal["rows", "catalog"]
 
 
-def history_fingerprint(base: dict[str, Any], catalog_digest: str) -> dict[str, Any]:
+def _catalog_chain(model_version: str) -> tuple[str, tuple[str, ...]]:
+    if model_version == "v3o":
+        return V3O_CATALOG_CANONICALIZATION, V3O_CATALOG_FIELDS
+    return CATALOG_CANONICALIZATION, CATALOG_FIELDS
+
+
+def history_fingerprint(
+    base: dict[str, Any], catalog_digest: str, *, model_version: str = "v2o"
+) -> dict[str, Any]:
     """The facade's rows fingerprint with the catalog chain added."""
+    canonicalization, fields = _catalog_chain(model_version)
     return {
         **base,
-        "catalog_canonicalization": CATALOG_CANONICALIZATION,
-        "catalog_fields": list(CATALOG_FIELDS),
+        "catalog_canonicalization": canonicalization,
+        "catalog_fields": list(fields),
         "catalog_digest": catalog_digest,
     }
 
 
 def snapshot_fingerprint(
-    rows: Any, limit: int, cards: Any, decks: Any
+    rows: Any, limit: int, cards: Any, decks: Any, *, model_version: str = "v2o"
 ) -> tuple[int, int | None, str, str]:
     """(count, last revlog id, rows digest, catalog digest) of the first
     ``limit`` raw rows under a snapshot's catalog, as a rebuild computes it."""
     if cards is None or decks is None:
         raise ValueError(
-            "A V2o history check needs the snapshot's catalog: pass cards= and "
+            f"A {_MODEL_LABELS[model_version]} history check needs the snapshot's catalog: pass cards= and "
             "decks=, the tables rebuild_collection takes."
         )
     batch = as_batch(
@@ -503,17 +556,28 @@ def snapshot_fingerprint(
 
     # Rows are compared in processing order however they are listed.
     return _native.v2o_history_fingerprint(
-        batch.to_bytes(), limit, pack_cards(cards), pack_decks(decks)
+        batch.to_bytes(),
+        limit,
+        pack_cards(cards),
+        pack_decks(decks),
+        model_version == "v3o",
     )
 
 
 def history_mismatch(
-    expected: tuple[int, int | None, str, str], rows: Any, cards: Any, decks: Any
+    expected: tuple[int, int | None, str, str],
+    rows: Any,
+    cards: Any,
+    decks: Any,
+    *,
+    model_version: str = "v2o",
 ) -> HistoryMismatch | None:
     """Compare a snapshot with a stored fingerprint (count, last revlog id,
     rows digest, catalog digest): the part that differs, or ``None``."""
     count, last_id, digest, catalog_digest = expected
-    actual = snapshot_fingerprint(rows, count, cards, decks)
+    actual = snapshot_fingerprint(
+        rows, count, cards, decks, model_version=model_version
+    )
     if actual[:3] != (count, last_id, digest):
         return "rows"
     if actual[3] != catalog_digest:
@@ -539,47 +603,49 @@ def checkpoint_catalog_digest(metadata: dict[str, Any]) -> str:
     return metadata["history_fingerprint"]["catalog_digest"]
 
 
-def checkpoint_history(metadata: dict[str, Any]) -> tuple[int | None, int, str]:
+def checkpoint_history(
+    metadata: dict[str, Any], *, model_version: str = "v2o"
+) -> tuple[int | None, int, str]:
     """Validate the facade metadata before native payload/state validation."""
+    label = _MODEL_LABELS[model_version]
     if (
         type(metadata.get("version")) is not int
         or metadata["version"] != _CHECKPOINT_VERSION
     ):
-        raise ValueError("Unsupported V2o checkpoint metadata version.")
+        raise ValueError(f"Unsupported {label} checkpoint metadata version.")
     history = metadata.get("history_fingerprint")
     if not isinstance(history, dict):
-        raise ValueError("V2o checkpoint requires a history_fingerprint object.")
-    if history.get("version") == 1:
+        raise ValueError(f"{label} checkpoint requires a history_fingerprint object.")
+    if model_version == "v2o" and history.get("version") == 1:
         raise ValueError(
             "This V2o checkpoint holds history fingerprint version 1, which "
             "does not record the notes, decks and presets its reviews were "
             "processed under; this build reads only version 2. Build it again "
             "with rebuild_collection."
         )
-    _validate_fingerprint_metadata(history, model_version="v2o")
-    if history.get(
-        "catalog_canonicalization"
-    ) != CATALOG_CANONICALIZATION or history.get("catalog_fields") != list(
-        CATALOG_FIELDS
-    ):
-        raise ValueError("Unsupported V2o history fingerprint catalog chain.")
+    _validate_fingerprint_metadata(history, model_version=model_version)
+    canonicalization, fields = _catalog_chain(model_version)
+    if history.get("catalog_canonicalization") != canonicalization or history.get(
+        "catalog_fields"
+    ) != list(fields):
+        raise ValueError(f"Unsupported {label} history fingerprint catalog chain.")
     count, last_id, digest = (
         history.get(k) for k in ("processed_review_count", "last_review_id", "digest")
     )
     catalog_digest = history.get("catalog_digest")
     if type(count) is not int or not 0 <= count < 2**64:
         raise ValueError(
-            "V2o checkpoint review count must be an unsigned-64-bit integer."
+            f"{label} checkpoint review count must be an unsigned-64-bit integer."
         )
     if last_id is not None and (
         type(last_id) is not int or not -(2**63) <= last_id < 2**63
     ):
         raise ValueError(
-            "V2o checkpoint last_review_id must be a signed-64-bit integer or null."
+            f"{label} checkpoint last_review_id must be a signed-64-bit integer or null."
         )
     if not _is_digest(digest) or not _is_digest(catalog_digest):
         raise ValueError(
-            "V2o checkpoint digests must be lowercase SHA-256 hexadecimal."
+            f"{label} checkpoint digests must be lowercase SHA-256 hexadecimal."
         )
     if (count == 0) != (last_id is None) or (
         count == 0
@@ -588,12 +654,12 @@ def checkpoint_history(metadata: dict[str, Any]) -> tuple[int | None, int, str]:
             or catalog_digest != _INITIAL_HISTORY_DIGEST
         )
     ):
-        raise ValueError("V2o checkpoint empty-history metadata is inconsistent.")
+        raise ValueError(f"{label} checkpoint empty-history metadata is inconsistent.")
     if (
         metadata.get("processed_review_count") != count
         or metadata.get("last_review_id") != last_id
     ):
-        raise ValueError("V2o checkpoint root/history metadata disagree.")
+        raise ValueError(f"{label} checkpoint root/history metadata disagree.")
     return last_id, count, digest
 
 

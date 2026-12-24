@@ -15,6 +15,7 @@ use crate::model_weights::{
     LayerNormWeights, LinearWeights, Rwkv7RnnLayerWeights, SrsRwkvRnnWeights,
 };
 use crate::ops::f32_tensor_data;
+use crate::weights::{MemoryUpdate, StreamKind, ROUND_ROBIN_SIX_STREAMS, STACKED_FIVE_STREAMS};
 
 const INVALID_OFFSET: u32 = u32::MAX;
 const CHANNELS: usize = 128;
@@ -22,6 +23,53 @@ pub(super) const FEATURE_DIM: usize = 92;
 const STATE_LAYER_ELEMENTS: usize = 128 + 4 * 32 * 32 + 128;
 const INITIAL_UPLOAD_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const EXTRA_VALUES_PER_ROW: usize = 448;
+/// Lanes of a row that reduce a normalization's sums (`REDUCTION_LANES`).
+const NORM_REDUCTION_LANES: usize = 64;
+/// The most recurrent streams a predictor serves (V3o's six).
+const MAX_STREAMS: usize = 6;
+
+/// Entity keys of prediction rows: card, note, deck and preset per row, and
+/// each row's creation block for a model with a block stream (V3o).
+#[derive(Clone, Copy)]
+pub(super) struct GpuRowKeys<'a> {
+    pub(super) ids: &'a [ReviewIds],
+    pub(super) blocks: Option<&'a [i64]>,
+}
+
+impl<'a> GpuRowKeys<'a> {
+    /// Rows of a model without a block stream.
+    pub(super) fn ids(ids: &'a [ReviewIds]) -> Self {
+        Self { ids, blocks: None }
+    }
+
+    pub(super) fn len(self) -> usize {
+        self.ids.len()
+    }
+
+    pub(super) fn is_empty(self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// The row's creation block. Rows without one share the key 0.
+    fn block(self, row: usize) -> i64 {
+        self.blocks.map_or(0, |blocks| blocks[row])
+    }
+
+    pub(super) fn split_at(self, midpoint: usize) -> (Self, Self) {
+        let (left, right) = self.ids.split_at(midpoint);
+        let blocks = self.blocks.map(|blocks| blocks.split_at(midpoint));
+        (
+            Self {
+                ids: left,
+                blocks: blocks.map(|blocks| blocks.0),
+            },
+            Self {
+                ids: right,
+                blocks: blocks.map(|blocks| blocks.1),
+            },
+        )
+    }
+}
 const AMD_VENDOR_ID: u32 = 0x1002;
 const AMD_LEGACY_LANE_ROWS: std::ops::RangeInclusive<usize> = 1_792..=2_112;
 const GPU_PRECISION_ENV_VAR: &str = "RWKV_SRS_GPU_PRECISION";
@@ -95,6 +143,46 @@ pub(super) fn compile_public_prediction_math<T>(
         reasons.join("; ")
     )
 }
+/// Rows of a checked call that are compared with the CPU.
+const HALF_MATH_CHECK_ROWS: usize = 8;
+/// Half and CPU results differ by about 0.001 at most on the histories
+/// measured; a failed normalization moves most rows by 0.1 or more.
+pub(super) const HALF_MATH_CHECK_TOLERANCE: f64 = 0.02;
+
+/// Evenly spaced rows of a call, at most `HALF_MATH_CHECK_ROWS`.
+fn half_math_check_rows(rows: usize) -> Vec<usize> {
+    let count = rows.min(HALF_MATH_CHECK_ROWS);
+    (0..count).map(|index| index * rows / count).collect()
+}
+
+/// The largest difference between two results and the number of rows beyond
+/// `HALF_MATH_CHECK_TOLERANCE`. A value that is not a number counts as beyond.
+pub(super) fn half_math_disagreement(gpu: &[f64], cpu: &[f64]) -> (f64, usize) {
+    let mut largest = 0.0_f64;
+    let mut disagreeing = usize::from(gpu.len() != cpu.len());
+    for (gpu, cpu) in gpu.iter().zip(cpu) {
+        let difference = (gpu - cpu).abs();
+        if difference.is_nan() || difference > HALF_MATH_CHECK_TOLERANCE {
+            disagreeing += 1;
+        }
+        largest = largest.max(difference);
+    }
+    (largest, disagreeing)
+}
+
+/// After half arithmetic was rejected: FP32 GPU arithmetic must agree with
+/// the CPU on the same rows, or the call fails as a GPU execution error.
+pub(super) fn require_gpu_agreement(gpu: &[f64], cpu: &[f64]) -> Result<()> {
+    let (largest, disagreeing) = half_math_disagreement(gpu, cpu);
+    ensure!(
+        disagreeing == 0,
+        "GPU prediction disagrees with the CPU on {disagreeing} of {} checked rows also with \
+         FP32 arithmetic (largest difference {largest:.4}, allowed {HALF_MATH_CHECK_TOLERANCE})",
+        gpu.len()
+    );
+    Ok(())
+}
+
 const ORDERED_SLOT_CACHE_MAX_BATCHES: usize = 16;
 const ORDERED_SLOT_CACHE_MAX_ROWS: usize = 131_072;
 const SHARED_ROWS_MIN_ROWS: usize = 2_048;
@@ -272,7 +360,7 @@ fn replace_exactly(mut source: String, replacements: &[(&str, String)]) -> Resul
     Ok(source)
 }
 
-/// Flat feature transport shared by V1 and V5o. The caller supplies any trailing
+/// Flat feature transport. The caller supplies any trailing
 /// zero padding needed by the shader or GPU copy alignment; row layout is not
 /// changed. This does not choose canonical-state precision or prediction math.
 pub(super) fn bulk_half_feature_upload(source: &[f32], padded_elements: usize) -> Vec<f16> {
@@ -451,6 +539,13 @@ impl GpuPrecision {
         Ok(())
     }
 
+    /// Half-arithmetic kernels take their normalization statistics in FP32
+    /// (`gpu_predict_half_norm.wgsl`). The legacy control keeps the half
+    /// statistics every half kernel had before, to compare against.
+    fn fp32_statistics(self) -> bool {
+        self.half_math() && self != Self::FullF16LegacyNorm
+    }
+
     fn balanced_half_projections(self) -> bool {
         self.half_math() && self != Self::FullF16Serial
     }
@@ -623,30 +718,20 @@ fn cooperative_thin_projection(
 }
 
 /// Fuse read-only query preparation into K/V normalization, reusing dead decay
-/// scratch. V5o's established FP32 specialization and the opt-in V1 half
-/// experiment share these guarded transformations; ordinary V1 is unchanged.
-pub(super) fn prepare_shared_recurrent_queries(
-    mut shared: String,
-    half_readout: bool,
-) -> Result<String> {
+/// scratch: the half kernels with `fused_queries()`.
+fn prepare_shared_recurrent_queries(mut shared: String) -> Result<String> {
     let normalize_scales = r#"        let k_scale = extra[row_extra_base + AUX_OFFSET + head];
         let v_scale = extra[row_extra_base + AUX_OFFSET + HEADS + head];
         index = 0u;"#;
     let normalize_scales_with_readout = r#"        let k_scale = extra[row_extra_base + AUX_OFFSET + head];
         let v_scale = extra[row_extra_base + AUX_OFFSET + HEADS + head];
-        var key_readout = 0.0;
+        var key_readout: Math = 0.0;
         index = 0u;"#;
     ensure!(
         shared.contains(normalize_scales),
         "internal shared K/V normalization schedule changed"
     );
-    let normalize_scales_with_readout = if half_readout {
-        normalize_scales_with_readout
-            .replace("var key_readout = 0.0;", "var key_readout: Math = 0.0;")
-    } else {
-        normalize_scales_with_readout.to_owned()
-    };
-    shared = shared.replacen(normalize_scales, &normalize_scales_with_readout, 1);
+    shared = shared.replacen(normalize_scales, normalize_scales_with_readout, 1);
     let normalize_stores = r#"            norm_values[row_small_base + channel] = deformed;
             tmp0[k_index] = deformed * a;
             tmp0[v_index] = tmp0[v_index] / v_norm * v_scale;
@@ -695,7 +780,7 @@ fn shared_recurrent_output("#;
         let row_large_base = slot * LARGE_STRIDE;
         let row_extra_base = slot * EXTRA_STRIDE;
         let base = head * HEAD_SIZE;
-        var key_readout: f32 = 0.0;
+        var key_readout: Math = 0.0;
         var index = 0u;
         loop {
             if (index >= HEAD_SIZE) { break; }
@@ -711,16 +796,11 @@ fn shared_recurrent_output("#;
     workgroupBarrier();
 
 "#;
-    let repeated_readout = if half_readout {
-        repeated_readout.replace("f32", "Math")
-    } else {
-        repeated_readout.to_owned()
-    };
     ensure!(
-        shared.contains(&repeated_readout),
+        shared.contains(repeated_readout),
         "internal shared recurrent readout schedule changed"
     );
-    shared = shared.replacen(&repeated_readout, "", 1);
+    shared = shared.replacen(repeated_readout, "", 1);
     let repeated_query = r#"                let query = bounded_product2(
                     tmp1[row_large_base + D_OFFSET + vector_channel],
                     tmp0[row_large_base + R_OFFSET + vector_channel],
@@ -733,22 +813,20 @@ fn shared_recurrent_output("#;
         "internal shared recurrent query expression changed"
     );
     shared = shared.replacen(repeated_query, prepared_query, 1);
-    if half_readout {
-        let repeated_query4 = r#"                    let d = row_large_base + D_OFFSET + c;
+    let repeated_query4 = r#"                    let d = row_large_base + D_OFFSET + c;
                     let r = row_large_base + R_OFFSET + c;
                     let k = row_small_base + c;
                     let query4 = vec4<Math>(tmp1[d], tmp1[d + 1u], tmp1[d + 2u], tmp1[d + 3u])
                         * vec4<Math>(tmp0[r], tmp0[r + 1u], tmp0[r + 2u], tmp0[r + 3u])
                         - extra[row_extra_base + AUX_OFFSET + head]
                             * vec4<Math>(norm_values[k], norm_values[k + 1u], norm_values[k + 2u], norm_values[k + 3u]);"#;
-        let prepared_query4 = r#"                    let d = row_large_base + D_OFFSET + c;
+    let prepared_query4 = r#"                    let d = row_large_base + D_OFFSET + c;
                     let query4 = vec4<Math>(tmp1[d], tmp1[d + 1u], tmp1[d + 2u], tmp1[d + 3u]);"#;
-        ensure!(
-            shared.matches(repeated_query4).count() == 1,
-            "internal shared half recurrent query expression changed"
-        );
-        shared = shared.replacen(repeated_query4, prepared_query4, 1);
-    }
+    ensure!(
+        shared.matches(repeated_query4).count() == 1,
+        "internal shared half recurrent query expression changed"
+    );
+    shared = shared.replacen(repeated_query4, prepared_query4, 1);
     Ok(shared)
 }
 
@@ -894,6 +972,12 @@ struct PackedModel {
     features_norm: PackedNorm,
     features_output: PackedLinear,
     layers: Vec<Vec<PackedLayer>>,
+    /// A row's `(stream, layer)` visits in execution order.
+    visits: Vec<(usize, usize)>,
+    /// The block stream's index, for a model that has one (V3o).
+    block_stream: Option<usize>,
+    /// The memory update of the model's time-mixing layers.
+    memory_update: MemoryUpdate,
     prehead_norm: PackedNorm,
     head_p: PackedLinear,
     p_linear: PackedLinear,
@@ -914,9 +998,18 @@ pub(super) struct PredictionShaderLayout {
 
 impl PackedModel {
     fn from_weights(weights: &SrsRwkvRnnWeights) -> Result<Self> {
+        // The shader addresses the streams by position: V1's and V2o's five,
+        // or V3o's six with the block stream fourth.
+        let block_stream = weights.layout.stream(StreamKind::Block);
         ensure!(
-            weights.rwkv_modules.len() == 5,
-            "GPU predictor requires five RWKV modules, got {}",
+            weights.rwkv_modules.len() == weights.layout.kinds.len()
+                && weights.layout.kinds
+                    == if block_stream.is_some() {
+                        ROUND_ROBIN_SIX_STREAMS.kinds
+                    } else {
+                        STACKED_FIVE_STREAMS.kinds
+                    },
+            "GPU predictor requires five RWKV modules, or six with a block stream, got {}",
             weights.rwkv_modules.len()
         );
         let mut packer = WeightPacker::default();
@@ -955,6 +1048,9 @@ impl PackedModel {
             features_norm,
             features_output,
             layers,
+            visits: weights.visits.clone(),
+            block_stream,
+            memory_update: weights.layout.memory_update,
             prehead_norm,
             head_p,
             p_linear,
@@ -968,7 +1064,7 @@ impl PackedModel {
         precision: GpuPrecision,
         kernel: PredictionKernel,
     ) -> Result<String> {
-        PredictionShaderLayout {
+        let source = PredictionShaderLayout {
             feature_stride: self.feature_stride,
             features_input: self.features_input,
             features_norm: self.features_norm,
@@ -977,34 +1073,462 @@ impl PackedModel {
             head_p: self.head_p,
             p_linear: self.p_linear,
         }
-        .shader_source(rows_per_group, lanes_per_row, precision, kernel)
+        .shader_source(rows_per_group, lanes_per_row, precision, kernel)?;
+        let shared_rows = kernel == PredictionKernel::SharedRows2;
+        let source = match self.block_stream {
+            None => source,
+            Some(_) => {
+                six_stream_prediction_shader(source, self.visits.len(), lanes_per_row, shared_rows)?
+            }
+        };
+        match self.memory_update {
+            MemoryUpdate::Rwkv7 => Ok(source),
+            MemoryUpdate::SymmetricErase => symmetric_erase_prediction_shader(
+                source,
+                shared_rows,
+                shared_rows && precision.cooperative_kv(),
+            ),
+        }
     }
 
+    /// The streams the predictor keeps state for.
+    fn streams(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// One entry per visit, in execution order: the shader runs the table
+    /// from its first entry to its last. V1's and V2o's visits are each
+    /// stream's stack in turn.
     fn layer_metadata(&self) -> Vec<GpuLayerMeta> {
-        let mut metadata = Vec::new();
-        for (module_index, layers) in self.layers.iter().enumerate() {
-            let entity_stride = (layers.len() * STATE_LAYER_ELEMENTS) as u32;
-            for (local_layer, layer) in layers.iter().copied().enumerate() {
-                metadata.push(layer.gpu_meta(
+        self.visits
+            .iter()
+            .map(|&(module_index, local_layer)| {
+                let layers = &self.layers[module_index];
+                layers[local_layer].gpu_meta(
                     module_index as u32,
-                    entity_stride,
+                    (layers.len() * STATE_LAYER_ELEMENTS) as u32,
                     local_layer as u32,
-                ));
-            }
-        }
-        metadata
+                )
+            })
+            .collect()
     }
 }
 
-impl PredictionShaderLayout {
-    pub(super) fn shared_half_source(&self, precision: GpuPrecision) -> Result<String> {
+/// The prediction shader with the symmetric erase as each layer's memory
+/// update (`MemoryUpdate::SymmetricErase`, V3o), from RWKV-7's text.
+///
+/// The shader computes RWKV-7's read-out and bonus term from a row's
+/// receptance `r`, its key `a kd` and its deformed key `kd`. Given
+/// `sqrt(a) r` for the receptance and `c = sqrt(a) kd` for both keys, the same
+/// text computes the symmetric erase's read-out, `S (w (sqrt(a) r) - (c .
+/// sqrt(a) r) c) + v (c . sqrt(a) r)`, and the bonus term keeps its value:
+/// `(sqrt(a) r) c = r (a kd)` in every channel. So only the step that
+/// normalizes the key changes, in each kernel. V1's and V2o's text is
+/// untouched.
+fn symmetric_erase_prediction_shader(
+    mut source: String,
+    shared_rows: bool,
+    cooperative_kv: bool,
+) -> Result<String> {
+    let mut replace = |old: &str, new: &str, count: usize| -> Result<()> {
         ensure!(
-            precision.half_math(),
-            "half shader requires FP16 arithmetic"
+            source.matches(old).count() == count,
+            "GPU prediction shader template changed: expected {count} of {old:?}"
         );
-        self.shader_source(2, 128, precision, PredictionKernel::SharedRows2)
-    }
+        source = source.replace(old, new);
+        Ok(())
+    };
+    // The one-row kernel is always in the text. A lane owns a head here, so
+    // it may rewrite that head's receptance.
+    replace(
+        "            let deformed = tmp0[k_index] / k_norm * k_scale;\n            \
+         let a = tmp1[a_index];\n            \
+         norm_values[small_base + channel] = deformed;\n",
+        "            let erase_root = sqrt(tmp1[a_index]);\n            \
+         tmp0[large_base + R_OFFSET + channel] *= erase_root;\n            \
+         let deformed = tmp0[k_index] / k_norm * k_scale * erase_root;\n            \
+         let a: Math = 1.0;\n            \
+         norm_values[small_base + channel] = deformed;\n",
+        1,
+    )?;
+    // The two-row kernel's own normalization, unless the cooperative half
+    // one replaced it.
+    replace(
+        "            let deformed = tmp0[k_index] / k_norm * k_scale;\n            \
+         let a = tmp1[a_index];\n            \
+         norm_values[row_small_base + channel] = deformed;\n",
+        "            let erase_root = sqrt(tmp1[a_index]);\n            \
+         tmp0[row_large_base + R_OFFSET + channel] *= erase_root;\n            \
+         let deformed = tmp0[k_index] / k_norm * k_scale * erase_root;\n            \
+         let a: Math = 1.0;\n            \
+         norm_values[row_small_base + channel] = deformed;\n",
+        usize::from(shared_rows && !cooperative_kv),
+    )?;
+    // The cooperative half normalization: a lane owns one channel.
+    replace(
+        "        let deformed = k / k_norm * k_scale;\n        \
+         let deformed_key = deformed * tmp1[row_large_base + A_OFFSET + channel];\n        \
+         let readout = tmp0[row_large_base + R_OFFSET + channel];\n",
+        "        let erase_root = sqrt(tmp1[row_large_base + A_OFFSET + channel]);\n        \
+         let deformed = k / k_norm * k_scale * erase_root;\n        \
+         let deformed_key = deformed;\n        \
+         let readout = tmp0[row_large_base + R_OFFSET + channel] * erase_root;\n        \
+         tmp0[row_large_base + R_OFFSET + channel] = readout;\n",
+        usize::from(cooperative_kv),
+    )?;
+    Ok(source)
+}
 
+/// The prediction shader for V3o's six streams, from the five-stream text.
+///
+/// The streams are card, deck, note, block, preset and user, and their layers
+/// interleave, so three things differ from V1 and V2o: the block stream has
+/// its own state buffer and slot, the layer table holds every visit, and each
+/// stream keeps its own value residual between its visits. A lane reads only
+/// the residual channels it wrote, so the residuals are private to the
+/// invocation and need no workgroup storage. V1's and V2o's text is untouched.
+fn six_stream_prediction_shader(
+    mut source: String,
+    visits: usize,
+    lanes_per_row: usize,
+    shared_rows: bool,
+) -> Result<String> {
+    fn replace(source: &mut String, old: &str, new: &str, count: usize) -> Result<()> {
+        ensure!(
+            source.matches(old).count() == count,
+            "GPU prediction shader template changed: expected {count} of {old:?}"
+        );
+        *source = source.replace(old, new);
+        Ok(())
+    }
+    ensure!(
+        lanes_per_row > 0 && CHANNELS % lanes_per_row == 0,
+        "GPU prediction lanes must divide the channels"
+    );
+    // Channels per lane in the one-row kernel; the shared kernel's 128 lanes
+    // own one channel of each of its two rows.
+    let own_channels = CHANNELS / lanes_per_row;
+    let carried = (MAX_STREAMS * own_channels).max(if shared_rows { 2 * MAX_STREAMS } else { 0 });
+    let kernels = if shared_rows { 2 } else { 1 };
+
+    replace(
+        &mut source,
+        "    layers: array<LayerMeta, 16>,",
+        &format!("    layers: array<LayerMeta, {visits}>,"),
+        1,
+    )?;
+    replace(
+        &mut source,
+        "if (layer_index >= 16u) { break; }",
+        &format!("if (layer_index >= {visits}u) {{ break; }}"),
+        kernels,
+    )?;
+    replace(
+        &mut source,
+        "@group(0) @binding(9)\nvar<storage, read> model_metadata: ModelMetadata;\n",
+        &format!(
+            "@group(0) @binding(9)\nvar<storage, read> model_metadata: ModelMetadata;\n\
+             @group(0) @binding(10)\nvar<storage, read> block_states: array<f16>;\n\
+             var<private> stream_v0: array<Math, {carried}>;\n"
+        ),
+        1,
+    )?;
+    replace(
+        &mut source,
+        "        case 3u: { return preset_states[offset]; }\n",
+        "        case 3u: { return block_states[offset]; }\n        case 4u: { return preset_states[offset]; }\n",
+        1,
+    )?;
+
+    // One-row kernel: six slots per row, and the stream's own residual.
+    for slot in 1..5 {
+        replace(
+            &mut source,
+            &format!("    let slot{slot} = query_slots[row * 5u + {slot}u];"),
+            &format!("    let slot{slot} = query_slots[row * 6u + {slot}u];"),
+            1,
+        )?;
+    }
+    replace(
+        &mut source,
+        "    let slot0 = query_slots[row * 5u];",
+        "    let slot0 = query_slots[row * 6u];\n    let slot5 = query_slots[row * 6u + 5u];",
+        1,
+    )?;
+    replace(
+        &mut source,
+        "        var state_slot = slot4;\n",
+        "        var state_slot = slot5;\n",
+        1,
+    )?;
+    replace(
+        &mut source,
+        "            case 3u: { state_slot = slot3; }\n",
+        "            case 3u: { state_slot = slot3; }\n            case 4u: { state_slot = slot4; }\n",
+        1,
+    )?;
+    replace(
+        &mut source,
+        "extra[extra_base + V0_OFFSET + channel]",
+        &format!("stream_v0[module_index * {own_channels}u + channel / LANES_PER_ROW]"),
+        2,
+    )?;
+    // Layer 0 writes the residual before any later layer of the stream reads
+    // it; the shared scratch region V1 clears is not used.
+    replace(
+        &mut source,
+        "        if (layer_info.local_layer == 0u) {\n            clear_v0(lane);\n        }\n",
+        "",
+        1,
+    )?;
+
+    if shared_rows {
+        for row in 0..2 {
+            for slot in 1..5 {
+                replace(
+                    &mut source,
+                    &format!("    let row{row}_slot{slot} = query_slots[row{row} * 5u + {slot}u];"),
+                    &format!("    let row{row}_slot{slot} = query_slots[row{row} * 6u + {slot}u];"),
+                    1,
+                )?;
+            }
+            replace(
+                &mut source,
+                &format!("    let row{row}_slot0 = query_slots[row{row} * 5u];"),
+                &format!(
+                    "    let row{row}_slot0 = query_slots[row{row} * 6u];\n    \
+                     let row{row}_slot5 = query_slots[row{row} * 6u + 5u];"
+                ),
+                1,
+            )?;
+            replace(
+                &mut source,
+                &format!("        var state_slot{row} = row{row}_slot4;\n"),
+                &format!("        var state_slot{row} = row{row}_slot5;\n"),
+                1,
+            )?;
+        }
+        replace(
+            &mut source,
+            "            case 3u: {\n                state_slot0 = row0_slot3;\n                state_slot1 = row1_slot3;\n            }\n",
+            "            case 3u: {\n                state_slot0 = row0_slot3;\n                state_slot1 = row1_slot3;\n            }\n            \
+             case 4u: {\n                state_slot0 = row0_slot4;\n                state_slot1 = row1_slot4;\n            }\n",
+            1,
+        )?;
+        for (old, new) in [
+            (
+                "fn shared_store_v_and_v0(lane: u32)",
+                "fn shared_store_v_and_v0(module_index: u32, lane: u32)",
+            ),
+            (
+                "shared_store_v_and_v0(lane);",
+                "shared_store_v_and_v0(module_index, lane);",
+            ),
+            (
+                "fn shared_combine_v(lane: u32)",
+                "fn shared_combine_v(module_index: u32, lane: u32)",
+            ),
+            (
+                "shared_combine_v(lane);",
+                "shared_combine_v(module_index, lane);",
+            ),
+        ] {
+            replace(&mut source, old, new, 1)?;
+        }
+        replace(
+            &mut source,
+            "extra[V0_OFFSET + channel]",
+            "stream_v0[module_index]",
+            2,
+        )?;
+        replace(
+            &mut source,
+            "extra[EXTRA_STRIDE + V0_OFFSET + channel]",
+            &format!("stream_v0[{MAX_STREAMS}u + module_index]"),
+            2,
+        )?;
+    }
+    Ok(source)
+}
+
+/// Replaces the function that starts at `start` and ends where `next` begins.
+fn replace_shader_function(
+    source: &mut String,
+    start: &str,
+    next: &str,
+    replacement: &str,
+) -> Result<()> {
+    ensure!(
+        source.matches(start).count() == 1,
+        "GPU prediction shader template changed: expected one {start:?}"
+    );
+    let begin = source.find(start).context("checked above")?;
+    let end = begin
+        + source[begin..]
+            .find(next)
+            .with_context(|| format!("GPU prediction shader template changed: no {next:?}"))?;
+    source.replace_range(begin..end, replacement);
+    Ok(())
+}
+
+/// Inserts `addition` after the template's one `line`.
+fn insert_after_shader_line(source: &mut String, line: &str, addition: &str) -> Result<()> {
+    ensure!(
+        source.matches(line).count() == 1,
+        "GPU prediction shader template changed: expected one {line:?}"
+    );
+    let end = source.find(line).context("checked above")? + line.len();
+    source.insert_str(end, addition);
+    Ok(())
+}
+
+/// Replaces, inside the function that starts at `function`, the lines from
+/// `first` up to `after`.
+fn replace_shader_block(
+    source: &mut String,
+    function: &str,
+    first: &str,
+    after: &str,
+    replacement: &str,
+) -> Result<()> {
+    ensure!(
+        source.matches(function).count() == 1,
+        "GPU prediction shader template changed: expected one {function:?}"
+    );
+    let function_begin = source.find(function).context("checked above")?;
+    let function_end = source[function_begin..]
+        .find("\n}\n")
+        .map_or(source.len(), |end| function_begin + end);
+    let body = &source[function_begin..function_end];
+    let begin = function_begin
+        + body
+            .find(first)
+            .with_context(|| format!("GPU prediction shader template changed: no {first:?}"))?;
+    let end = begin
+        + source[begin..function_end]
+            .find(after)
+            .with_context(|| format!("GPU prediction shader template changed: no {after:?}"))?;
+    source.replace_range(begin..end, replacement);
+    Ok(())
+}
+
+/// Diagnostic fault injection into the kernels with FP32 statistics, to show
+/// on a working GPU that the self-check answers a failing one:
+/// `collapse` makes every layer normalization return its bias (what an
+/// infinite half variance did), `non-finite` reports every row's final
+/// statistics as not finite.
+const GPU_HALF_FAULT_ENV_VAR: &str = "RWKV_SRS_GPU_HALF_FAULT";
+
+fn inject_half_fault(source: String, kernel_functions: bool) -> Result<String> {
+    let fault = match std::env::var(GPU_HALF_FAULT_ENV_VAR) {
+        Err(std::env::VarError::NotPresent) => return Ok(source),
+        Ok(value) => value,
+        Err(error) => bail!("could not read {GPU_HALF_FAULT_ENV_VAR}: {error}"),
+    };
+    let (healthy, faulty) = match fault.as_str() {
+        "" => return Ok(source),
+        "collapse" => (
+            "let inverse_std = inverseSqrt(half_norm_partials[partials] / f32(count) + 0.00001);",
+            "let inverse_std = 0.0 * half_norm_partials[partials];",
+        ),
+        "non-finite" => (
+            "return (bitcast<u32>(value) & 0x7f800000u) == 0x7f800000u;",
+            "return value == value;",
+        ),
+        other => bail!("{GPU_HALF_FAULT_ENV_VAR} must be collapse or non-finite; got {other:?}"),
+    };
+    // The one-row kernel's functions hold both lines; the two-row kernel's
+    // own functions only the normalization's.
+    ensure!(
+        !kernel_functions || source.contains(healthy),
+        "GPU prediction shader template changed: no {healthy:?}"
+    );
+    Ok(source.replace(healthy, faulty))
+}
+
+/// The one-row kernel with its normalization statistics in FP32
+/// (`GpuPrecision::fp32_statistics`). The layer normalization is replaced
+/// whole. The group normalization and the key/value normalization keep their
+/// text but for the statistics, which other specializations do not touch.
+fn fp32_statistics_single_row(mut source: String, rows_per_group: usize) -> Result<String> {
+    let helpers = include_str!("gpu_predict_half_norm.wgsl").replace(
+        "/*__HALF_NORM_PARTIALS__*/",
+        &(rows_per_group * NORM_REDUCTION_LANES).to_string(),
+    );
+    replace_shader_function(&mut source, "fn layer_norm(", "\nfn lerp_part(", &helpers)?;
+    insert_after_shader_line(
+        &mut source,
+        "        probabilities[row] = f32(1.0 - exp0 / (exp0 + exp1 + exp2 + exp3));\n",
+        "        if (half_norm_statistic_fault(half_norm_partials[row_in_group * REDUCTION_LANES])) {\n            \
+         probabilities[row] = HALF_NORM_FAULT;\n        }\n",
+    )?;
+    replace_shader_block(
+        &mut source,
+        "fn normalize_kv(",
+        "        var k_sum: Math = 0.0;\n",
+        "        let k_scale = extra[extra_base + AUX_OFFSET + lane];\n",
+        "        let norms = half_kv_norms(\n            \
+         large_base + K_OFFSET + base,\n            \
+         large_base + V_OFFSET + base,\n        );\n        \
+         let k_norm = Math(norms.x);\n        \
+         let v_norm = Math(norms.y);\n        \
+         var index = 0u;\n",
+    )?;
+    replace_shader_block(
+        &mut source,
+        "fn group_norm_and_bonus(",
+        "        var sum: Math = 0.0;\n",
+        "        var bonus: Math = 0.0;\n",
+        "        let statistics = half_group_statistics(extra_base + OUT_OFFSET + base);\n        \
+         let mean = Math(statistics.x);\n        \
+         let inverse_std = Math(statistics.y);\n        \
+         var index = 0u;\n",
+    )?;
+    inject_half_fault(source, true)
+}
+
+/// The two-row kernel's functions, likewise. The cooperative half files that
+/// may replace its group and key/value normalization take their statistics in
+/// FP32 themselves.
+fn fp32_statistics_shared_rows(mut shared: String) -> Result<String> {
+    replace_shader_function(
+        &mut shared,
+        "fn shared_layer_norm(",
+        "\nfn shared_lerp_time(",
+        include_str!("gpu_predict_half_shared_norm.wgsl"),
+    )?;
+    insert_after_shader_line(
+        &mut shared,
+        "            probabilities[row0 + slot] = f32(1.0 - exp0 / (exp0 + exp1 + exp2 + exp3));\n",
+        "            if (half_norm_statistic_fault(half_norm_partials[slot * REDUCTION_LANES])) {\n                \
+         probabilities[row0 + slot] = HALF_NORM_FAULT;\n            }\n",
+    )?;
+    replace_shader_block(
+        &mut shared,
+        "fn shared_normalize_kv(",
+        "        var k_sum: Math = 0.0;\n",
+        "        let k_scale = extra[row_extra_base + AUX_OFFSET + head];\n",
+        "        let norms = half_kv_norms(\n            \
+         row_large_base + K_OFFSET + base,\n            \
+         row_large_base + V_OFFSET + base,\n        );\n        \
+         let k_norm = Math(norms.x);\n        \
+         let v_norm = Math(norms.y);\n        \
+         var index = 0u;\n",
+    )?;
+    replace_shader_block(
+        &mut shared,
+        "fn shared_group_norm_and_bonus(",
+        "        var sum: Math = 0.0;\n",
+        "        var bonus: Math = 0.0;\n",
+        "        let statistics = half_group_statistics(row_extra_base + OUT_OFFSET + base);\n        \
+         let mean = Math(statistics.x);\n        \
+         let inverse_std = Math(statistics.y);\n        \
+         var index = 0u;\n",
+    )?;
+    inject_half_fault(shared, false)
+}
+
+impl PredictionShaderLayout {
     fn shader_source(
         &self,
         rows_per_group: usize,
@@ -1013,6 +1537,9 @@ impl PredictionShaderLayout {
         kernel: PredictionKernel,
     ) -> Result<String> {
         let mut source = include_str!("gpu_predict.wgsl").to_owned();
+        if precision.fp32_statistics() {
+            source = fp32_statistics_single_row(source, rows_per_group)?;
+        }
         if self.feature_stride != FEATURE_DIM {
             source = widen_single_row_feature_prologue(source, self.feature_stride)?;
         }
@@ -1150,6 +1677,9 @@ fn linear_{name}(
                 "shared-row predictor requires two rows and 128 projection lanes"
             );
             let mut shared = include_str!("gpu_predict_shared_rows.wgsl").to_owned();
+            if precision.fp32_statistics() {
+                shared = fp32_statistics_shared_rows(shared)?;
+            }
             if self.feature_stride != FEATURE_DIM {
                 shared = widen_shared_rows_feature_prologue(shared, self.feature_stride)?;
             }
@@ -1317,7 +1847,7 @@ fn shared_linear_{name}(
             }
             shared = shared.replace("/*__SHARED_LINEAR_FUNCTIONS__*/", &shared_linear_functions);
             if precision.fused_queries() {
-                shared = prepare_shared_recurrent_queries(shared, true)?;
+                shared = prepare_shared_recurrent_queries(shared)?;
             }
             if precision.cooperative_kv() {
                 let start = shared
@@ -1476,7 +2006,7 @@ impl WeightPacker {
             for output_index in 0..output {
                 let row = &values[output_index * input..][..input];
                 // The GPU reads four adjacent input coordinates at a time.
-                // Non-multiple widths (V5o has 275 features) use an explicit
+                // Non-multiple widths (V2o has 166 features) use an explicit
                 // zero-padded final group; callers pad the matching input too.
                 for index in input_base..input_base + 4 {
                     let value = row.get(index).copied().unwrap_or(0.0);
@@ -2173,6 +2703,11 @@ pub(super) struct GpuProfile {
     pub(super) last_prediction_pipeline_fallbacks: u64,
     pub(super) last_prediction_pipeline_total_ns: u128,
     pub(super) last_prediction_pipeline_high_water_bytes: u64,
+    /// Calls whose sampled rows were compared with the CPU, those rows, and
+    /// the largest difference the last comparison found.
+    pub(super) prediction_self_checks: u64,
+    pub(super) prediction_self_check_rows: u64,
+    pub(super) last_prediction_self_check_difference: Option<f64>,
     pub(super) adaptive_splits: u64,
     pub(super) oom_retries: u64,
 }
@@ -2393,25 +2928,40 @@ fn select_prediction_shape(
 /// ordered identity equality is required; topology-changing undo clears it.
 #[derive(Default)]
 struct OrderedSlotCache {
-    batches: VecDeque<(Box<[ReviewIds]>, Box<[u32]>)>,
+    /// Per batch: the rows' card, note, deck and preset keys, their slots, and
+    /// the rows' creation blocks for a model with a block stream.
+    batches: VecDeque<(Box<[ReviewIds]>, Box<[u32]>, Option<Box<[i64]>>)>,
     rows: usize,
     hits: u64,
     misses: u64,
 }
 
 impl OrderedSlotCache {
+    #[cfg(test)]
     fn get(&self, ids: &[ReviewIds]) -> Option<&[u32]> {
-        self.batches
-            .iter()
-            .find_map(|(cached, slots)| (cached.as_ref() == ids).then_some(slots.as_ref()))
+        self.get_keys(GpuRowKeys::ids(ids))
     }
 
+    fn get_keys(&self, keys: GpuRowKeys<'_>) -> Option<&[u32]> {
+        self.batches.iter().find_map(|(cached, slots, blocks)| {
+            (cached.as_ref() == keys.ids && blocks.as_deref() == keys.blocks)
+                .then_some(slots.as_ref())
+        })
+    }
+
+    #[cfg(test)]
     fn insert(&mut self, ids: &[ReviewIds], slots: &[u32]) {
+        self.insert_keys(GpuRowKeys::ids(ids), slots, 5);
+    }
+
+    /// `slots` holds `streams` slots per row.
+    fn insert_keys(&mut self, keys: GpuRowKeys<'_>, slots: &[u32], streams: usize) {
+        let ids = keys.ids;
         if ids.is_empty()
             || ids.len() > ORDERED_SLOT_CACHE_MAX_ROWS
-            || slots.len() != ids.len() * 5
+            || slots.len() != ids.len() * streams
             || slots.contains(&INVALID_OFFSET)
-            || self.get(ids).is_some()
+            || self.get_keys(keys).is_some()
         {
             return;
         }
@@ -2419,22 +2969,29 @@ impl OrderedSlotCache {
         while self.batches.len() >= ORDERED_SLOT_CACHE_MAX_BATCHES
             || self.rows + ids.len() > ORDERED_SLOT_CACHE_MAX_ROWS
         {
-            let (old, old_slots) = self
+            let (old, old_slots, old_blocks) = self
                 .batches
                 .pop_front()
                 .expect("bounded cache has an entry");
             self.rows -= old.len();
-            if recycled.is_none() && old.len() == ids.len() {
-                recycled = Some((old, old_slots));
+            if recycled.is_none() && old.len() == ids.len() && old_slots.len() == slots.len() {
+                recycled = Some((old, old_slots, old_blocks));
             }
         }
         let entry = match recycled {
-            Some((mut old, mut old_slots)) => {
+            Some((mut old, mut old_slots, old_blocks)) => {
                 old.copy_from_slice(ids);
                 old_slots.copy_from_slice(slots);
-                (old, old_slots)
+                let blocks = match (old_blocks, keys.blocks) {
+                    (Some(mut old_blocks), Some(blocks)) => {
+                        old_blocks.copy_from_slice(blocks);
+                        Some(old_blocks)
+                    }
+                    (_, blocks) => blocks.map(Into::into),
+                };
+                (old, old_slots, blocks)
             }
-            None => (ids.into(), slots.into()),
+            None => (ids.into(), slots.into(), keys.blocks.map(Into::into)),
         };
         self.batches.push_back(entry);
         self.rows += ids.len();
@@ -2446,7 +3003,16 @@ impl OrderedSlotCache {
     }
 
     fn payload_bytes(&self) -> usize {
-        self.rows * (std::mem::size_of::<ReviewIds>() + 5 * std::mem::size_of::<u32>())
+        self.batches
+            .iter()
+            .map(|(ids, slots, blocks)| {
+                std::mem::size_of_val(ids.as_ref())
+                    + std::mem::size_of_val(slots.as_ref())
+                    + blocks
+                        .as_deref()
+                        .map_or(0, |blocks| std::mem::size_of_val(blocks))
+            })
+            .sum()
     }
 }
 
@@ -2494,6 +3060,10 @@ pub(super) struct GpuPredictor {
     precision: GpuPrecision,
     requested_math: Option<PredictionMath>,
     math_fallback_reason: Option<String>,
+    /// A half kernel's invalid result, for the public call to act on.
+    half_math_rejection: Option<String>,
+    /// Public calls this predictor answered with half arithmetic.
+    half_math_calls: u64,
     bulk_half_features: bool,
     pipelines: Vec<PipelineVariant>,
     default_kernel: PredictionKernel,
@@ -2507,9 +3077,15 @@ pub(super) struct GpuPredictor {
     card_states: StateArena,
     deck_states: StateArena,
     note_states: StateArena,
+    /// Creation-block memories, for a model with a block stream (V3o).
+    block_states: Option<StateArena>,
     preset_states: StateArena,
     global_states: StateArena,
-    slot_cache: HashMap<ReviewIds, [u32; 5]>,
+    /// Slots per row, in stream order: five, or six with a block stream.
+    streams: usize,
+    /// Keyed by the row's card, note, deck and preset, and its creation block
+    /// (0 without a block stream). Only the first `streams` slots are used.
+    slot_cache: HashMap<(ReviewIds, i64), [u32; MAX_STREAMS]>,
     ordered_slot_cache: Option<OrderedSlotCache>,
     requested_states: bool,
     complete_states: bool,
@@ -2518,7 +3094,7 @@ pub(super) struct GpuPredictor {
 }
 
 impl GpuPredictor {
-    fn new(rnn: &NativeRnn, requested: Option<&[ReviewIds]>) -> Result<Self> {
+    fn new(rnn: &NativeRnn, requested: Option<GpuRowKeys<'_>>) -> Result<Self> {
         let initialization_start = Instant::now();
         let requested_math = rnn.gpu_prediction_math;
         let direct_state_pack = match requested_math {
@@ -2537,8 +3113,13 @@ impl GpuPredictor {
                 Err(error) => bail!("could not read {GPU_ORDERED_SLOT_CACHE_ENV_VAR}: {error}"),
             },
         };
-        let weights = rnn.v1_weights()?;
-        let context = GpuContext::new(GpuOperation::Predict)?;
+        let weights = rnn.v1_weights();
+        // A block stream's states take one more storage binding (V3o).
+        let context = GpuContext::new(if weights.layout.stream(StreamKind::Block).is_some() {
+            GpuOperation::PredictBlocks
+        } else {
+            GpuOperation::Predict
+        })?;
         context
             .fp16_probe()
             .context("V1 GPU prediction requires working FP16 shader execution")?;
@@ -2548,7 +3129,20 @@ impl GpuPredictor {
             context.info.subgroup_min_size,
             context.info.subgroup_max_size,
         );
-        let (precision, pipelines, math_fallback_reason) = if let Some(math) = requested_math {
+        let (precision, pipelines, math_fallback_reason) = if let (
+            Some(PredictionMath::Fp16),
+            Some(reason),
+        ) =
+            (requested_math, rnn.gpu_half_math_rejection.as_ref())
+        {
+            // This runtime's half arithmetic failed its self-check.
+            let precision = GpuPrecision::StateF16FullF32;
+            (
+                precision,
+                compile_prediction_variants(&context, &packed, precision)?,
+                Some(reason.clone()),
+            )
+        } else if let Some(math) = requested_math {
             compile_public_prediction_math(math, cooperative, |precision| {
                 compile_prediction_variants(&context, &packed, precision)
             })?
@@ -2589,9 +3183,11 @@ impl GpuPredictor {
                 Err(error) => bail!("could not read {GPU_HALF_FEATURE_PACK_ENV_VAR}: {error}"),
             },
         };
+        // One more binding for a block stream's state buffer.
+        let storage_buffers = 10 + u32::from(packed.block_stream.is_some());
         ensure!(
-            context.limits.max_storage_buffers_per_shader_stage >= 10,
-            "GPU supports only {} storage buffers per shader stage; predictor needs 10",
+            context.limits.max_storage_buffers_per_shader_stage >= storage_buffers,
+            "GPU supports only {} storage buffers per shader stage; predictor needs {storage_buffers}",
             context.limits.max_storage_buffers_per_shader_stage
         );
         let fp16_weight_upload_bytes = if precision.fp32_inputs() {
@@ -2678,13 +3274,17 @@ impl GpuPredictor {
         };
 
         let state_start = Instant::now();
+        // Streams by position: card, deck, note, then preset and user, which
+        // a block stream (V3o) precedes.
+        let after_block = usize::from(packed.block_stream.is_some());
+        let requested_ids = requested.map(|keys| keys.ids);
         let (card_states, card_bytes) = StateArena::new_for_ids(
             &context,
             "rwkv-srs card FP16 states",
             weights.rwkv_modules[0].blocks.len(),
             &rnn.card_states,
             &rnn.flat_cpu_state.card_states,
-            requested.map(|ids| ids.iter().map(|ids| ids.0).collect()),
+            requested_ids.map(|ids| ids.iter().map(|ids| ids.0).collect()),
             direct_state_pack,
         )?;
         let (deck_states, deck_bytes) = StateArena::new_for_ids(
@@ -2693,7 +3293,7 @@ impl GpuPredictor {
             weights.rwkv_modules[1].blocks.len(),
             &rnn.deck_states,
             &rnn.flat_cpu_state.deck_states,
-            requested.map(|ids| ids.iter().map(|ids| ids.2).collect()),
+            requested_ids.map(|ids| ids.iter().map(|ids| ids.2).collect()),
             direct_state_pack,
         )?;
         let (note_states, note_bytes) = StateArena::new_for_ids(
@@ -2702,22 +3302,38 @@ impl GpuPredictor {
             weights.rwkv_modules[2].blocks.len(),
             &rnn.note_states,
             &rnn.flat_cpu_state.note_states,
-            requested.map(|ids| ids.iter().map(|ids| ids.1).collect()),
+            requested_ids.map(|ids| ids.iter().map(|ids| ids.1).collect()),
             direct_state_pack,
         )?;
+        let (block_states, block_bytes) = match packed.block_stream {
+            Some(stream) => {
+                // Block memories have no flat CPU form.
+                let (arena, bytes) = StateArena::new_for_ids(
+                    &context,
+                    "rwkv-srs block FP16 states",
+                    weights.rwkv_modules[stream].blocks.len(),
+                    &rnn.block_states,
+                    &BTreeMap::new(),
+                    requested.map(|keys| keys.blocks.unwrap_or(&[]).iter().copied().collect()),
+                    direct_state_pack,
+                )?;
+                (Some(arena), bytes)
+            }
+            None => (None, 0),
+        };
         let (preset_states, preset_bytes) = StateArena::new_for_ids(
             &context,
             "rwkv-srs preset FP16 states",
-            weights.rwkv_modules[3].blocks.len(),
+            weights.rwkv_modules[3 + after_block].blocks.len(),
             &rnn.preset_states,
             &rnn.flat_cpu_state.preset_states,
-            requested.map(|ids| ids.iter().map(|ids| ids.3).collect()),
+            requested_ids.map(|ids| ids.iter().map(|ids| ids.3).collect()),
             direct_state_pack,
         )?;
         let (global_states, global_bytes) = StateArena::singleton(
             &context,
             "rwkv-srs global FP16 state",
-            weights.rwkv_modules[4].blocks.len(),
+            weights.rwkv_modules[4 + after_block].blocks.len(),
             rnn.global_state.as_ref(),
             rnn.flat_cpu_state.global_state.as_ref(),
             direct_state_pack,
@@ -2728,7 +3344,7 @@ impl GpuPredictor {
             .context("initial FP16 state upload did not complete")?;
         let initial_state_upload_ns = state_start.elapsed().as_nanos();
         let initial_state_upload_bytes =
-            card_bytes + deck_bytes + note_bytes + preset_bytes + global_bytes;
+            card_bytes + deck_bytes + note_bytes + block_bytes + preset_bytes + global_bytes;
         let initialization_ns = initialization_start.elapsed().as_nanos();
         let mut predictor = Self {
             context,
@@ -2736,6 +3352,8 @@ impl GpuPredictor {
             precision,
             requested_math,
             math_fallback_reason,
+            half_math_rejection: None,
+            half_math_calls: 0,
             bulk_half_features,
             pipelines,
             default_kernel,
@@ -2749,8 +3367,10 @@ impl GpuPredictor {
             card_states,
             deck_states,
             note_states,
+            block_states,
             preset_states,
             global_states,
+            streams: packed.streams(),
             slot_cache: HashMap::new(),
             ordered_slot_cache: ordered_cache.then(OrderedSlotCache::default),
             requested_states: requested.is_some(),
@@ -2792,20 +3412,36 @@ impl GpuPredictor {
         ]
         .into_iter()
         .all(|(cached, canonical)| cached == canonical)
+            && self
+                .block_states
+                .as_ref()
+                .is_none_or(|arena| arena.slots.len() == rnn.block_states.len())
     }
 
-    fn populate_requested_states(&mut self, rnn: &NativeRnn, ids: &[ReviewIds]) -> Result<()> {
+    fn populate_requested_states(&mut self, rnn: &NativeRnn, keys: GpuRowKeys<'_>) -> Result<()> {
+        let ids = keys.ids;
         if self.complete_states
             || self.ordered_slot_cache.as_ref().is_some_and(|cache| {
                 std::env::var("RWKV_SRS_GPU_SLOT_CACHE").as_deref() != Ok("0")
-                    && cache.get(ids).is_some()
+                    && cache.get_keys(keys).is_some()
             })
-            || ids.iter().all(|ids| self.slot_cache.contains_key(ids))
+            || ids
+                .iter()
+                .enumerate()
+                .all(|(row, ids)| self.slot_cache.contains_key(&(*ids, keys.block(row))))
         {
             return Ok(());
         }
         let start = Instant::now();
         let mut bytes = 0;
+        if let (Some(arena), Some(blocks)) = (self.block_states.as_mut(), keys.blocks) {
+            bytes += arena.populate(
+                &self.context,
+                blocks.iter().copied(),
+                &rnn.block_states,
+                &BTreeMap::new(),
+            )?;
+        }
         bytes += self.card_states.populate(
             &self.context,
             ids.iter().map(|ids| ids.0),
@@ -2840,21 +3476,43 @@ impl GpuPredictor {
         Ok(())
     }
 
-    fn query_slots(&mut self, ids: ReviewIds, use_cache: bool) -> ([u32; 5], bool) {
+    /// The row's state slots in stream order (the first `streams` entries)
+    /// and whether they came from the cache.
+    fn query_slots(
+        &mut self,
+        ids: ReviewIds,
+        block: i64,
+        use_cache: bool,
+    ) -> ([u32; MAX_STREAMS], bool) {
         if use_cache {
-            if let Some(slots) = self.slot_cache.get(&ids).copied() {
+            if let Some(slots) = self.slot_cache.get(&(ids, block)).copied() {
                 return (slots, true);
             }
         }
-        let slots = [
-            self.card_states.slot(ids.0),
-            self.deck_states.slot(ids.2),
-            self.note_states.slot(ids.1),
-            self.preset_states.slot(ids.3),
-            self.global_states.slot(0),
-        ];
-        if use_cache && slots.iter().all(|slot| *slot != INVALID_OFFSET) {
-            self.slot_cache.insert(ids, slots);
+        let slots = match self.block_states.as_ref() {
+            None => [
+                self.card_states.slot(ids.0),
+                self.deck_states.slot(ids.2),
+                self.note_states.slot(ids.1),
+                self.preset_states.slot(ids.3),
+                self.global_states.slot(0),
+                0,
+            ],
+            Some(block_states) => [
+                self.card_states.slot(ids.0),
+                self.deck_states.slot(ids.2),
+                self.note_states.slot(ids.1),
+                block_states.slot(block),
+                self.preset_states.slot(ids.3),
+                self.global_states.slot(0),
+            ],
+        };
+        if use_cache
+            && slots[..self.streams]
+                .iter()
+                .all(|slot| *slot != INVALID_OFFSET)
+        {
+            self.slot_cache.insert((ids, block), slots);
         }
         (slots, false)
     }
@@ -2862,7 +3520,7 @@ impl GpuPredictor {
     fn predict(
         &mut self,
         features: GpuPredictionFeatures<'_>,
-        ids: &[ReviewIds],
+        ids: GpuRowKeys<'_>,
     ) -> Result<Vec<f64>> {
         ensure!(
             features.len() == ids.len(),
@@ -2879,11 +3537,17 @@ impl GpuPredictor {
     fn submit_prediction(
         &mut self,
         features: GpuPredictionFeatures<'_>,
-        ids: &[ReviewIds],
+        keys: GpuRowKeys<'_>,
         pipelined: bool,
     ) -> Result<PendingGpuPrediction> {
         let total_start = Instant::now();
         features.validate()?;
+        let ids = keys.ids;
+        let streams = self.streams;
+        ensure!(
+            keys.blocks.map(<[i64]>::len) == self.block_states.as_ref().map(|_| ids.len()),
+            "GPU prediction rows carry a creation block exactly when the model has a block stream"
+        );
         ensure!(
             features.stride() == self.feature_stride,
             "GPU feature rows hold {} values; this model's predictor expects {}",
@@ -2975,13 +3639,13 @@ impl GpuPredictor {
             self.context.limits.max_compute_workgroups_per_dimension
         );
         let slot_resolution_start = Instant::now();
-        let mut slots = Vec::with_capacity(padded_rows * 5);
+        let mut slots = Vec::with_capacity(padded_rows * streams);
         let use_slot_cache = std::env::var("RWKV_SRS_GPU_SLOT_CACHE").as_deref() != Ok("0");
         let mut slot_cache_hits = 0u64;
         let mut slot_cache_misses = 0u64;
         if use_slot_cache {
             if let Some(cache) = self.ordered_slot_cache.as_mut() {
-                if let Some(cached) = cache.get(ids) {
+                if let Some(cached) = cache.get_keys(keys) {
                     slots.extend_from_slice(cached);
                     cache.hits += 1;
                     slot_cache_hits = ids.len() as u64;
@@ -2995,25 +3659,27 @@ impl GpuPredictor {
                 self.slot_cache.reserve(ids.len());
             }
             for (row_index, ids) in ids.iter().copied().enumerate() {
-                let (row_slots, cache_hit) = self.query_slots(ids, use_slot_cache);
+                let (row_slots, cache_hit) =
+                    self.query_slots(ids, keys.block(row_index), use_slot_cache);
                 if cache_hit {
                     slot_cache_hits += 1;
                 } else {
                     slot_cache_misses += 1;
                 }
+                let row_slots = &row_slots[..streams];
                 ensure!(
                     row_slots.iter().all(|slot| *slot != INVALID_OFFSET),
                     "GPU prediction row {row_index} is missing a recurrent state slot"
                 );
-                slots.extend(row_slots);
+                slots.extend_from_slice(row_slots);
             }
             if use_slot_cache {
                 if let Some(cache) = self.ordered_slot_cache.as_mut() {
-                    cache.insert(ids, &slots);
+                    cache.insert_keys(keys, &slots, streams);
                 }
             }
         }
-        slots.resize(padded_rows * 5, INVALID_OFFSET);
+        slots.resize(padded_rows * streams, INVALID_OFFSET);
         let state_slot_resolution_ns = slot_resolution_start.elapsed().as_nanos();
         self.profile.state_slot_resolution_ns += state_slot_resolution_ns;
 
@@ -3067,6 +3733,21 @@ impl GpuPredictor {
         self.profile.feature_upload_ns += feature_upload_ns;
 
         let command_setup_start = Instant::now();
+        let mut entries = vec![
+            binding(0, &self.weight_buffer),
+            binding(1, &feature_buffer),
+            binding(2, &slot_buffer),
+            binding(3, &output_buffer),
+            binding(4, &self.card_states.buffer),
+            binding(5, &self.deck_states.buffer),
+            binding(6, &self.note_states.buffer),
+            binding(7, &self.preset_states.buffer),
+            binding(8, &self.global_states.buffer),
+            binding(9, &self.layer_metadata_buffer),
+        ];
+        if let Some(block_states) = self.block_states.as_ref() {
+            entries.push(binding(10, &block_states.buffer));
+        }
         let bind_group = self
             .context
             .device
@@ -3075,18 +3756,7 @@ impl GpuPredictor {
                 layout: &self.pipelines[variant_index]
                     .pipeline
                     .get_bind_group_layout(0),
-                entries: &[
-                    binding(0, &self.weight_buffer),
-                    binding(1, &feature_buffer),
-                    binding(2, &slot_buffer),
-                    binding(3, &output_buffer),
-                    binding(4, &self.card_states.buffer),
-                    binding(5, &self.deck_states.buffer),
-                    binding(6, &self.note_states.buffer),
-                    binding(7, &self.preset_states.buffer),
-                    binding(8, &self.global_states.buffer),
-                    binding(9, &self.layer_metadata_buffer),
-                ],
+                entries: &entries,
             });
         let mut encoder =
             self.context
@@ -3144,7 +3814,7 @@ impl GpuPredictor {
         let transient_bytes = padded_rows
             .checked_mul(features.stride())
             .and_then(|values| values.checked_mul(feature_bytes_per_value))
-            .and_then(|bytes| bytes.checked_add(padded_rows * 5 * std::mem::size_of::<u32>()))
+            .and_then(|bytes| bytes.checked_add(padded_rows * streams * std::mem::size_of::<u32>()))
             .and_then(|bytes| bytes.checked_add(output_size))
             .and_then(|bytes| bytes.checked_add(timestamp_offset + timestamp_bytes))
             .context("GPU prediction transient byte count overflow")?
@@ -3268,8 +3938,18 @@ impl GpuPredictor {
         let values = bytemuck::try_cast_slice::<u8, f32>(&bytes[..pending.output_size])
             .map_err(|error| anyhow!("malformed GPU probability buffer: {error:?}"))?;
         let result_conversion_start = Instant::now();
-        self.precision
-            .validate_probabilities(&values[..pending.rows])?;
+        if let Err(error) = self
+            .precision
+            .validate_probabilities(&values[..pending.rows])
+        {
+            if self.requested_math == Some(PredictionMath::Fp16) {
+                // Without the advice to ask for FP32: the public call does.
+                let message = format!("{error:#}");
+                let reason = message.split("; retry with").next().unwrap_or(&message);
+                self.half_math_rejection = Some(reason.to_owned());
+            }
+            return Err(error);
+        }
         let probabilities = values[..pending.rows]
             .iter()
             .map(|value| f64::from(*value))
@@ -3292,11 +3972,22 @@ impl GpuPredictor {
         preset_id: i64,
         preset: &NativeRnnModuleState,
         global: &NativeRnnModuleState,
+        block: Option<(i64, &NativeRnnModuleState)>,
     ) -> Result<()> {
         let start = Instant::now();
+        ensure!(
+            block.is_some() == self.block_states.is_some(),
+            "a GPU state update carries a creation block exactly when the model has a block stream"
+        );
         let (card_bytes, _) = self.card_states.update(&self.context, card_id, card)?;
         let (deck_bytes, _) = self.deck_states.update(&self.context, deck_id, deck)?;
         let (note_bytes, _) = self.note_states.update(&self.context, note_id, note)?;
+        let block_bytes = match (self.block_states.as_mut(), block) {
+            (Some(arena), Some((block_id, block))) => {
+                arena.update(&self.context, block_id, block)?.0
+            }
+            _ => 0,
+        };
         let (preset_bytes, _) = self
             .preset_states
             .update(&self.context, preset_id, preset)?;
@@ -3304,7 +3995,7 @@ impl GpuPredictor {
         self.context.queue.submit([]);
         self.profile.update_count += 1;
         self.profile.update_bytes +=
-            card_bytes + deck_bytes + note_bytes + preset_bytes + global_bytes;
+            card_bytes + deck_bytes + note_bytes + block_bytes + preset_bytes + global_bytes;
         self.profile.update_ns += start.elapsed().as_nanos();
         Ok(())
     }
@@ -3321,8 +4012,20 @@ impl GpuPredictor {
         preset_id: i64,
         preset: Option<&NativeRnnModuleState>,
         global: Option<&NativeRnnModuleState>,
+        block: Option<(i64, Option<&NativeRnnModuleState>)>,
     ) -> Result<()> {
         let start = Instant::now();
+        ensure!(
+            block.is_some() == self.block_states.is_some(),
+            "a GPU state undo carries a creation block exactly when the model has a block stream"
+        );
+        let block_id = block.map(|(block_id, _)| block_id);
+        let block_undo = match (self.block_states.as_mut(), block) {
+            (Some(arena), Some((block_id, block))) => {
+                arena.restore_after_undo(&self.context, block_id, block)?
+            }
+            _ => StateArenaUndo::default(),
+        };
         let card_undo = self
             .card_states
             .restore_after_undo(&self.context, card_id, card)?;
@@ -3342,6 +4045,7 @@ impl GpuPredictor {
         let uploaded_bytes = card_undo.uploaded_bytes
             + deck_undo.uploaded_bytes
             + note_undo.uploaded_bytes
+            + block_undo.uploaded_bytes
             + preset_undo.uploaded_bytes
             + global_undo.uploaded_bytes;
         if uploaded_bytes != 0 {
@@ -3355,6 +4059,7 @@ impl GpuPredictor {
             || note_undo.topology_changed
             || deck_undo.topology_changed
             || preset_undo.topology_changed
+            || block_undo.topology_changed
         {
             if let Some(cache) = self.ordered_slot_cache.as_mut() {
                 cache.clear();
@@ -3366,13 +4071,15 @@ impl GpuPredictor {
             || note_undo.topology_changed
             || deck_undo.topology_changed
             || preset_undo.topology_changed
+            || block_undo.topology_changed
         {
             self.slot_cache.retain(
-                |&(cached_card, cached_note, cached_deck, cached_preset), _| {
+                |&((cached_card, cached_note, cached_deck, cached_preset), cached_block), _| {
                     (!card_undo.topology_changed || cached_card != card_id)
                         && (!note_undo.topology_changed || cached_note != note_id)
                         && (!deck_undo.topology_changed || cached_deck != deck_id)
                         && (!preset_undo.topology_changed || cached_preset != preset_id)
+                        && (!block_undo.topology_changed || Some(cached_block) != block_id)
                 },
             );
         }
@@ -3385,6 +4092,7 @@ impl GpuPredictor {
             deck_undo.retired_slot,
             preset_undo.retired_slot,
             global_undo.retired_slot,
+            block_undo.retired_slot,
         ]
         .into_iter()
         .filter(|retired| *retired)
@@ -3419,6 +4127,18 @@ impl GpuPredictor {
         dict.set_item(
             "prediction_math_fallback_reason",
             self.math_fallback_reason.as_deref(),
+        )?;
+        dict.set_item(
+            "prediction_self_checks",
+            self.profile.prediction_self_checks,
+        )?;
+        dict.set_item(
+            "prediction_self_check_rows",
+            self.profile.prediction_self_check_rows,
+        )?;
+        dict.set_item(
+            "last_prediction_self_check_difference",
+            self.profile.last_prediction_self_check_difference,
         )?;
         dict.set_item("timestamp_queries", self.context.timestamp_queries)?;
         dict.set_item("subgroup_operations", self.context.subgroup_operations)?;
@@ -3823,7 +4543,10 @@ impl GpuPredictor {
             ("note", &self.note_states),
             ("preset", &self.preset_states),
             ("global", &self.global_states),
-        ] {
+        ]
+        .into_iter()
+        .chain(self.block_states.as_ref().map(|arena| ("block", arena)))
+        {
             let value = PyDict::new_bound(py);
             value.set_item("entries", arena.slots.len())?;
             value.set_item("free_slots", arena.free_slots.len())?;
@@ -3903,7 +4626,11 @@ impl NativeRnn {
         Ok(())
     }
 
-    fn ensure_gpu_for_prediction(&mut self, ids: &[ReviewIds]) -> Result<()> {
+    fn ensure_gpu_for_prediction(&mut self, ids: GpuRowKeys<'_>) -> Result<()> {
+        ensure!(
+            ids.blocks.is_none_or(|blocks| blocks.len() == ids.len()),
+            "GPU prediction rows and their creation blocks do not match"
+        );
         ensure!(
             !self.gpu.as_ref().is_some_and(|gpu| !gpu.membership_valid),
             "GPU prediction state population failed; retry the public prediction call"
@@ -3927,10 +4654,61 @@ impl NativeRnn {
         result
     }
 
+    /// The rows of a finished public call to compare with the CPU, when its
+    /// predictor answers a public FP16 request with half arithmetic and the
+    /// call is one the schedule checks: a predictor's first, second, fourth,
+    /// eighth call and so on, so that the comparison's cost stays a vanishing
+    /// share of a long session while it still sees later data.
+    pub(super) fn gpu_half_math_check_rows(&mut self, rows: usize) -> Option<Vec<usize>> {
+        let predictor = self.gpu.as_mut()?;
+        if rows == 0
+            || predictor.requested_math != Some(PredictionMath::Fp16)
+            || !predictor.precision.half_math()
+        {
+            return None;
+        }
+        predictor.half_math_calls += 1;
+        predictor
+            .half_math_calls
+            .is_power_of_two()
+            .then(|| half_math_check_rows(rows))
+    }
+
+    /// Records a comparison of sampled GPU results with the CPU's and returns
+    /// the reason to stop using half arithmetic when they disagree.
+    pub(super) fn gpu_half_math_verdict(&mut self, gpu: &[f64], cpu: &[f64]) -> Option<String> {
+        let (largest, disagreeing) = half_math_disagreement(gpu, cpu);
+        if let Some(predictor) = self.gpu.as_mut() {
+            predictor.profile.prediction_self_checks += 1;
+            predictor.profile.prediction_self_check_rows += gpu.len() as u64;
+            predictor.profile.last_prediction_self_check_difference = Some(largest);
+        }
+        (disagreeing != 0).then(|| {
+            format!(
+                "FP16 GPU arithmetic disagreed with the CPU on {disagreeing} of {} checked rows \
+                 (largest difference {largest:.4}, allowed {HALF_MATH_CHECK_TOLERANCE})",
+                gpu.len()
+            )
+        })
+    }
+
+    /// A half kernel's invalid result in the public call that just failed.
+    pub(super) fn take_gpu_half_math_rejection(&mut self) -> Option<String> {
+        self.gpu.as_mut()?.half_math_rejection.take()
+    }
+
+    /// Stops using half GPU prediction arithmetic in this runtime: the next
+    /// call builds a predictor with FP32 arithmetic, whose profile carries
+    /// the reason. Only between public calls: nothing may be pending.
+    pub(super) fn reject_gpu_half_math(&mut self, reason: String) {
+        self.gpu_half_math_rejection = Some(reason);
+        self.gpu = None;
+    }
+
     pub(super) fn predict_gpu(
         &mut self,
         features: GpuPredictionFeatures<'_>,
-        ids: &[ReviewIds],
+        ids: GpuRowKeys<'_>,
     ) -> Result<Vec<f64>> {
         self.ensure_gpu_for_prediction(ids)?;
         self.gpu
@@ -3944,18 +4722,22 @@ impl NativeRnn {
         inputs: &[crate::state::ReviewInput],
     ) -> Result<()> {
         self.begin_gpu_prediction_pipeline_with(|| {
-            inputs
-                .iter()
-                .map(crate::state::FeatureState::normalized_review_ids)
-                .collect::<Vec<_>>()
+            (
+                inputs
+                    .iter()
+                    .map(crate::state::FeatureState::normalized_review_ids)
+                    .collect::<Vec<_>>(),
+                None,
+            )
         })
     }
 
     /// As `begin_gpu_prediction_pipeline`, for callers that already hold the
-    /// entity IDs (V2o).
+    /// entity IDs (V2o), and each row's creation block for a model with a
+    /// block stream (V3o).
     pub(super) fn begin_gpu_prediction_pipeline_with(
         &mut self,
-        ids: impl FnOnce() -> Vec<ReviewIds>,
+        ids: impl FnOnce() -> (Vec<ReviewIds>, Option<Vec<i64>>),
     ) -> Result<()> {
         if self.gpu.is_none()
             && std::env::var("RWKV_SRS_V1_GPU_REQUESTED_STATES").as_deref() != Ok("0")
@@ -3963,10 +4745,15 @@ impl NativeRnn {
             // Reserve initial complete membership before bounded dispatches.
             // Otherwise a large first call would repeatedly grow/copy arenas
             // while earlier chunks are in flight. Warm calls need no ID copy.
-            let ids = ids();
-            self.gpu = Some(GpuPredictor::new(self, Some(&ids))?);
+            let (ids, blocks) = ids();
+            let requested = GpuRowKeys {
+                ids: &ids,
+                blocks: blocks.as_deref(),
+            };
+            self.gpu = Some(GpuPredictor::new(self, Some(requested))?);
         } else {
-            self.ensure_gpu_for_prediction(&[])?;
+            // No rows to add: the chunks populate what they ask for.
+            self.ensure_gpu_for_prediction(GpuRowKeys::ids(&[]))?;
         }
         let predictor = self.gpu.as_mut().expect("GPU predictor initialized");
         predictor.profile.prediction_pipeline_calls += 1;
@@ -3992,13 +4779,15 @@ impl NativeRnn {
         let Some(predictor) = self.gpu.as_mut() else {
             return;
         };
+        // A rejection belongs to the public call it failed.
+        predictor.half_math_rejection = None;
         Self::reset_gpu_prediction_pipeline_last_profile(predictor);
     }
 
     pub(super) fn submit_gpu_prediction(
         &mut self,
         features: GpuPredictionFeatures<'_>,
-        ids: &[ReviewIds],
+        ids: GpuRowKeys<'_>,
     ) -> Result<PendingGpuPrediction> {
         self.ensure_gpu_for_prediction(ids)?;
         self.gpu
@@ -4061,14 +4850,12 @@ impl NativeRnn {
 
     pub(super) fn invalidate_gpu(&mut self) {
         self.gpu = None;
-        self.v5o_gpu = None;
     }
 
     pub(super) fn release_gpu(&mut self) -> bool {
         let prediction_released = self.gpu.take().is_some();
         let process_scan_released = self.gpu_process_scan.take().is_some();
-        let v5o_released = self.v5o_gpu.take().is_some();
-        prediction_released || process_scan_released || v5o_released
+        prediction_released || process_scan_released
     }
 
     pub(super) fn synchronize_gpu(&mut self) -> Result<u128> {
@@ -4095,8 +4882,28 @@ impl NativeRnn {
         deck_id: i64,
         preset_id: i64,
     ) -> Result<()> {
+        self.sync_gpu_row_states((card_id, note_id, deck_id, preset_id), None)
+    }
+
+    /// Upload the states an answer row just committed into the resident
+    /// prediction arenas. `block` is the row's creation block for a model
+    /// with a block stream (V3o).
+    pub(super) fn sync_gpu_row_states(
+        &mut self,
+        (card_id, note_id, deck_id, preset_id): ReviewIds,
+        block: Option<i64>,
+    ) -> Result<()> {
         let Some(mut predictor) = self.gpu.take() else {
             return Ok(());
+        };
+        let block = match block {
+            Some(block_id) => Some((
+                block_id,
+                self.block_states
+                    .get(&block_id)
+                    .context("updated block state is missing")?,
+            )),
+            None => None,
         };
         let updated = predictor.update_review_states(
             card_id,
@@ -4118,6 +4925,7 @@ impl NativeRnn {
             self.global_state
                 .as_ref()
                 .context("updated global state is missing")?,
+            block,
         );
         if updated.is_ok() {
             self.gpu = Some(predictor);
@@ -4128,12 +4936,15 @@ impl NativeRnn {
         Ok(())
     }
 
+    /// `block` is the undone row's creation block for a model with a block
+    /// stream (V3o).
     pub(super) fn restore_gpu_review_states_after_undo(
         &mut self,
         card_id: i64,
         note_id: i64,
         deck_id: i64,
         preset_id: i64,
+        block: Option<i64>,
     ) {
         let Some(mut predictor) = self.gpu.take() else {
             return;
@@ -4148,6 +4959,7 @@ impl NativeRnn {
             preset_id,
             self.preset_states.get(&preset_id),
             self.global_state.as_ref(),
+            block.map(|block_id| (block_id, self.block_states.get(&block_id))),
         );
         if restored.is_ok() {
             self.gpu = Some(predictor);
@@ -4444,7 +5256,6 @@ mod tests {
                 include_str!("gpu_predict_shared_rows.wgsl"),
                 1,
             ),
-            ("binary models", include_str!("binary_gpu.wgsl"), 1),
             ("scan preparation", include_str!("gpu_process_scan.wgsl"), 1),
             ("process heads", include_str!("gpu_process_heads.wgsl"), 1),
             (
@@ -4535,9 +5346,9 @@ mod tests {
             .expect("crate lives under rust/rwkv-srs-cpu")
             .join("tests/fixtures/models/RWKV_trained_on_101_4999.safetensors");
         let rnn = NativeRnn::from_checkpoint(model_path).unwrap();
-        let packed = PackedModel::from_weights(rnn.v1_weights().unwrap()).unwrap();
+        let packed = PackedModel::from_weights(rnn.v1_weights()).unwrap();
         assert_eq!(packed.values.len(), packed.full_precision_values.len());
-        let norm = &rnn.v1_weights().unwrap().features2card.norm;
+        let norm = &rnn.v1_weights().features2card.norm;
         let expected_weight = f32_tensor_data(&norm.weight).unwrap();
         let expected_bias = f32_tensor_data(&norm.bias).unwrap();
         let weight_offset = packed.features_norm.weight as usize;
@@ -4565,7 +5376,7 @@ mod tests {
             .expect("crate lives under rust/rwkv-srs-cpu")
             .join("tests/fixtures/models/RWKV_trained_on_101_4999.safetensors");
         let rnn = NativeRnn::from_checkpoint(model_path).unwrap();
-        let packed = PackedModel::from_weights(rnn.v1_weights().unwrap()).unwrap();
+        let packed = PackedModel::from_weights(rnn.v1_weights()).unwrap();
         assert_eq!(packed.layer_metadata().len(), 16);
 
         for precision in [
@@ -4642,7 +5453,7 @@ mod tests {
                 precision == GpuPrecision::FullF16FusedQuery,
             );
             assert_eq!(
-                shared.contains("let k_norm = max(sqrt(half_head_sum32(k * k))"),
+                shared.contains("sqrt(half_head_statistic_sum32(f32(k) * f32(k)))"),
                 precision.cooperative_kv(),
             );
             assert_eq!(
@@ -4663,21 +5474,15 @@ mod tests {
     }
 
     #[test]
-    fn fused_query_specialization_preserves_existing_binary_shader_text() {
+    fn fused_query_specialization_preserves_the_qualified_shader_text() {
         use sha2::{Digest, Sha256};
         let template = include_str!("gpu_predict_shared_rows.wgsl");
-        let fp32 = template.replace("Math", "f32");
-        let prepared = prepare_shared_recurrent_queries(fp32.clone(), false).unwrap();
-        // Frozen from the pre-extraction V5o transformation at 1d534c9.
+        let half = prepare_shared_recurrent_queries(template.to_owned()).unwrap();
+        // Frozen from the text the FP16 qualifications ran.
         assert_eq!(
-            format!("{:x}", Sha256::digest(prepared.as_bytes())),
-            "216e4cc4509c6ec2797b2bfd3fa8781c6579001a68be5e2f271004e791ed3729"
+            format!("{:x}", Sha256::digest(half.as_bytes())),
+            "3ed05f360f8ba331bc840024c3402f7ca4ea26d607c584611a74f80154a0fae8"
         );
-        assert_eq!(
-            prepared.matches("workgroupBarrier();").count() + 1,
-            fp32.matches("workgroupBarrier();").count(),
-        );
-        let half = prepare_shared_recurrent_queries(template.to_owned(), true).unwrap();
         assert!(half.contains("var key_readout: Math = 0.0;"));
         assert!(half.contains("let deformed_key = deformed * a;"));
         assert!(half.contains(
@@ -4688,8 +5493,7 @@ mod tests {
             template.matches("workgroupBarrier();").count(),
         );
         assert!(prepare_shared_recurrent_queries(
-            fp32.replace("var key_readout: f32", "var key_readout: f64"),
-            false,
+            template.replace("var key_readout: Math", "var key_readout: f64")
         )
         .is_err());
     }
@@ -4742,6 +5546,233 @@ mod tests {
         assert!(ordered_slot_cache_enabled(Some("true")).is_err());
     }
 
+    fn fixture_model(relative: &str) -> NativeRnn {
+        let model_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("crate lives under rust/rwkv-srs-cpu")
+            .join("tests/fixtures/models")
+            .join(relative);
+        NativeRnn::from_checkpoint(model_path).unwrap()
+    }
+
+    const ALL_PRECISIONS: [GpuPrecision; 14] = [
+        GpuPrecision::Mixed,
+        GpuPrecision::StateF16FullF32,
+        GpuPrecision::F16InputsFullF32,
+        GpuPrecision::FullF16,
+        GpuPrecision::FullF16Readout4,
+        GpuPrecision::FullF16HeadCoop,
+        GpuPrecision::FullF16Project16,
+        GpuPrecision::FullF16FusedQuery,
+        GpuPrecision::FullF16KvCoop,
+        GpuPrecision::FullF16ThinCoop,
+        GpuPrecision::FullF16ThinCoop8,
+        GpuPrecision::FullF16WidePartials8,
+        GpuPrecision::FullF16Serial,
+        GpuPrecision::FullF16LegacyNorm,
+    ];
+
+    #[test]
+    fn five_stream_models_keep_their_layer_table_and_shader_text() {
+        for model in [
+            "RWKV_trained_on_101_4999.safetensors",
+            "rwkv-p-v2o/model/v2o-w1-9000.safetensors",
+        ] {
+            let rnn = fixture_model(model);
+            let packed = PackedModel::from_weights(rnn.v1_weights()).unwrap();
+            assert_eq!((packed.block_stream, packed.streams()), (None, 5));
+            assert_eq!(packed.memory_update, MemoryUpdate::Rwkv7);
+            // The table V1 and V2o have always uploaded: each stream's stack
+            // in turn.
+            let mut stacked = Vec::new();
+            for (module_index, layers) in packed.layers.iter().enumerate() {
+                let entity_stride = (layers.len() * STATE_LAYER_ELEMENTS) as u32;
+                for (local_layer, layer) in layers.iter().copied().enumerate() {
+                    stacked.push(layer.gpu_meta(
+                        module_index as u32,
+                        entity_stride,
+                        local_layer as u32,
+                    ));
+                }
+            }
+            assert_eq!(stacked.len(), 16);
+            assert_eq!(
+                bytemuck::cast_slice::<GpuLayerMeta, u8>(&packed.layer_metadata()),
+                bytemuck::cast_slice::<GpuLayerMeta, u8>(&stacked),
+            );
+            // And the text the five-stream generator writes, untouched.
+            let layout = PredictionShaderLayout {
+                feature_stride: packed.feature_stride,
+                features_input: packed.features_input,
+                features_norm: packed.features_norm,
+                features_output: packed.features_output,
+                prehead_norm: packed.prehead_norm,
+                head_p: packed.head_p,
+                p_linear: packed.p_linear,
+            };
+            for precision in ALL_PRECISIONS {
+                for (rows, lanes, kernel) in [
+                    (1usize, 64usize, PredictionKernel::SingleRow),
+                    (2, 128, PredictionKernel::SharedRows2),
+                ] {
+                    assert_eq!(
+                        packed
+                            .shader_source(rows, lanes, precision, kernel)
+                            .unwrap(),
+                        layout
+                            .shader_source(rows, lanes, precision, kernel)
+                            .unwrap(),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn six_stream_shader_serves_every_prediction_kernel() {
+        let rnn = fixture_model("rwkv-p-v3o/model/v3o-acd-sym-w1-9900.safetensors");
+        let weights = rnn.v1_weights();
+        let packed = PackedModel::from_weights(weights).unwrap();
+        assert_eq!((packed.block_stream, packed.streams()), (Some(3), 6));
+        assert_eq!(packed.memory_update, MemoryUpdate::SymmetricErase);
+        // The layer table is the order of visits: a round over the streams
+        // per layer, for as long as a stream has layers left.
+        let table: Vec<(u32, u32)> = packed
+            .layer_metadata()
+            .iter()
+            .map(|layer| (layer.module_index, layer.local_layer))
+            .collect();
+        let rounds: [&[u32]; 4] = [
+            &[0, 1, 2, 3, 4, 5],
+            &[0, 1, 2, 3, 4, 5],
+            &[0, 1, 4, 5],
+            &[1, 5],
+        ];
+        let visits: Vec<(u32, u32)> = rounds
+            .iter()
+            .enumerate()
+            .flat_map(|(layer, streams)| streams.iter().map(move |&stream| (stream, layer as u32)))
+            .collect();
+        assert_eq!(table, visits);
+        for layer in packed.layer_metadata() {
+            let layers = packed.layers[layer.module_index as usize].len();
+            assert_eq!(layer.entity_stride as usize, layers * STATE_LAYER_ELEMENTS);
+        }
+
+        let validate = |source: &str| {
+            let module = wgpu::naga::front::wgsl::parse_str(source).unwrap();
+            wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                wgpu::naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap();
+        };
+        for precision in ALL_PRECISIONS {
+            for (lanes, rows) in [(64usize, 1usize), (64, 2), (64, 4), (128, 1)] {
+                let source = packed
+                    .shader_source(rows, lanes, precision, PredictionKernel::SingleRow)
+                    .unwrap();
+                assert!(!source.contains("/*__"));
+                assert!(source.contains("    layers: array<LayerMeta, 18>,"));
+                assert!(source.contains("var<storage, read> block_states: array<f16>;"));
+                assert!(source.contains(&format!(
+                    "var<private> stream_v0: array<Math, {}>;",
+                    6 * 128 / lanes
+                )));
+                assert!(source.contains("let slot5 = query_slots[row * 6u + 5u];"));
+                for five_stream_text in [
+                    "row * 5u",
+                    "V0_OFFSET + channel]",
+                    "clear_v0(lane);",
+                    ">= 16u) { break; }",
+                ] {
+                    assert!(!source.contains(five_stream_text), "{five_stream_text}");
+                }
+                // The symmetric erase replaced RWKV-7's key step.
+                assert_eq!(source.matches("let erase_root = sqrt(").count(), 1);
+                assert!(!source.contains("let a = tmp1[a_index];"));
+                validate(&source);
+            }
+            let shared = packed
+                .shader_source(2, 128, precision, PredictionKernel::SharedRows2)
+                .unwrap();
+            assert!(!shared.contains("/*__"));
+            assert!(shared.contains("var<private> stream_v0: array<Math, 12>;"));
+            assert!(shared.contains("let row1_slot5 = query_slots[row1 * 6u + 5u];"));
+            for five_stream_text in [
+                "row * 5u",
+                "row0 * 5u",
+                "row1 * 5u",
+                "V0_OFFSET + channel]",
+                ">= 16u) { break; }",
+            ] {
+                assert!(!shared.contains(five_stream_text), "{five_stream_text}");
+            }
+            // The symmetric erase replaced RWKV-7's key step in both kernels.
+            assert_eq!(shared.matches("let erase_root = sqrt(").count(), 2);
+            for rwkv7_text in [
+                "let a = tmp1[a_index];",
+                "deformed * tmp1[row_large_base + A_OFFSET + channel]",
+            ] {
+                assert!(!shared.contains(rwkv7_text), "{rwkv7_text}");
+            }
+            validate(&shared);
+        }
+    }
+
+    #[test]
+    fn row_keys_split_and_cache_with_their_blocks() {
+        let ids = [(1, 2, 3, 4), (5, 6, 7, 8), (9, 10, 11, 12)];
+        let blocks = [21, 22, 23];
+        let keys = GpuRowKeys {
+            ids: &ids,
+            blocks: Some(&blocks),
+        };
+        assert_eq!((keys.len(), keys.is_empty(), keys.block(2)), (3, false, 23));
+        let (left, right) = keys.split_at(1);
+        assert_eq!((left.ids, left.blocks), (&ids[..1], Some(&blocks[..1])));
+        assert_eq!((right.ids, right.blocks), (&ids[1..], Some(&blocks[1..])));
+        let plain = GpuRowKeys::ids(&ids);
+        assert_eq!((plain.blocks, plain.block(1)), (None, 0));
+        let (left, right) = plain.split_at(2);
+        assert_eq!((left.len(), right.len()), (2, 1));
+        assert!(left.blocks.is_none() && right.blocks.is_none());
+
+        // An ordered batch is the same batch only with the same blocks.
+        let mut cache = OrderedSlotCache::default();
+        let slots: Vec<u32> = (0..18).collect();
+        cache.insert_keys(keys, &slots, 6);
+        assert_eq!(cache.get_keys(keys), Some(slots.as_slice()));
+        let other_blocks = [21, 22, 99];
+        assert!(cache
+            .get_keys(GpuRowKeys {
+                ids: &ids,
+                blocks: Some(&other_blocks),
+            })
+            .is_none());
+        assert!(cache.get_keys(plain).is_none());
+        // Five slots per row are not a six-stream batch.
+        cache.insert_keys(
+            GpuRowKeys {
+                ids: &ids,
+                blocks: Some(&other_blocks),
+            },
+            &slots[..15],
+            6,
+        );
+        assert_eq!(cache.batches.len(), 1);
+        assert_eq!(
+            cache.payload_bytes(),
+            3 * std::mem::size_of::<ReviewIds>() + 18 * 4 + 3 * 8
+        );
+        // A batch without blocks reuses storage of the same shape only.
+        cache.insert_keys(plain, &slots[..15], 5);
+        assert_eq!(cache.batches.len(), 2);
+        assert_eq!(cache.get_keys(plain), Some(&slots[..15]));
+    }
+
     #[test]
     fn cooperative_kv_uses_disjoint_scale_and_readout_scratch() {
         let source = include_str!("gpu_predict_half_kv.wgsl");
@@ -4753,7 +5784,9 @@ mod tests {
         assert!(source.contains("AUX_OFFSET + 2u * HEADS + head] = key_readout;"));
         assert!(!source.contains("AUX_OFFSET + head] ="));
         assert!(!source.contains("AUX_OFFSET + HEADS + head] ="));
-        assert_eq!(source.matches("half_head_sum32(").count(), 3);
+        // The read-out sums halves; the two norms sum FP32 squares.
+        assert_eq!(source.matches("half_head_sum32(").count(), 1);
+        assert_eq!(source.matches("half_head_statistic_sum32(").count(), 2);
     }
 
     #[test]
@@ -4955,7 +5988,7 @@ mod tests {
             .unwrap()
             .join("tests/fixtures/models/RWKV_trained_on_101_4999.safetensors");
         let rnn = NativeRnn::from_checkpoint(model_path).unwrap();
-        let packed = PackedModel::from_weights(rnn.v1_weights().unwrap()).unwrap();
+        let packed = PackedModel::from_weights(rnn.v1_weights()).unwrap();
         for (lanes, rows) in [(64, 1), (64, 2), (64, 4), (128, 1)] {
             assert_eq!(
                 packed
@@ -5081,6 +6114,169 @@ mod tests {
         assert!((scaled - 40000.0).abs() / 40000.0 < 0.02);
         assert!(include_str!("gpu_predict_shared_rows.wgsl")
             .contains("let scaled = centered * inverseSqrt(Math(HEAD_SIZE));"));
+    }
+
+    #[test]
+    fn a_reordered_half_square_overflows_where_fp32_statistics_cannot() {
+        // The template's guard, (c K) (c K) with K = 1/sqrt(count), holds only
+        // in that order. The same product as (c c) (K K) is infinite in half
+        // arithmetic once |c| reaches 256, although the variance fits.
+        let half = |value: f32| f16::from_f32(value).to_f32();
+        let factor = half(1.0 / 128.0_f32.sqrt());
+        let centered = 300.0_f32;
+        let guarded = half(half(centered * factor) * half(centered * factor));
+        let reordered = half(half(centered * centered) * half(factor * factor));
+        assert!(guarded.is_finite());
+        assert!(reordered.is_infinite());
+        // An infinite variance makes the reciprocal deviation zero: the
+        // normalization returns its bias for every channel.
+        assert_eq!(1.0 / reordered.sqrt(), 0.0);
+        // No half is larger than 65504, so no order of FP32 squares and sums
+        // of a kernel's 512 values at most comes near FP32's range.
+        let largest = f16::MAX.to_f32();
+        assert_eq!(largest, 65504.0);
+        assert!((largest * largest * 512.0).is_finite());
+        assert!(largest * largest * 512.0 < f32::MAX / 1.0e20);
+    }
+
+    #[test]
+    fn half_math_self_check_samples_rows_evenly_and_counts_disagreement() {
+        assert_eq!(half_math_check_rows(1), [0]);
+        assert_eq!(half_math_check_rows(3), [0, 1, 2]);
+        assert_eq!(half_math_check_rows(8), [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(
+            half_math_check_rows(8_192),
+            [0, 1_024, 2_048, 3_072, 4_096, 5_120, 6_144, 7_168]
+        );
+        for rows in [1usize, 2, 7, 9, 100, 3_238, 131_072] {
+            let sample = half_math_check_rows(rows);
+            assert_eq!(sample.len(), rows.min(HALF_MATH_CHECK_ROWS));
+            assert!(sample.windows(2).all(|pair| pair[0] < pair[1]));
+            assert!(sample.iter().all(|&row| row < rows));
+        }
+        // Half and CPU results a thousandth apart agree.
+        assert_eq!(half_math_disagreement(&[0.931, 0.5], &[0.930, 0.5]).1, 0);
+        // The reported failure: 0.794 where the model says 0.95.
+        let (largest, disagreeing) =
+            half_math_disagreement(&[0.7941, 0.7941, 0.96], &[0.95, 0.80, 0.96]);
+        assert_eq!(disagreeing, 1);
+        assert!((largest - 0.1559).abs() < 1e-9);
+        assert_eq!(half_math_disagreement(&[f64::NAN], &[0.9]).1, 1);
+        assert_eq!(half_math_disagreement(&[0.9], &[0.9, 0.9]).1, 1);
+        assert!(require_gpu_agreement(&[0.9], &[0.9001]).is_ok());
+        assert!(require_gpu_agreement(&[0.7941], &[0.95]).is_err());
+    }
+
+    #[test]
+    fn half_kernels_take_normalization_statistics_in_fp32() {
+        let validate = |source: &str| {
+            let module = wgpu::naga::front::wgsl::parse_str(source).unwrap();
+            wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                wgpu::naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap();
+        };
+        assert!(include_str!("gpu_predict.wgsl").contains(&format!(
+            "const REDUCTION_LANES: u32 = {NORM_REDUCTION_LANES}u;"
+        )));
+        // The partials fit the storage the predictor accounts for a row: the
+        // accounting charges four bytes for every scratch value, and a half
+        // kernel's take two.
+        let half_scratch_bytes = (2 * CHANNELS + 2 * 512 + EXTRA_VALUES_PER_ROW) * 2;
+        assert!(half_scratch_bytes + NORM_REDUCTION_LANES * 4 <= WORKGROUP_BYTES_PER_ROW);
+
+        // What only the template's half statistics contain.
+        let half_statistics = [
+            "let scaled = centered * inverseSqrt(Math(count));",
+            "let scaled = centered * inverseSqrt(Math(HEAD_SIZE));",
+            "scaled * scaled",
+            "k_sum += k * k;",
+            "v_sum += v * v;",
+            "half_head_sum32(k * k)",
+            "half_head_sum32(scaled * scaled)",
+        ];
+        for model in [
+            "RWKV_trained_on_101_4999.safetensors",
+            "rwkv-p-v2o-e15/model/v2o-w1-9000e15.safetensors",
+            "rwkv-p-v3o/model/v3o-acd-sym-w1-9900.safetensors",
+        ] {
+            let rnn = fixture_model(model);
+            let packed = PackedModel::from_weights(rnn.v1_weights()).unwrap();
+            for precision in ALL_PRECISIONS {
+                let mut sources = Vec::new();
+                for (lanes, rows) in [(64usize, 1usize), (64, 2), (64, 4), (128, 1)] {
+                    let source = packed
+                        .shader_source(rows, lanes, precision, PredictionKernel::SingleRow)
+                        .unwrap();
+                    sources.push((rows, false, source));
+                }
+                let shared = packed
+                    .shader_source(2, 128, precision, PredictionKernel::SharedRows2)
+                    .unwrap();
+                sources.push((2, true, shared));
+                for (rows, shared_rows, source) in sources {
+                    validate(&source);
+                    let partials = format!(
+                        "var<workgroup> half_norm_partials: array<f32, {}>;",
+                        rows * NORM_REDUCTION_LANES
+                    );
+                    assert_eq!(
+                        source.contains(&partials),
+                        precision.fp32_statistics(),
+                        "{model} {}",
+                        precision.name()
+                    );
+                    assert_eq!(
+                        source.contains("half_norm_partials"),
+                        precision.fp32_statistics()
+                    );
+                    // Every kernel entry reports a row whose final statistics
+                    // are not finite: the one-row entry, and the two-row one.
+                    assert_eq!(
+                        source.matches("] = HALF_NORM_FAULT;").count(),
+                        if precision.fp32_statistics() {
+                            1 + usize::from(shared_rows)
+                        } else {
+                            0
+                        }
+                    );
+                    if precision.fp32_statistics() {
+                        for text in half_statistics {
+                            assert!(
+                                !source.contains(text),
+                                "{model} {} keeps {text:?}",
+                                precision.name()
+                            );
+                        }
+                        assert_eq!(source.matches("fn layer_norm(").count(), 1);
+                        assert_eq!(source.matches("half_kv_norms(").count(), {
+                            // Its definition, the one-row kernel's call and
+                            // the two-row kernel's, unless the cooperative
+                            // normalization replaced that one.
+                            2 + usize::from(shared_rows && !precision.cooperative_kv())
+                        });
+                        assert_eq!(
+                            source.matches("half_group_statistics(").count(),
+                            2 + usize::from(shared_rows)
+                        );
+                        assert_eq!(
+                            source.matches("fn shared_layer_norm(").count(),
+                            usize::from(shared_rows)
+                        );
+                    } else {
+                        // FP32 arithmetic and the legacy control keep the
+                        // template's normalization, text for text.
+                        let template = include_str!("gpu_predict.wgsl");
+                        let begin = template.find("fn layer_norm(").unwrap();
+                        let end = template.find("\nfn lerp_part(").unwrap();
+                        assert!(source.contains(&template[begin..end]));
+                        assert!(source.contains("            k_sum += k * k;\n"));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -5281,5 +6477,49 @@ mod tests {
         );
         assert_eq!(select_prediction_shape(&shapes, 64, Some(4), 64), None);
         assert_eq!(select_prediction_shape(&shapes, 128, None, 64), None);
+    }
+
+    /// Diagnostic, not a check: writes the finished prediction shader text of
+    /// a model, for reading or for translating with another compiler.
+    /// `RWKV_SRS_DUMP_SHADERS=<directory>` names the output directory and
+    /// `RWKV_SRS_DUMP_MODEL=<safetensors>` another model than V1's fixture.
+    #[test]
+    #[ignore = "writes files; run with RWKV_SRS_DUMP_SHADERS=<directory>"]
+    fn dump_prediction_shader_sources() {
+        let Ok(directory) = std::env::var("RWKV_SRS_DUMP_SHADERS") else {
+            return;
+        };
+        let directory = Path::new(&directory);
+        std::fs::create_dir_all(directory).unwrap();
+        let model_path = std::env::var("RWKV_SRS_DUMP_MODEL").map_or_else(
+            |_| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .and_then(Path::parent)
+                    .expect("crate lives under rust/rwkv-srs-cpu")
+                    .join("tests/fixtures/models/RWKV_trained_on_101_4999.safetensors")
+            },
+            std::path::PathBuf::from,
+        );
+        let rnn = NativeRnn::from_checkpoint(model_path).unwrap();
+        let packed = PackedModel::from_weights(rnn.v1_weights()).unwrap();
+        for precision in [
+            GpuPrecision::StateF16FullF32,
+            GpuPrecision::FullF16Readout4,
+            GpuPrecision::FullF16WidePartials8,
+        ] {
+            for (lanes, rows) in [(64usize, 1usize), (128, 1)] {
+                let source = packed
+                    .shader_source(rows, lanes, precision, PredictionKernel::SingleRow)
+                    .unwrap();
+                let name = format!("single-row-{lanes}x{rows}-{}.wgsl", precision.name());
+                std::fs::write(directory.join(name), source).unwrap();
+            }
+            let source = packed
+                .shader_source(2, 128, precision, PredictionKernel::SharedRows2)
+                .unwrap();
+            let name = format!("shared-rows-2-{}.wgsl", precision.name());
+            std::fs::write(directory.join(name), source).unwrap();
+        }
     }
 }

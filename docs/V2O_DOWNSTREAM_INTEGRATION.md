@@ -7,8 +7,10 @@ the runtime does every conversion: day boundaries, elapsed times, learning
 restarts, cram rows, deleted-card reconstruction, sibling and batch flags, and
 the identity and calendar encodings.
 
-V2o supersedes V5o-a, which is deprecated and will be removed in a future
-release. This model is unrelated to an earlier, retired "V2o".
+V2o supersedes V5o, which releases after 0.1.2 no longer support. This model is
+unrelated to an earlier, retired "V2o". [V3o](V3O_DOWNSTREAM_INTEGRATION.md)
+takes the same inputs through the same methods; what this guide says about them
+holds for V3o too, except where its own guide says otherwise.
 
 ## Model selection and distribution
 
@@ -50,6 +52,12 @@ processing calls and Live answers do not: a row whose `id` is below the last
 processed row's raises `ValueError` ("... is older than the last processed
 row ...") and changes nothing. Call `rebuild_collection` with the complete
 history then, for example when reviews from another device sync in late.
+
+`V2oReviewBatch.from_columns(kind=..., columns={...})` and
+`V2oReviewBatch.from_buffer(buffer, kind=...)` build the same batch without a
+mapping per row. A buffer holds the fields in the order above as little-endian
+int64 values, row after row: a NumPy int64 array, a structured array with these
+field names, or plain bytes. A buffer of another number type raises `TypeError`.
 
 Two kinds of unusual rows need no filtering by the caller:
 
@@ -185,7 +193,7 @@ What the check does not see:
   stays within 3e-7 of Oracle on the reference users.
 - **GPU processing** (`process_many`, `build_state_only` and
   `rebuild_collection` with `mode="gpu"`) runs V1's resident scan executor in
-  FP32, within 4.1e-6 of Oracle. As with V1, chunks commit as they complete; a
+  FP32, within 4.1e-6 of Oracle with FP32 state. As with V1, chunks commit as they complete; a
   later failure reports `committed_rows` and `partial_results` and leaves a
   consistent prefix, and `fallback_mode=` finishes on the CPU.
 - **GPU prediction** (`predict_many`, `predict_many_f32`, Live rankings) runs
@@ -202,13 +210,23 @@ What the check does not see:
   - `gpu_profile()` reports `requested_prediction_math`, `prediction_math`
     (what ran) and `prediction_math_fallback_reason`. Initialization tries
     the optimized FP16 kernel, a compatible FP16 kernel, then FP32.
+  - From 0.1.3 on it is checked while it runs, in `predict_many()` and
+    in a Live Session alike. A call with an invalid result, or whose sampled
+    rows differ from the CPU's by more than 0.02, is answered with FP32
+    arithmetic, which the runtime then keeps;
+    `prediction_math` then reads `"fp32"` and the reason is reported. Show
+    these two fields in a diagnostic view, so that a user's report says which
+    arithmetic ran.
   - It changes only GPU predictions. Answers, undo, CPU and GPU processing
     and checkpoint contents are identical to an FP32-arithmetic runtime's.
   - It is held to V1's threshold: against the FP32-arithmetic GPU values, a
     largest difference below 0.02. On the reference users the largest
     difference is 1.7e-3 and the mean at most 3.0e-4 (FP32 arithmetic is
     within 1.0e-4 of Oracle).
-- `state_precision="fp16"` stores card/note state in FP16 as for V1.
+- `state_precision="fp16"` stores card/note state in FP16 as for V1. Each mode
+  then rounds the state on its own after every review, so the modes agree less
+  closely than with FP32 state: on the reference users Fast is within 5.4e-5 of
+  Oracle and GPU processing within 6.2e-5. Checkpoints still reload exactly.
 
 ## Checkpoints, Live Sessions and undo
 
@@ -224,6 +242,16 @@ load
 input state and only the selected cards' recurrent entities; work that would
 touch other entities is refused, and saving merges back into a complete
 checkpoint byte-identical to a full runtime's.
+
+The entities that were not loaded are copied from the source file when the
+runtime saves. If the file holds another state by then, for example because
+another runtime saved there, `save_checkpoint` raises `ValueError` and writes
+nothing: the result would combine two states. Load the checkpoint again and
+process the reviews that are later than those it holds.
+
+A load also compares the recurrent state with the reviews in the input state.
+If a memory is missing, or belongs to an entity without reviews, the file is
+damaged: the load raises `ValueError` and asks for `rebuild_collection`.
 
 Live Sessions take identity-only seeds (`LiveCandidateSeed(row={"card_id":
 cid}, ...)`) and exact millisecond targets (`initial_target_timestamp_ms`,

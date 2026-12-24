@@ -89,10 +89,10 @@ jobs:
       - name: Install public build tools
         run: python -m pip install "${{ matrix.build_tools }}"
 
-      # The release suite overlays repository V1/V5o models after the
+      # The release suite overlays repository V1/V2o/V3o models after the
       # generic wheel is installed. It never needs the external reference implementation,
       # private/full parquets, CUDA, or GPU hardware.
-      - name: Build once, install twice, and validate V1 plus V5o
+      - name: Build once, install twice, and validate V1, V2o and V3o
         run: >-
           python scripts/validate_public_release.py
           --artifact-kind ${{ matrix.kind }}

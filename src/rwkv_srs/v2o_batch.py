@@ -13,6 +13,8 @@ Values must be signed-64-bit integers (``bool`` is rejected). Batches copy into 
 
 from __future__ import annotations
 
+import re
+import sys
 from array import array
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Literal
@@ -44,6 +46,45 @@ def _fields(kind: V2oRowKind) -> tuple[str, ...]:
     if kind == "query":
         return QUERY_FIELDS
     raise ValueError("V2o batch kind must be 'revlog' or 'query'.")
+
+
+# One int64 value as ``memoryview.format`` spells it: ``l``, ``q`` or ``n`` (the item size says how wide it is), with
+# a byte order that is little-endian here.
+_INT64 = ("[@=<^]?" if sys.byteorder == "little" else "<") + "[lqn]"
+_BYTES = re.compile("[@=<>!]?[Bbc]")
+
+
+def _int64_rows(buffer: Any, kind: V2oRowKind) -> bytes:
+    """The bytes of a buffer of little-endian int64 rows.
+
+    A buffer that describes its items must describe these rows; plain bytes say nothing, so only their length is
+    checked. Reading other items as int64 would give valid-looking rows with meaningless IDs and times.
+    """
+    fields = _fields(kind)
+    row_bytes = 8 * len(fields)
+    view = memoryview(buffer)
+    if not view.c_contiguous:
+        raise TypeError(f"V2o {kind} buffers must be C-contiguous.")
+    if view.format.startswith("T{"):
+        # A structured array: the fields by name, in order, without padding.
+        record = "".join(f"{_INT64}:{field}:" for field in fields)
+        typed = view.itemsize == row_bytes and re.fullmatch(f"T{{{record}}}", view.format)
+    elif view.itemsize == 1:
+        typed = _BYTES.fullmatch(view.format)
+    else:
+        typed = view.itemsize == 8 and re.fullmatch(_INT64, view.format)
+    if not typed:
+        raise TypeError(
+            f"V2o {kind} buffers hold little-endian int64 values ({', '.join(fields)}), "
+            f"got items of format {view.format!r} with {view.itemsize} bytes."
+        )
+    if view.nbytes % row_bytes or (
+        view.ndim > 1 and view.nbytes != view.shape[0] * row_bytes
+    ):
+        raise ValueError(
+            f"V2o {kind} buffers hold {len(fields)} little-endian int64 values per row."
+        )
+    return view.tobytes()
 
 
 def _pack_rows(
@@ -120,15 +161,13 @@ class V2oReviewBatch:
 
     @classmethod
     def from_buffer(cls, buffer: Any, *, kind: V2oRowKind) -> V2oReviewBatch:
-        """Copy a C-contiguous little-endian int64 buffer: 6 values per revlog row or 2 per query."""
-        width = len(_fields(kind))
-        raw = memoryview(buffer).cast("B").tobytes()
-        if len(raw) % (8 * width):
-            raise ValueError(
-                f"V2o {kind} buffers hold {width} little-endian int64 values per row."
-            )
+        """Copy a C-contiguous little-endian int64 buffer: 6 values per revlog row or 2 per query.
+
+        ``buffer`` is plain bytes, an int64 array of one or two dimensions, or a structured array with the fields
+        of ``kind`` in order. Another item type raises ``TypeError``.
+        """
         data = array("q")
-        data.frombytes(raw)
+        data.frombytes(_int64_rows(buffer, kind))
         if array("q", [1]).tobytes() != (1).to_bytes(8, "little"):
             data.byteswap()
         batch = cls.__new__(cls)

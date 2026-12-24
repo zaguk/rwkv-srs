@@ -2,9 +2,6 @@
 
 mod half_readout;
 pub(crate) use half_readout::enabled as half_state_readout_enabled;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub(crate) use half_readout::half_matrix_readout_avx2_fma;
-pub(crate) use half_readout::HalfTensorData;
 
 use std::cell::{Cell, RefCell};
 
@@ -26,7 +23,7 @@ use crate::tensor_io::{
     tensor_from_1d, tensor_from_2d, tensor_from_3d, tensor_from_4d, tensor_to_vec4, Tensor3List,
     Tensor4List,
 };
-use crate::weights::{NUM_CURVES, NUM_POINTS};
+use crate::weights::{MemoryUpdate, NUM_CURVES, NUM_POINTS};
 
 #[cfg(target_arch = "x86")]
 use std::arch::x86 as x86_arch;
@@ -57,9 +54,125 @@ struct TimeMixerMiddleScratchPool {
     k_values: Vec<f32>,
     v_values: Vec<f32>,
     out_values: Vec<f32>,
+    // The symmetric erase's kernel inputs (`SymmetricEraseInputs`). Only a
+    // model with that update takes them.
+    erase_read_values: Vec<f32>,
+    erase_key_values: Vec<f32>,
+    erase_ones_values: Vec<f32>,
 }
 
 type TimestepOutputKernel = CpuSimdKernel;
+
+/// The recurrence kernels' inputs under the symmetric erase
+/// (`MemoryUpdate::SymmetricErase`).
+///
+/// Every kernel below computes RWKV-7's update from `(r, k, v, w, a, kd)`:
+/// `S' = S diag(w) - (S kd)(a kd)^T + v k^T`, `out = S' r`, with `k = a kd`.
+/// Called with `(sqrt(a) r, c, v, w, 1, c)`, where `c = sqrt(a) kd`, the same
+/// kernels compute `S' = S diag(w) - (S c) c^T + v c^T` and
+/// `out = S' (sqrt(a) r)`: the symmetric erase. The kernels are not changed,
+/// so V1 and V2o keep their arithmetic. What a layer computes outside the
+/// recurrence (its bonus term) keeps the row's own `r` and `a kd`.
+pub(crate) struct SymmetricEraseInputs {
+    read: Vec<f32>,
+    key: Vec<f32>,
+    ones: Vec<f32>,
+}
+
+impl SymmetricEraseInputs {
+    /// `None` for RWKV-7's update: the kernels then take the row's own values.
+    ///
+    /// The slices hold one or more rows of `row_len` values. Several rows are
+    /// filled in parallel, as the callers' own preparation loops are. Where
+    /// the profile reuses the time mixer's buffers, these come from the same
+    /// thread's pool and go back to it when the inputs are dropped.
+    #[inline]
+    fn for_update(
+        update: MemoryUpdate,
+        r_values: &[f32],
+        a_values: &[f32],
+        k_deformed_values: &[f32],
+        row_len: usize,
+    ) -> Option<Self> {
+        match update {
+            MemoryUpdate::Rwkv7 => None,
+            MemoryUpdate::SymmetricErase => {
+                let len = r_values.len();
+                debug_assert_eq!(len, a_values.len());
+                debug_assert_eq!(len, k_deformed_values.len());
+                let (mut read, mut key, ones) = symmetric_erase_scratch_vectors(len);
+                let fill = |base: usize, read: &mut [f32], key: &mut [f32]| {
+                    for offset in 0..read.len() {
+                        let root = a_values[base + offset].sqrt();
+                        read[offset] = root * r_values[base + offset];
+                        key[offset] = root * k_deformed_values[base + offset];
+                    }
+                };
+                if row_len > 0 && row_len < len {
+                    read.par_chunks_mut(row_len)
+                        .zip(key.par_chunks_mut(row_len))
+                        .enumerate()
+                        .for_each(|(row, (read, key))| fill(row * row_len, read, key));
+                } else {
+                    fill(0, &mut read, &mut key);
+                }
+                Some(Self { read, key, ones })
+            }
+        }
+    }
+}
+
+impl Drop for SymmetricEraseInputs {
+    fn drop(&mut self) {
+        if !time_mixer_middle_buffer_reuse_enabled() {
+            return;
+        }
+        // A thread that is shutting down has no pool left: the buffers are
+        // then freed as any others.
+        let _ = TIME_MIXER_MIDDLE_SCRATCH_POOL.try_with(|pool| {
+            if let Ok(mut pool) = pool.try_borrow_mut() {
+                pool.erase_read_values = std::mem::take(&mut self.read);
+                pool.erase_key_values = std::mem::take(&mut self.key);
+                pool.erase_ones_values = std::mem::take(&mut self.ones);
+            }
+        });
+    }
+}
+
+/// The three buffers of `SymmetricEraseInputs`, `len` values each: two to be
+/// filled and one of ones.
+fn symmetric_erase_scratch_vectors(len: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    if !time_mixer_middle_buffer_reuse_enabled() {
+        return (vec![0.0f32; len], vec![0.0f32; len], vec![1.0f32; len]);
+    }
+    TIME_MIXER_MIDDLE_SCRATCH_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        // The pooled vector of ones only ever holds ones.
+        let mut ones = std::mem::take(&mut pool.erase_ones_values);
+        ones.resize(len, 1.0);
+        (
+            take_time_mixer_middle_scratch_vec(&mut pool.erase_read_values, len),
+            take_time_mixer_middle_scratch_vec(&mut pool.erase_key_values, len),
+            ones,
+        )
+    })
+}
+
+/// `(r, k, a, kd)` as the recurrence kernels take them: the row's own values,
+/// or the symmetric erase's substitutes.
+#[inline(always)]
+fn recurrence_inputs<'a>(
+    symmetric: Option<&'a SymmetricEraseInputs>,
+    r_values: &'a [f32],
+    k_values: &'a [f32],
+    a_values: &'a [f32],
+    k_deformed_values: &'a [f32],
+) -> (&'a [f32], &'a [f32], &'a [f32], &'a [f32]) {
+    match symmetric {
+        Some(inputs) => (&inputs.read, &inputs.key, &inputs.ones, &inputs.key),
+        None => (r_values, k_values, a_values, k_deformed_values),
+    }
+}
 
 struct LayerNormOverrideGuard<'a> {
     flag: &'a Cell<bool>,
@@ -1650,6 +1763,7 @@ pub fn single_timestep(
         a_bhk,
         k_deformed_bhk,
         state_bhkk,
+        MemoryUpdate::Rwkv7,
         None,
     )
 }
@@ -1663,6 +1777,7 @@ pub(crate) fn single_timestep_profiled(
     a_bhk: &Tensor,
     k_deformed_bhk: &Tensor,
     state_bhkk: &Tensor,
+    memory_update: MemoryUpdate,
     mut profile: Option<&mut SingleTimestepProfile>,
 ) -> Result<(Tensor, Tensor)> {
     let total_start = ProfileTimer::start(profile.is_some());
@@ -1713,6 +1828,15 @@ pub(crate) fn single_timestep_profiled(
     let w_values = w_data.as_slice()?;
     let a_values = a_data.as_slice()?;
     let k_deformed_values = k_deformed_data.as_slice()?;
+    let symmetric =
+        SymmetricEraseInputs::for_update(memory_update, r_values, a_values, k_deformed_values, 0);
+    let (r_values, k_values, a_values, k_deformed_values) = recurrence_inputs(
+        symmetric.as_ref(),
+        r_values,
+        k_values,
+        a_values,
+        k_deformed_values,
+    );
     let state_values = state_data.as_slice()?;
     if let Some(profile) = profile.as_deref_mut() {
         profile.tensor_read_ns += start.elapsed_ns();
@@ -1835,6 +1959,7 @@ pub(crate) fn single_timestep_output_with_state_profiled(
     a_bhk: &Tensor,
     k_deformed_bhk: &Tensor,
     state: TimestepStateInput<'_>,
+    memory_update: MemoryUpdate,
     mut profile: Option<&mut SingleTimestepProfile>,
 ) -> Result<Tensor> {
     let total_start = ProfileTimer::start(profile.is_some());
@@ -1921,6 +2046,15 @@ pub(crate) fn single_timestep_output_with_state_profiled(
     let w_values = w_data.as_slice()?;
     let a_values = a_data.as_slice()?;
     let k_deformed_values = k_deformed_data.as_slice()?;
+    let symmetric =
+        SymmetricEraseInputs::for_update(memory_update, r_values, a_values, k_deformed_values, 0);
+    let (r_values, k_values, a_values, k_deformed_values) = recurrence_inputs(
+        symmetric.as_ref(),
+        r_values,
+        k_values,
+        a_values,
+        k_deformed_values,
+    );
     let state_values = state_data
         .as_ref()
         .map(F32TensorData::as_slice)
@@ -2034,6 +2168,7 @@ pub(crate) fn single_timestep_b1c_profiled(
     state_b1hkk: &Tensor,
     heads: usize,
     head_size: usize,
+    memory_update: MemoryUpdate,
     mut profile: Option<&mut SingleTimestepProfile>,
 ) -> Result<(Tensor, Tensor)> {
     let total_start = ProfileTimer::start(profile.is_some());
@@ -2136,6 +2271,20 @@ pub(crate) fn single_timestep_b1c_profiled(
                         a_vector,
                         k_scale_values[batch_index * heads + head_index],
                     );
+                    let symmetric = SymmetricEraseInputs::for_update(
+                        memory_update,
+                        r_vector,
+                        a_vector,
+                        &k_deformed_vector,
+                        0,
+                    );
+                    let (r_vector, k_vector, a_vector, k_deformed_vector) = recurrence_inputs(
+                        symmetric.as_ref(),
+                        r_vector,
+                        &k_vector,
+                        a_vector,
+                        &k_deformed_vector,
+                    );
                     let v_vector = normalized_vector(
                         &v_values[vector_base..vector_base + head_size],
                         v_scale_values[batch_index * heads + head_index],
@@ -2178,6 +2327,20 @@ pub(crate) fn single_timestep_b1c_profiled(
                     &k_values[vector_base..vector_base + head_size],
                     a_vector,
                     k_scale_values[batch_index * heads + head_index],
+                );
+                let symmetric = SymmetricEraseInputs::for_update(
+                    memory_update,
+                    r_vector,
+                    a_vector,
+                    &k_deformed_vector,
+                    0,
+                );
+                let (r_vector, k_vector, a_vector, k_deformed_vector) = recurrence_inputs(
+                    symmetric.as_ref(),
+                    r_vector,
+                    &k_vector,
+                    a_vector,
+                    &k_deformed_vector,
                 );
                 let v_vector = normalized_vector(
                     &v_values[vector_base..vector_base + head_size],
@@ -2237,6 +2400,7 @@ pub(crate) fn single_timestep_output_b1c_profiled(
     state_b1hkk: &Tensor,
     heads: usize,
     head_size: usize,
+    memory_update: MemoryUpdate,
     mut profile: Option<&mut SingleTimestepProfile>,
 ) -> Result<Tensor> {
     let total_start = ProfileTimer::start(profile.is_some());
@@ -2326,6 +2490,20 @@ pub(crate) fn single_timestep_output_b1c_profiled(
                         a_vector,
                         k_scale_values[batch_index * heads + head_index],
                     );
+                    let symmetric = SymmetricEraseInputs::for_update(
+                        memory_update,
+                        r_vector,
+                        a_vector,
+                        &k_deformed_vector,
+                        0,
+                    );
+                    let (r_vector, k_vector, a_vector, k_deformed_vector) = recurrence_inputs(
+                        symmetric.as_ref(),
+                        r_vector,
+                        &k_vector,
+                        a_vector,
+                        &k_deformed_vector,
+                    );
                     let v_vector = normalized_vector(
                         &v_values[vector_base..vector_base + head_size],
                         v_scale_values[batch_index * heads + head_index],
@@ -2363,6 +2541,20 @@ pub(crate) fn single_timestep_output_b1c_profiled(
                     &k_values[vector_base..vector_base + head_size],
                     a_vector,
                     k_scale_values[batch_index * heads + head_index],
+                );
+                let symmetric = SymmetricEraseInputs::for_update(
+                    memory_update,
+                    r_vector,
+                    a_vector,
+                    &k_deformed_vector,
+                    0,
+                );
+                let (r_vector, k_vector, a_vector, k_deformed_vector) = recurrence_inputs(
+                    symmetric.as_ref(),
+                    r_vector,
+                    &k_vector,
+                    a_vector,
+                    &k_deformed_vector,
                 );
                 let v_vector = normalized_vector(
                     &v_values[vector_base..vector_base + head_size],
@@ -2474,6 +2666,7 @@ pub(crate) fn time_mixer_middle_scratch_profiled(
     head_size: usize,
     return_state: bool,
     materialize_out_tensor: bool,
+    memory_update: MemoryUpdate,
     mut profile: Option<&mut SingleTimestepProfile>,
 ) -> Result<TimeMixerMiddleScratchOutput> {
     let total_start = ProfileTimer::start(profile.is_some());
@@ -2594,6 +2787,20 @@ pub(crate) fn time_mixer_middle_scratch_profiled(
             }
         }
     }
+    let symmetric = SymmetricEraseInputs::for_update(
+        memory_update,
+        r_values,
+        a_values,
+        &k_deformed_values,
+        vector_batch_stride,
+    );
+    let (r_kernel, k_kernel, a_kernel, k_deformed_kernel) = recurrence_inputs(
+        symmetric.as_ref(),
+        r_values,
+        &k_values,
+        a_values,
+        &k_deformed_values,
+    );
     if let Some(profile) = profile.as_deref_mut() {
         profile.deformation_prepare_ns += start.elapsed_ns();
     }
@@ -2620,13 +2827,13 @@ pub(crate) fn time_mixer_middle_scratch_profiled(
                         let state_base = vector_base * head_size;
                         let local_state_base = head_index * head_size * head_size;
                         let local_vector_base = head_index * head_size;
-                        let r_vector = &r_values[vector_base..vector_base + head_size];
-                        let k_vector = &k_values[vector_base..vector_base + head_size];
+                        let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                        let k_vector = &k_kernel[vector_base..vector_base + head_size];
                         let v_vector = &v_values[vector_base..vector_base + head_size];
                         let w_vector = &w_values[vector_base..vector_base + head_size];
-                        let a_vector = &a_values[vector_base..vector_base + head_size];
+                        let a_vector = &a_kernel[vector_base..vector_base + head_size];
                         let k_deformed_vector =
-                            &k_deformed_values[vector_base..vector_base + head_size];
+                            &k_deformed_kernel[vector_base..vector_base + head_size];
                         for row_index in 0..head_size {
                             let row_base = state_base + row_index * head_size;
                             let local_row_base = local_state_base + row_index * head_size;
@@ -2658,13 +2865,13 @@ pub(crate) fn time_mixer_middle_scratch_profiled(
                     let state_base = vector_base * head_size;
                     let local_state_base = head_index * head_size * head_size;
                     let local_vector_base = head_index * head_size;
-                    let r_vector = &r_values[vector_base..vector_base + head_size];
-                    let k_vector = &k_values[vector_base..vector_base + head_size];
+                    let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                    let k_vector = &k_kernel[vector_base..vector_base + head_size];
                     let v_vector = &v_values[vector_base..vector_base + head_size];
                     let w_vector = &w_values[vector_base..vector_base + head_size];
-                    let a_vector = &a_values[vector_base..vector_base + head_size];
+                    let a_vector = &a_kernel[vector_base..vector_base + head_size];
                     let k_deformed_vector =
-                        &k_deformed_values[vector_base..vector_base + head_size];
+                        &k_deformed_kernel[vector_base..vector_base + head_size];
                     for row_index in 0..head_size {
                         let row_base = state_base + row_index * head_size;
                         let local_row_base = local_state_base + row_index * head_size;
@@ -2697,13 +2904,13 @@ pub(crate) fn time_mixer_middle_scratch_profiled(
                     let vector_base = (batch_index * heads + head_index) * head_size;
                     let local_state_base = head_index * head_size * head_size;
                     let local_vector_base = head_index * head_size;
-                    let r_vector = &r_values[vector_base..vector_base + head_size];
-                    let k_vector = &k_values[vector_base..vector_base + head_size];
+                    let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                    let k_vector = &k_kernel[vector_base..vector_base + head_size];
                     let v_vector = &v_values[vector_base..vector_base + head_size];
                     let w_vector = &w_values[vector_base..vector_base + head_size];
-                    let a_vector = &a_values[vector_base..vector_base + head_size];
+                    let a_vector = &a_kernel[vector_base..vector_base + head_size];
                     let k_deformed_vector =
-                        &k_deformed_values[vector_base..vector_base + head_size];
+                        &k_deformed_kernel[vector_base..vector_base + head_size];
                     for row_index in 0..head_size {
                         let row_base = local_state_base + row_index * head_size;
                         let state_row = &state_batch[row_base..row_base + head_size];
@@ -2730,12 +2937,12 @@ pub(crate) fn time_mixer_middle_scratch_profiled(
                 let vector_base = (batch_index * heads + head_index) * head_size;
                 let local_state_base = head_index * head_size * head_size;
                 let local_vector_base = head_index * head_size;
-                let r_vector = &r_values[vector_base..vector_base + head_size];
-                let k_vector = &k_values[vector_base..vector_base + head_size];
+                let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                let k_vector = &k_kernel[vector_base..vector_base + head_size];
                 let v_vector = &v_values[vector_base..vector_base + head_size];
                 let w_vector = &w_values[vector_base..vector_base + head_size];
-                let a_vector = &a_values[vector_base..vector_base + head_size];
-                let k_deformed_vector = &k_deformed_values[vector_base..vector_base + head_size];
+                let a_vector = &a_kernel[vector_base..vector_base + head_size];
+                let k_deformed_vector = &k_deformed_kernel[vector_base..vector_base + head_size];
                 for row_index in 0..head_size {
                     let row_base = local_state_base + row_index * head_size;
                     let state_row = &state_batch[row_base..row_base + head_size];
@@ -2810,6 +3017,7 @@ pub(crate) fn time_mixer_middle_scratch_values_profiled(
     head_size: usize,
     return_state: bool,
     materialize_out_tensor: bool,
+    memory_update: MemoryUpdate,
     mut profile: Option<&mut SingleTimestepProfile>,
 ) -> Result<TimeMixerMiddleScratchOutput> {
     let total_start = ProfileTimer::start(profile.is_some());
@@ -2929,6 +3137,20 @@ pub(crate) fn time_mixer_middle_scratch_values_profiled(
             }
         }
     }
+    let symmetric = SymmetricEraseInputs::for_update(
+        memory_update,
+        r_values,
+        a_values,
+        &k_deformed_values,
+        vector_batch_stride,
+    );
+    let (r_kernel, k_kernel, a_kernel, k_deformed_kernel) = recurrence_inputs(
+        symmetric.as_ref(),
+        r_values,
+        &k_values,
+        a_values,
+        &k_deformed_values,
+    );
     if let Some(profile) = profile.as_deref_mut() {
         profile.deformation_prepare_ns += start.elapsed_ns();
     }
@@ -2955,13 +3177,13 @@ pub(crate) fn time_mixer_middle_scratch_values_profiled(
                         let state_base = vector_base * head_size;
                         let local_state_base = head_index * head_size * head_size;
                         let local_vector_base = head_index * head_size;
-                        let r_vector = &r_values[vector_base..vector_base + head_size];
-                        let k_vector = &k_values[vector_base..vector_base + head_size];
+                        let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                        let k_vector = &k_kernel[vector_base..vector_base + head_size];
                         let v_vector = &v_values[vector_base..vector_base + head_size];
                         let w_vector = &w_values[vector_base..vector_base + head_size];
-                        let a_vector = &a_values[vector_base..vector_base + head_size];
+                        let a_vector = &a_kernel[vector_base..vector_base + head_size];
                         let k_deformed_vector =
-                            &k_deformed_values[vector_base..vector_base + head_size];
+                            &k_deformed_kernel[vector_base..vector_base + head_size];
                         for row_index in 0..head_size {
                             let row_base = state_base + row_index * head_size;
                             let local_row_base = local_state_base + row_index * head_size;
@@ -2993,13 +3215,13 @@ pub(crate) fn time_mixer_middle_scratch_values_profiled(
                     let state_base = vector_base * head_size;
                     let local_state_base = head_index * head_size * head_size;
                     let local_vector_base = head_index * head_size;
-                    let r_vector = &r_values[vector_base..vector_base + head_size];
-                    let k_vector = &k_values[vector_base..vector_base + head_size];
+                    let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                    let k_vector = &k_kernel[vector_base..vector_base + head_size];
                     let v_vector = &v_values[vector_base..vector_base + head_size];
                     let w_vector = &w_values[vector_base..vector_base + head_size];
-                    let a_vector = &a_values[vector_base..vector_base + head_size];
+                    let a_vector = &a_kernel[vector_base..vector_base + head_size];
                     let k_deformed_vector =
-                        &k_deformed_values[vector_base..vector_base + head_size];
+                        &k_deformed_kernel[vector_base..vector_base + head_size];
                     for row_index in 0..head_size {
                         let row_base = state_base + row_index * head_size;
                         let local_row_base = local_state_base + row_index * head_size;
@@ -3032,13 +3254,13 @@ pub(crate) fn time_mixer_middle_scratch_values_profiled(
                     let vector_base = (batch_index * heads + head_index) * head_size;
                     let local_state_base = head_index * head_size * head_size;
                     let local_vector_base = head_index * head_size;
-                    let r_vector = &r_values[vector_base..vector_base + head_size];
-                    let k_vector = &k_values[vector_base..vector_base + head_size];
+                    let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                    let k_vector = &k_kernel[vector_base..vector_base + head_size];
                     let v_vector = &v_values[vector_base..vector_base + head_size];
                     let w_vector = &w_values[vector_base..vector_base + head_size];
-                    let a_vector = &a_values[vector_base..vector_base + head_size];
+                    let a_vector = &a_kernel[vector_base..vector_base + head_size];
                     let k_deformed_vector =
-                        &k_deformed_values[vector_base..vector_base + head_size];
+                        &k_deformed_kernel[vector_base..vector_base + head_size];
                     for row_index in 0..head_size {
                         let row_base = local_state_base + row_index * head_size;
                         let state_row = &state_batch[row_base..row_base + head_size];
@@ -3065,12 +3287,12 @@ pub(crate) fn time_mixer_middle_scratch_values_profiled(
                 let vector_base = (batch_index * heads + head_index) * head_size;
                 let local_state_base = head_index * head_size * head_size;
                 let local_vector_base = head_index * head_size;
-                let r_vector = &r_values[vector_base..vector_base + head_size];
-                let k_vector = &k_values[vector_base..vector_base + head_size];
+                let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                let k_vector = &k_kernel[vector_base..vector_base + head_size];
                 let v_vector = &v_values[vector_base..vector_base + head_size];
                 let w_vector = &w_values[vector_base..vector_base + head_size];
-                let a_vector = &a_values[vector_base..vector_base + head_size];
-                let k_deformed_vector = &k_deformed_values[vector_base..vector_base + head_size];
+                let a_vector = &a_kernel[vector_base..vector_base + head_size];
+                let k_deformed_vector = &k_deformed_kernel[vector_base..vector_base + head_size];
                 for row_index in 0..head_size {
                     let row_base = local_state_base + row_index * head_size;
                     let state_row = &state_batch[row_base..row_base + head_size];
@@ -3145,6 +3367,7 @@ pub(crate) fn time_mixer_middle_scratch_wav_values_profiled(
     head_size: usize,
     return_state: bool,
     materialize_out_tensor: bool,
+    memory_update: MemoryUpdate,
     mut profile: Option<&mut SingleTimestepProfile>,
 ) -> Result<TimeMixerMiddleScratchOutput> {
     let total_start = ProfileTimer::start(profile.is_some());
@@ -3261,6 +3484,20 @@ pub(crate) fn time_mixer_middle_scratch_wav_values_profiled(
             }
         }
     }
+    let symmetric = SymmetricEraseInputs::for_update(
+        memory_update,
+        r_values,
+        a_values,
+        &k_deformed_values,
+        vector_batch_stride,
+    );
+    let (r_kernel, k_kernel, a_kernel, k_deformed_kernel) = recurrence_inputs(
+        symmetric.as_ref(),
+        r_values,
+        &k_values,
+        a_values,
+        &k_deformed_values,
+    );
     if let Some(profile) = profile.as_deref_mut() {
         profile.deformation_prepare_ns += start.elapsed_ns();
     }
@@ -3287,13 +3524,13 @@ pub(crate) fn time_mixer_middle_scratch_wav_values_profiled(
                         let state_base = vector_base * head_size;
                         let local_state_base = head_index * head_size * head_size;
                         let local_vector_base = head_index * head_size;
-                        let r_vector = &r_values[vector_base..vector_base + head_size];
-                        let k_vector = &k_values[vector_base..vector_base + head_size];
+                        let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                        let k_vector = &k_kernel[vector_base..vector_base + head_size];
                         let v_vector = &v_values[vector_base..vector_base + head_size];
                         let w_vector = &w_values[vector_base..vector_base + head_size];
-                        let a_vector = &a_values[vector_base..vector_base + head_size];
+                        let a_vector = &a_kernel[vector_base..vector_base + head_size];
                         let k_deformed_vector =
-                            &k_deformed_values[vector_base..vector_base + head_size];
+                            &k_deformed_kernel[vector_base..vector_base + head_size];
                         for row_index in 0..head_size {
                             let row_base = state_base + row_index * head_size;
                             let local_row_base = local_state_base + row_index * head_size;
@@ -3325,13 +3562,13 @@ pub(crate) fn time_mixer_middle_scratch_wav_values_profiled(
                     let state_base = vector_base * head_size;
                     let local_state_base = head_index * head_size * head_size;
                     let local_vector_base = head_index * head_size;
-                    let r_vector = &r_values[vector_base..vector_base + head_size];
-                    let k_vector = &k_values[vector_base..vector_base + head_size];
+                    let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                    let k_vector = &k_kernel[vector_base..vector_base + head_size];
                     let v_vector = &v_values[vector_base..vector_base + head_size];
                     let w_vector = &w_values[vector_base..vector_base + head_size];
-                    let a_vector = &a_values[vector_base..vector_base + head_size];
+                    let a_vector = &a_kernel[vector_base..vector_base + head_size];
                     let k_deformed_vector =
-                        &k_deformed_values[vector_base..vector_base + head_size];
+                        &k_deformed_kernel[vector_base..vector_base + head_size];
                     for row_index in 0..head_size {
                         let row_base = state_base + row_index * head_size;
                         let local_row_base = local_state_base + row_index * head_size;
@@ -3364,13 +3601,13 @@ pub(crate) fn time_mixer_middle_scratch_wav_values_profiled(
                     let vector_base = (batch_index * heads + head_index) * head_size;
                     let local_state_base = head_index * head_size * head_size;
                     let local_vector_base = head_index * head_size;
-                    let r_vector = &r_values[vector_base..vector_base + head_size];
-                    let k_vector = &k_values[vector_base..vector_base + head_size];
+                    let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                    let k_vector = &k_kernel[vector_base..vector_base + head_size];
                     let v_vector = &v_values[vector_base..vector_base + head_size];
                     let w_vector = &w_values[vector_base..vector_base + head_size];
-                    let a_vector = &a_values[vector_base..vector_base + head_size];
+                    let a_vector = &a_kernel[vector_base..vector_base + head_size];
                     let k_deformed_vector =
-                        &k_deformed_values[vector_base..vector_base + head_size];
+                        &k_deformed_kernel[vector_base..vector_base + head_size];
                     for row_index in 0..head_size {
                         let row_base = local_state_base + row_index * head_size;
                         let state_row = &state_batch[row_base..row_base + head_size];
@@ -3397,12 +3634,12 @@ pub(crate) fn time_mixer_middle_scratch_wav_values_profiled(
                 let vector_base = (batch_index * heads + head_index) * head_size;
                 let local_state_base = head_index * head_size * head_size;
                 let local_vector_base = head_index * head_size;
-                let r_vector = &r_values[vector_base..vector_base + head_size];
-                let k_vector = &k_values[vector_base..vector_base + head_size];
+                let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                let k_vector = &k_kernel[vector_base..vector_base + head_size];
                 let v_vector = &v_values[vector_base..vector_base + head_size];
                 let w_vector = &w_values[vector_base..vector_base + head_size];
-                let a_vector = &a_values[vector_base..vector_base + head_size];
-                let k_deformed_vector = &k_deformed_values[vector_base..vector_base + head_size];
+                let a_vector = &a_kernel[vector_base..vector_base + head_size];
+                let k_deformed_vector = &k_deformed_kernel[vector_base..vector_base + head_size];
                 for row_index in 0..head_size {
                     let row_base = local_state_base + row_index * head_size;
                     let state_row = &state_batch[row_base..row_base + head_size];
@@ -3478,6 +3715,7 @@ pub(crate) fn time_mixer_middle_scratch_all_values_profiled(
     head_size: usize,
     return_state: bool,
     materialize_out_tensor: bool,
+    memory_update: MemoryUpdate,
     mut profile: Option<&mut SingleTimestepProfile>,
 ) -> Result<TimeMixerMiddleScratchOutput> {
     let total_start = ProfileTimer::start(profile.is_some());
@@ -3599,6 +3837,20 @@ pub(crate) fn time_mixer_middle_scratch_all_values_profiled(
             }
         }
     }
+    let symmetric = SymmetricEraseInputs::for_update(
+        memory_update,
+        r_values,
+        a_values,
+        &k_deformed_values,
+        vector_batch_stride,
+    );
+    let (r_kernel, k_kernel, a_kernel, k_deformed_kernel) = recurrence_inputs(
+        symmetric.as_ref(),
+        r_values,
+        &k_values,
+        a_values,
+        &k_deformed_values,
+    );
     if let Some(profile) = profile.as_deref_mut() {
         profile.deformation_prepare_ns += start.elapsed_ns();
     }
@@ -3614,12 +3866,12 @@ pub(crate) fn time_mixer_middle_scratch_all_values_profiled(
         let algebraic_rows = half_readout::readout_batch(
             half_data.as_slice()?,
             &mut out_values,
-            r_values,
-            &k_values,
+            r_kernel,
+            k_kernel,
             &v_values,
             w_values,
-            a_values,
-            &k_deformed_values,
+            a_kernel,
+            k_deformed_kernel,
             heads,
             head_size,
         );
@@ -3642,13 +3894,13 @@ pub(crate) fn time_mixer_middle_scratch_all_values_profiled(
                         let state_base = vector_base * head_size;
                         let local_state_base = head_index * head_size * head_size;
                         let local_vector_base = head_index * head_size;
-                        let r_vector = &r_values[vector_base..vector_base + head_size];
-                        let k_vector = &k_values[vector_base..vector_base + head_size];
+                        let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                        let k_vector = &k_kernel[vector_base..vector_base + head_size];
                         let v_vector = &v_values[vector_base..vector_base + head_size];
                         let w_vector = &w_values[vector_base..vector_base + head_size];
-                        let a_vector = &a_values[vector_base..vector_base + head_size];
+                        let a_vector = &a_kernel[vector_base..vector_base + head_size];
                         let k_deformed_vector =
-                            &k_deformed_values[vector_base..vector_base + head_size];
+                            &k_deformed_kernel[vector_base..vector_base + head_size];
                         for row_index in 0..head_size {
                             let row_base = state_base + row_index * head_size;
                             let local_row_base = local_state_base + row_index * head_size;
@@ -3680,13 +3932,13 @@ pub(crate) fn time_mixer_middle_scratch_all_values_profiled(
                     let state_base = vector_base * head_size;
                     let local_state_base = head_index * head_size * head_size;
                     let local_vector_base = head_index * head_size;
-                    let r_vector = &r_values[vector_base..vector_base + head_size];
-                    let k_vector = &k_values[vector_base..vector_base + head_size];
+                    let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                    let k_vector = &k_kernel[vector_base..vector_base + head_size];
                     let v_vector = &v_values[vector_base..vector_base + head_size];
                     let w_vector = &w_values[vector_base..vector_base + head_size];
-                    let a_vector = &a_values[vector_base..vector_base + head_size];
+                    let a_vector = &a_kernel[vector_base..vector_base + head_size];
                     let k_deformed_vector =
-                        &k_deformed_values[vector_base..vector_base + head_size];
+                        &k_deformed_kernel[vector_base..vector_base + head_size];
                     for row_index in 0..head_size {
                         let row_base = state_base + row_index * head_size;
                         let local_row_base = local_state_base + row_index * head_size;
@@ -3719,13 +3971,13 @@ pub(crate) fn time_mixer_middle_scratch_all_values_profiled(
                     let vector_base = (batch_index * heads + head_index) * head_size;
                     let local_state_base = head_index * head_size * head_size;
                     let local_vector_base = head_index * head_size;
-                    let r_vector = &r_values[vector_base..vector_base + head_size];
-                    let k_vector = &k_values[vector_base..vector_base + head_size];
+                    let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                    let k_vector = &k_kernel[vector_base..vector_base + head_size];
                     let v_vector = &v_values[vector_base..vector_base + head_size];
                     let w_vector = &w_values[vector_base..vector_base + head_size];
-                    let a_vector = &a_values[vector_base..vector_base + head_size];
+                    let a_vector = &a_kernel[vector_base..vector_base + head_size];
                     let k_deformed_vector =
-                        &k_deformed_values[vector_base..vector_base + head_size];
+                        &k_deformed_kernel[vector_base..vector_base + head_size];
                     for row_index in 0..head_size {
                         let row_base = local_state_base + row_index * head_size;
                         let state_row = &state_batch[row_base..row_base + head_size];
@@ -3752,12 +4004,12 @@ pub(crate) fn time_mixer_middle_scratch_all_values_profiled(
                 let vector_base = (batch_index * heads + head_index) * head_size;
                 let local_state_base = head_index * head_size * head_size;
                 let local_vector_base = head_index * head_size;
-                let r_vector = &r_values[vector_base..vector_base + head_size];
-                let k_vector = &k_values[vector_base..vector_base + head_size];
+                let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                let k_vector = &k_kernel[vector_base..vector_base + head_size];
                 let v_vector = &v_values[vector_base..vector_base + head_size];
                 let w_vector = &w_values[vector_base..vector_base + head_size];
-                let a_vector = &a_values[vector_base..vector_base + head_size];
-                let k_deformed_vector = &k_deformed_values[vector_base..vector_base + head_size];
+                let a_vector = &a_kernel[vector_base..vector_base + head_size];
+                let k_deformed_vector = &k_deformed_kernel[vector_base..vector_base + head_size];
                 for row_index in 0..head_size {
                     let row_base = local_state_base + row_index * head_size;
                     let state_row = &state_batch[row_base..row_base + head_size];
@@ -3835,6 +4087,7 @@ pub(crate) fn time_mixer_middle_scratch_all_values_flat_state_profiled(
     return_state: bool,
     materialize_out_tensor: bool,
     out_device: &Device,
+    memory_update: MemoryUpdate,
     mut profile: Option<&mut SingleTimestepProfile>,
 ) -> Result<TimeMixerMiddleScratchOutput> {
     let total_start = ProfileTimer::start(profile.is_some());
@@ -3946,6 +4199,20 @@ pub(crate) fn time_mixer_middle_scratch_all_values_flat_state_profiled(
             }
         }
     }
+    let symmetric = SymmetricEraseInputs::for_update(
+        memory_update,
+        r_values,
+        a_values,
+        &k_deformed_values,
+        vector_batch_stride,
+    );
+    let (r_kernel, k_kernel, a_kernel, k_deformed_kernel) = recurrence_inputs(
+        symmetric.as_ref(),
+        r_values,
+        &k_values,
+        a_values,
+        &k_deformed_values,
+    );
     if let Some(profile) = profile.as_deref_mut() {
         profile.deformation_prepare_ns += start.elapsed_ns();
     }
@@ -3982,13 +4249,13 @@ pub(crate) fn time_mixer_middle_scratch_all_values_flat_state_profiled(
                             let vector_base = (batch_index * heads + head_index) * head_size;
                             let local_state_base = head_index * head_size * head_size;
                             let local_vector_base = head_index * head_size;
-                            let r_vector = &r_values[vector_base..vector_base + head_size];
-                            let k_vector = &k_values[vector_base..vector_base + head_size];
+                            let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                            let k_vector = &k_kernel[vector_base..vector_base + head_size];
                             let v_vector = &v_values[vector_base..vector_base + head_size];
                             let w_vector = &w_values[vector_base..vector_base + head_size];
-                            let a_vector = &a_values[vector_base..vector_base + head_size];
+                            let a_vector = &a_kernel[vector_base..vector_base + head_size];
                             let k_deformed_vector =
-                                &k_deformed_values[vector_base..vector_base + head_size];
+                                &k_deformed_kernel[vector_base..vector_base + head_size];
                             for row_index in 0..head_size {
                                 let local_row_base = local_state_base + row_index * head_size;
                                 let next_state_row = &mut next_state_batch
@@ -4018,13 +4285,13 @@ pub(crate) fn time_mixer_middle_scratch_all_values_flat_state_profiled(
                         let vector_base = (batch_index * heads + head_index) * head_size;
                         let local_state_base = head_index * head_size * head_size;
                         let local_vector_base = head_index * head_size;
-                        let r_vector = &r_values[vector_base..vector_base + head_size];
-                        let k_vector = &k_values[vector_base..vector_base + head_size];
+                        let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                        let k_vector = &k_kernel[vector_base..vector_base + head_size];
                         let v_vector = &v_values[vector_base..vector_base + head_size];
                         let w_vector = &w_values[vector_base..vector_base + head_size];
-                        let a_vector = &a_values[vector_base..vector_base + head_size];
+                        let a_vector = &a_kernel[vector_base..vector_base + head_size];
                         let k_deformed_vector =
-                            &k_deformed_values[vector_base..vector_base + head_size];
+                            &k_deformed_kernel[vector_base..vector_base + head_size];
                         let mut out_sum = 0.0f32;
                         for row_index in 0..head_size {
                             let local_row_base = local_state_base + row_index * head_size;
@@ -4071,13 +4338,13 @@ pub(crate) fn time_mixer_middle_scratch_all_values_flat_state_profiled(
                     for head_index in 0..heads {
                         let vector_base = (batch_index * heads + head_index) * head_size;
                         let local_vector_base = head_index * head_size;
-                        let r_vector = &r_values[vector_base..vector_base + head_size];
-                        let k_vector = &k_values[vector_base..vector_base + head_size];
+                        let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                        let k_vector = &k_kernel[vector_base..vector_base + head_size];
                         let v_vector = &v_values[vector_base..vector_base + head_size];
                         let w_vector = &w_values[vector_base..vector_base + head_size];
-                        let a_vector = &a_values[vector_base..vector_base + head_size];
+                        let a_vector = &a_kernel[vector_base..vector_base + head_size];
                         let k_deformed_vector =
-                            &k_deformed_values[vector_base..vector_base + head_size];
+                            &k_deformed_kernel[vector_base..vector_base + head_size];
                         for row_index in 0..head_size {
                             out_batch[local_vector_base + row_index] = timestep_output_row(
                                 kernel,
@@ -4099,13 +4366,13 @@ pub(crate) fn time_mixer_middle_scratch_all_values_flat_state_profiled(
                 for head_index in 0..heads {
                     let vector_base = (batch_index * heads + head_index) * head_size;
                     let local_vector_base = head_index * head_size;
-                    let r_vector = &r_values[vector_base..vector_base + head_size];
-                    let k_vector = &k_values[vector_base..vector_base + head_size];
+                    let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                    let k_vector = &k_kernel[vector_base..vector_base + head_size];
                     let v_vector = &v_values[vector_base..vector_base + head_size];
                     let w_vector = &w_values[vector_base..vector_base + head_size];
-                    let a_vector = &a_values[vector_base..vector_base + head_size];
+                    let a_vector = &a_kernel[vector_base..vector_base + head_size];
                     let k_deformed_vector =
-                        &k_deformed_values[vector_base..vector_base + head_size];
+                        &k_deformed_kernel[vector_base..vector_base + head_size];
                     let mut out_sum = 0.0f32;
                     for row_index in 0..head_size {
                         let out_value = timestep_output_row(
@@ -4154,13 +4421,13 @@ pub(crate) fn time_mixer_middle_scratch_all_values_flat_state_profiled(
                         let state_base = vector_base * head_size;
                         let local_state_base = head_index * head_size * head_size;
                         let local_vector_base = head_index * head_size;
-                        let r_vector = &r_values[vector_base..vector_base + head_size];
-                        let k_vector = &k_values[vector_base..vector_base + head_size];
+                        let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                        let k_vector = &k_kernel[vector_base..vector_base + head_size];
                         let v_vector = &v_values[vector_base..vector_base + head_size];
                         let w_vector = &w_values[vector_base..vector_base + head_size];
-                        let a_vector = &a_values[vector_base..vector_base + head_size];
+                        let a_vector = &a_kernel[vector_base..vector_base + head_size];
                         let k_deformed_vector =
-                            &k_deformed_values[vector_base..vector_base + head_size];
+                            &k_deformed_kernel[vector_base..vector_base + head_size];
                         for row_index in 0..head_size {
                             let row_base = state_base + row_index * head_size;
                             let local_row_base = local_state_base + row_index * head_size;
@@ -4192,13 +4459,13 @@ pub(crate) fn time_mixer_middle_scratch_all_values_flat_state_profiled(
                     let state_base = vector_base * head_size;
                     let local_state_base = head_index * head_size * head_size;
                     let local_vector_base = head_index * head_size;
-                    let r_vector = &r_values[vector_base..vector_base + head_size];
-                    let k_vector = &k_values[vector_base..vector_base + head_size];
+                    let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                    let k_vector = &k_kernel[vector_base..vector_base + head_size];
                     let v_vector = &v_values[vector_base..vector_base + head_size];
                     let w_vector = &w_values[vector_base..vector_base + head_size];
-                    let a_vector = &a_values[vector_base..vector_base + head_size];
+                    let a_vector = &a_kernel[vector_base..vector_base + head_size];
                     let k_deformed_vector =
-                        &k_deformed_values[vector_base..vector_base + head_size];
+                        &k_deformed_kernel[vector_base..vector_base + head_size];
                     let mut out_sum = 0.0f32;
                     for row_index in 0..head_size {
                         let row_base = state_base + row_index * head_size;
@@ -4249,13 +4516,13 @@ pub(crate) fn time_mixer_middle_scratch_all_values_flat_state_profiled(
                     let vector_base = (batch_index * heads + head_index) * head_size;
                     let local_state_base = head_index * head_size * head_size;
                     let local_vector_base = head_index * head_size;
-                    let r_vector = &r_values[vector_base..vector_base + head_size];
-                    let k_vector = &k_values[vector_base..vector_base + head_size];
+                    let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                    let k_vector = &k_kernel[vector_base..vector_base + head_size];
                     let v_vector = &v_values[vector_base..vector_base + head_size];
                     let w_vector = &w_values[vector_base..vector_base + head_size];
-                    let a_vector = &a_values[vector_base..vector_base + head_size];
+                    let a_vector = &a_kernel[vector_base..vector_base + head_size];
                     let k_deformed_vector =
-                        &k_deformed_values[vector_base..vector_base + head_size];
+                        &k_deformed_kernel[vector_base..vector_base + head_size];
                     for row_index in 0..head_size {
                         let row_base = local_state_base + row_index * head_size;
                         let state_row = &state_batch[row_base..row_base + head_size];
@@ -4282,12 +4549,12 @@ pub(crate) fn time_mixer_middle_scratch_all_values_flat_state_profiled(
                 let vector_base = (batch_index * heads + head_index) * head_size;
                 let local_state_base = head_index * head_size * head_size;
                 let local_vector_base = head_index * head_size;
-                let r_vector = &r_values[vector_base..vector_base + head_size];
-                let k_vector = &k_values[vector_base..vector_base + head_size];
+                let r_vector = &r_kernel[vector_base..vector_base + head_size];
+                let k_vector = &k_kernel[vector_base..vector_base + head_size];
                 let v_vector = &v_values[vector_base..vector_base + head_size];
                 let w_vector = &w_values[vector_base..vector_base + head_size];
-                let a_vector = &a_values[vector_base..vector_base + head_size];
-                let k_deformed_vector = &k_deformed_values[vector_base..vector_base + head_size];
+                let a_vector = &a_kernel[vector_base..vector_base + head_size];
+                let k_deformed_vector = &k_deformed_kernel[vector_base..vector_base + head_size];
                 let mut out_sum = 0.0f32;
                 for row_index in 0..head_size {
                     let row_base = local_state_base + row_index * head_size;
@@ -4770,6 +5037,7 @@ mod tests {
                             &vectors[4],
                             &vectors[5],
                             state,
+                            MemoryUpdate::Rwkv7,
                             None,
                         )
                     };
@@ -4859,10 +5127,8 @@ mod tests {
             for input in [&strided, &contiguous, &offset] {
                 for input in [input.clone(), input.unsqueeze(1).unwrap()] {
                     let expected = nn_ops::layer_norm_slow(&input, &weight, &bias, 1e-5).unwrap();
-                    let actual = crate::cpu_config::with_oracle_cpu_config(|| {
-                        with_centered_layer_norm(true, || {
-                            layer_norm_last_dim(&input, &weight, &bias, 1e-5)
-                        })
+                    let actual = with_centered_layer_norm(true, || {
+                        layer_norm_last_dim(&input, &weight, &bias, 1e-5)
                     })
                     .unwrap();
                     let expected = expected.flatten_all().unwrap().to_vec1::<f32>().unwrap();
@@ -5380,6 +5646,7 @@ mod tests {
             &a_bhk,
             &k_deformed_bhk,
             &state_bhkk,
+            MemoryUpdate::Rwkv7,
             None,
         )
         .unwrap();
@@ -5395,6 +5662,7 @@ mod tests {
             &state_b1hkk,
             heads,
             head_size,
+            MemoryUpdate::Rwkv7,
             None,
         )
         .unwrap();
@@ -5411,6 +5679,7 @@ mod tests {
             head_size,
             true,
             true,
+            MemoryUpdate::Rwkv7,
             None,
         )
         .unwrap();
@@ -5427,6 +5696,7 @@ mod tests {
             head_size,
             false,
             true,
+            MemoryUpdate::Rwkv7,
             None,
         )
         .unwrap();
@@ -5445,6 +5715,7 @@ mod tests {
             head_size,
             true,
             true,
+            MemoryUpdate::Rwkv7,
             None,
         )
         .unwrap();
@@ -5462,6 +5733,7 @@ mod tests {
             head_size,
             true,
             true,
+            MemoryUpdate::Rwkv7,
             None,
         )
         .unwrap();
@@ -5483,6 +5755,7 @@ mod tests {
             head_size,
             true,
             true,
+            MemoryUpdate::Rwkv7,
             None,
         )
         .unwrap();
@@ -5630,5 +5903,353 @@ mod tests {
                 .unwrap(),
             1e-6,
         );
+    }
+
+    /// The symmetric erase as it is written (in f64): `c = sqrt(a) kd`,
+    /// `S' = S diag(w) - (S c) c^T + v c^T`, `out = S' (sqrt(a) r)`, with
+    /// `kd` and `v` the scaled unit vectors of the raw key and value.
+    /// Returns (out, next state, `a kd` for the layer's bonus term).
+    #[allow(clippy::too_many_arguments)]
+    fn symmetric_erase_as_written(
+        r: &[f32],
+        k_raw: &[f32],
+        v_raw: &[f32],
+        w: &[f32],
+        a: &[f32],
+        k_scale: &[f32],
+        v_scale: &[f32],
+        state: &[f32],
+        head_size: usize,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let vectors = r.len() / head_size;
+        let unit = |values: &[f32], scale: f32| -> Vec<f64> {
+            let norm = (values.iter().map(|x| *x as f64 * *x as f64).sum::<f64>())
+                .sqrt()
+                .max(L2_NORM_MIN as f64);
+            values
+                .iter()
+                .map(|x| *x as f64 / norm * scale as f64)
+                .collect()
+        };
+        let (mut out, mut next, mut bonus_key) = (Vec::new(), Vec::new(), Vec::new());
+        for vector in 0..vectors {
+            let at = vector * head_size..(vector + 1) * head_size;
+            let kd = unit(&k_raw[at.clone()], k_scale[vector]);
+            let v = unit(&v_raw[at.clone()], v_scale[vector]);
+            let root: Vec<f64> = a[at.clone()].iter().map(|x| (*x as f64).sqrt()).collect();
+            let c: Vec<f64> = (0..head_size).map(|j| root[j] * kd[j]).collect();
+            let read: Vec<f64> = (0..head_size)
+                .map(|j| root[j] * r[at.start + j] as f64)
+                .collect();
+            for row in 0..head_size {
+                let memory = &state[(vector * head_size + row) * head_size..][..head_size];
+                let measured: f64 = (0..head_size).map(|j| memory[j] as f64 * c[j]).sum();
+                let mut read_out = 0.0f64;
+                for j in 0..head_size {
+                    let after =
+                        memory[j] as f64 * w[at.start + j] as f64 - measured * c[j] + v[row] * c[j];
+                    next.push(after as f32);
+                    read_out += after * read[j];
+                }
+                out.push(read_out as f32);
+            }
+            bonus_key.extend((0..head_size).map(|j| (a[at.start + j] as f64 * kd[j]) as f32));
+        }
+        (out, next, bonus_key)
+    }
+
+    #[test]
+    fn symmetric_erase_matches_its_written_form_in_every_recurrence_function() {
+        let (batch, heads, head_size) = (3usize, 2usize, 8usize);
+        let channels = heads * head_size;
+        let fixture = |seed: usize, scale: f32, offset: f32, len: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| (((i * 37 + seed * 101) % 211) as f32 / 211.0 - 0.5) * scale + offset)
+                .collect::<Vec<_>>()
+        };
+        let r = fixture(1, 2.0, 0.1, batch * channels);
+        let k_raw = fixture(2, 3.0, -0.2, batch * channels);
+        let v_raw = fixture(3, 1.5, 0.3, batch * channels);
+        let w = fixture(4, 0.9, 0.5, batch * channels); // decays in (0.05, 0.95)
+        let mut a = fixture(5, 0.98, 0.5, batch * channels); // erase strengths in (0.01, 0.99)
+        a[3] = 0.0; // a sigmoid's limits are reachable in f32
+        a[channels + 5] = 1.0;
+        let k_scale = fixture(6, 0.8, 0.6, batch * heads);
+        let v_scale = fixture(7, 0.8, 0.6, batch * heads);
+        let state = fixture(8, 1.0, 0.05, batch * channels * head_size);
+        let (expected_out, expected_state, bonus_key) = symmetric_erase_as_written(
+            &r, &k_raw, &v_raw, &w, &a, &k_scale, &v_scale, &state, head_size,
+        );
+        // RWKV-7's update gives other values on this input: the test can tell the two apart.
+        let b1c = |values: &[f32]| {
+            Tensor::from_vec(values.to_vec(), (batch, 1usize, channels), &Device::Cpu).unwrap()
+        };
+        let b1h = |values: &[f32]| {
+            Tensor::from_vec(values.to_vec(), (batch, 1usize, heads), &Device::Cpu).unwrap()
+        };
+        let (r_b1c, k_b1c, v_b1c, w_b1c, a_b1c) =
+            (b1c(&r), b1c(&k_raw), b1c(&v_raw), b1c(&w), b1c(&a));
+        let (k_scale_b1h, v_scale_b1h) = (b1h(&k_scale), b1h(&v_scale));
+        let state_b1hkk = Tensor::from_vec(
+            state.clone(),
+            (batch, 1usize, heads, head_size, head_size),
+            &Device::Cpu,
+        )
+        .unwrap();
+        let flat = |tensor: &Tensor| tensor.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let tolerance = 2e-6;
+        let symmetric = MemoryUpdate::SymmetricErase;
+
+        // The tensor-level functions: the caller prepares kd, k = a kd and v.
+        let b1hk = (batch, 1usize, heads, head_size);
+        let kd_b1hk =
+            l2_normalize_scaled_b1hk(&k_b1c.reshape(b1hk).unwrap(), &k_scale_b1h).unwrap();
+        let a_bhk = a_b1c.reshape(b1hk).unwrap().squeeze(1).unwrap();
+        let kd_bhk = kd_b1hk.squeeze(1).unwrap();
+        let k_bhk = kd_bhk.broadcast_mul(&a_bhk).unwrap();
+        let v_bhk = l2_normalize_scaled_b1hk(&v_b1c.reshape(b1hk).unwrap(), &v_scale_b1h)
+            .unwrap()
+            .squeeze(1)
+            .unwrap();
+        let r_bhk = r_b1c.reshape(b1hk).unwrap().squeeze(1).unwrap();
+        let w_bhk = w_b1c.reshape(b1hk).unwrap().squeeze(1).unwrap();
+        let state_bhkk = state_b1hkk.squeeze(1).unwrap();
+        let (out, next) = single_timestep_profiled(
+            &r_bhk,
+            &k_bhk,
+            &v_bhk,
+            &w_bhk,
+            &a_bhk,
+            &kd_bhk,
+            &state_bhkk,
+            symmetric,
+            None,
+        )
+        .unwrap();
+        assert_close(&flat(&out), &expected_out, tolerance);
+        assert_close(&flat(&next), &expected_state, tolerance);
+        let (old_out, old_next) = single_timestep_profiled(
+            &r_bhk,
+            &k_bhk,
+            &v_bhk,
+            &w_bhk,
+            &a_bhk,
+            &kd_bhk,
+            &state_bhkk,
+            MemoryUpdate::Rwkv7,
+            None,
+        )
+        .unwrap();
+        let largest = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max)
+        };
+        assert!(largest(&flat(&old_out), &expected_out) > 1e-2);
+        assert!(largest(&flat(&old_next), &expected_state) > 1e-2);
+
+        let rows: Vec<Tensor> = (0..batch)
+            .map(|b| state_b1hkk.narrow(0, b, 1).unwrap())
+            .collect();
+        let row_refs: Vec<&Tensor> = rows.iter().collect();
+        for source in [
+            TimestepStateInput::Packed(&state_bhkk),
+            TimestepStateInput::Rows(&row_refs),
+        ] {
+            let out = single_timestep_output_with_state_profiled(
+                &r_bhk, &k_bhk, &v_bhk, &w_bhk, &a_bhk, &kd_bhk, source, symmetric, None,
+            )
+            .unwrap();
+            assert_close(&flat(&out), &expected_out, tolerance);
+        }
+
+        // The functions that prepare kd and v themselves.
+        let (out, next) = single_timestep_b1c_profiled(
+            &r_b1c,
+            &k_b1c,
+            &v_b1c,
+            &w_b1c,
+            &a_b1c,
+            &k_scale_b1h,
+            &v_scale_b1h,
+            &state_b1hkk,
+            heads,
+            head_size,
+            symmetric,
+            None,
+        )
+        .unwrap();
+        assert_close(&flat(&out), &expected_out, tolerance);
+        assert_close(&flat(&next), &expected_state, tolerance);
+        let out = single_timestep_output_b1c_profiled(
+            &r_b1c,
+            &k_b1c,
+            &v_b1c,
+            &w_b1c,
+            &a_b1c,
+            &k_scale_b1h,
+            &v_scale_b1h,
+            &state_b1hkk,
+            heads,
+            head_size,
+            symmetric,
+            None,
+        )
+        .unwrap();
+        assert_close(&flat(&out), &expected_out, tolerance);
+
+        // The scratch functions, with and without the next state. Their `k_values` feed the
+        // layer's bonus term and stay `a kd`.
+        let check = |middle: TimeMixerMiddleScratchOutput, with_state: bool| {
+            assert_close(&middle.out_values, &expected_out, tolerance);
+            assert_close(&middle.k_values, &bonus_key, tolerance);
+            if with_state {
+                let next = match (&middle.next_state_values, &middle.next_state_bhkk) {
+                    (Some(values), _) => values.clone(),
+                    (None, Some(tensor)) => flat(tensor),
+                    (None, None) => panic!("the next state was asked for"),
+                };
+                assert_close(&next, &expected_state, tolerance);
+            }
+        };
+        for with_state in [true, false] {
+            check(
+                time_mixer_middle_scratch_profiled(
+                    &r_b1c,
+                    &k_b1c,
+                    &v_b1c,
+                    &w_b1c,
+                    &a_b1c,
+                    &k_scale_b1h,
+                    &v_scale_b1h,
+                    &state_b1hkk,
+                    heads,
+                    head_size,
+                    with_state,
+                    true,
+                    symmetric,
+                    None,
+                )
+                .unwrap(),
+                with_state,
+            );
+            check(
+                time_mixer_middle_scratch_values_profiled(
+                    &r_b1c,
+                    &k_b1c,
+                    &v_b1c,
+                    &w,
+                    &a,
+                    &k_scale_b1h,
+                    &v_scale_b1h,
+                    &state_b1hkk,
+                    heads,
+                    head_size,
+                    with_state,
+                    true,
+                    symmetric,
+                    None,
+                )
+                .unwrap(),
+                with_state,
+            );
+            check(
+                time_mixer_middle_scratch_wav_values_profiled(
+                    &r_b1c,
+                    &k_b1c,
+                    &v_raw,
+                    &w,
+                    &a,
+                    &k_scale_b1h,
+                    &v_scale_b1h,
+                    &state_b1hkk,
+                    heads,
+                    head_size,
+                    with_state,
+                    true,
+                    symmetric,
+                    None,
+                )
+                .unwrap(),
+                with_state,
+            );
+            check(
+                time_mixer_middle_scratch_all_values_profiled(
+                    &r,
+                    &k_raw,
+                    &v_raw,
+                    &w,
+                    &a,
+                    &k_scale,
+                    &v_scale,
+                    &state_b1hkk,
+                    batch,
+                    heads,
+                    head_size,
+                    with_state,
+                    true,
+                    symmetric,
+                    None,
+                )
+                .unwrap(),
+                with_state,
+            );
+            check(
+                time_mixer_middle_scratch_all_values_flat_state_profiled(
+                    &r,
+                    &k_raw,
+                    &v_raw,
+                    &w,
+                    &a,
+                    &k_scale,
+                    &v_scale,
+                    &state,
+                    false,
+                    batch,
+                    heads,
+                    head_size,
+                    with_state,
+                    false,
+                    &Device::Cpu,
+                    symmetric,
+                    None,
+                )
+                .unwrap(),
+                with_state,
+            );
+        }
+
+        // An entity's first row: the memory is zero and the function is told so.
+        let zeros = vec![0.0f32; state.len()];
+        let (zero_out, zero_state, _) = symmetric_erase_as_written(
+            &r, &k_raw, &v_raw, &w, &a, &k_scale, &v_scale, &zeros, head_size,
+        );
+        for with_state in [true, false] {
+            let middle = time_mixer_middle_scratch_all_values_flat_state_profiled(
+                &r,
+                &k_raw,
+                &v_raw,
+                &w,
+                &a,
+                &k_scale,
+                &v_scale,
+                &[],
+                true,
+                batch,
+                heads,
+                head_size,
+                with_state,
+                false,
+                &Device::Cpu,
+                symmetric,
+                None,
+            )
+            .unwrap();
+            assert_close(&middle.out_values, &zero_out, tolerance);
+            if with_state {
+                assert_close(&middle.next_state_values.unwrap(), &zero_state, tolerance);
+            }
+        }
     }
 }

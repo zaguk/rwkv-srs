@@ -1,7 +1,7 @@
 # Public Rust package release checks
 
 The generated public repository contains the Rust/PyO3 runtime, the thin
-Python facade, a compact test suite, and the runtime-supported V1, V5o and V2o
+Python facade, a compact test suite, and the runtime-supported V1, V2o and V3o
 Safetensors models. It deliberately omits the internal Torch oracle,
 private/reference corpora, `.pth` source checkpoints, experimental benchmarks,
 and PGO training machinery. It is a generated distribution mirror of the
@@ -10,16 +10,15 @@ canonical private repository and does not operate a public contribution workflow
 The source export includes V2o (`rwkv-p-v2o`, and its 15-epoch weight set
 `rwkv-p-v2o-e15`) alongside V1. V2o runs V1's network on 166 inputs that it
 derives natively from raw Anki revlog rows and the collection catalog.
-See its [integration contract](V2O_DOWNSTREAM_INTEGRATION.md).
-The export also includes V5o-a, with independently generated synthetic release
-outputs. V5o-a is deprecated: V2o supersedes it, and a future release will
-remove it. It remains available and unchanged in this release.
-See its [integration contract](V5O_DOWNSTREAM_INTEGRATION.md).
+See its [integration contract](V2O_DOWNSTREAM_INTEGRATION.md). From 0.1.3 on it
+also includes V3o (`rwkv-p-v3o`), which takes V2o's inputs and adds a recurrent
+memory per block of cards created together
+([integration contract](V3O_DOWNSTREAM_INTEGRATION.md)).
 Model weights are excluded from generic wheels and sdists.
 
-Package version **0.1.2** has native API **81**, which adds V2o. The
-[release notes](RELEASE_NOTES.md) describe the changes since 0.1.1 and upgrade
-requirements. The Python facade and native extension must be installed
+Package version **0.1.3** has native API **87**, which adds V3o and removes
+V5o. The [release notes](RELEASE_NOTES.md) describe the changes since 0.1.2 and
+upgrade requirements. The Python facade and native extension must be installed
 together.
 
 Package metadata intentionally contains no project-level license declaration.
@@ -38,20 +37,20 @@ named-model lookup separately from the generic wheel contract.
 Native API 76 adds optional, per-runtime `state_precision="fp16"` storage for
 card/note recurrent tensors on CPU and resident processing GPUs. FP32 remains
 the default and arithmetic remains FP32. FP16 checkpoints encode card/note
-tensors at half size (V1 container v5, V5o v6); existing FP32 formats remain
+tensors at half size (V1 container v5); existing FP32 formats remain
 unchanged and readable. FP32 → FP16 checkpoint conversion is supported, while
 FP16 → FP32 is rejected. Select `state_precision="fp16"` explicitly to load
 an FP16 checkpoint. CPU/GPU/checkpoint rounding follows one central nearest/even
-policy. Installed-artifact tests cover both
-models, Oracle/Fast/forced-scalar execution, owner threads, checkpoint/undo/Live
-lifecycle, selective merge-save, V5o rebuilds and GPU-unavailable recovery.
+policy. Installed-artifact tests cover Oracle/Fast/forced-scalar execution, owner
+threads, checkpoint/undo/Live lifecycle, selective merge-save and GPU-unavailable
+recovery.
 FP16 storage and GPU prediction arithmetic are separate public opt-ins;
 alternate rounding policies are not supported.
 
 Native API 77 adds compact CPU curve transport. The Python facade still returns
 independent mutable `array('f')` curves with the same values; native transport
 avoids creating a Python float for each coordinate. Rebuild the extension when
-updating the facade. FP16 checkpoint loading and V5o model loading also avoid
+updating the facade. FP16 checkpoint loading also avoids
 redundant temporary buffers while retaining finite-value and identity checks.
 Checkpoint formats, public method signatures and precision defaults are unchanged.
 
@@ -59,16 +58,17 @@ Native API 78 adds per-runtime `gpu_prediction_math="fp16"` for V1 GPU
 predictions and Live refreshes, independent of canonical storage precision.
 FP32 remains the default. Initialization selects optimized FP16, compatible
 FP16, or FP32 kernels and reports actual math/fallback in `gpu_profile()`.
-Native API 79 extends this opt-in to V5o, using the shared observational half
-shader with V5o's interleaved schedule and compact probability correction.
-V5o's state-producing pre-answer predictions/feedback remain FP32. Rebuild
-the extension together with the facade.
-Native API 80 adds one-pass V5o selective checkpoint merge-save with atomic
-publication; checkpoint formats and precision defaults remain unchanged.
+Rebuild the extension together with the facade.
 Native API 81 adds V2o: `rebuild_collection()`, `update_catalog()`, raw revlog
 row input, and checkpoint containers v7 (FP32) and v8 (FP16 card/note state).
-Both precision opt-ins apply to V2o, which runs V1's GPU kernels. V1 and V5o
-formats and outputs are unchanged.
+Both precision opt-ins apply to V2o, which runs V1's GPU kernels. V1 formats
+and outputs are unchanged.
+Native API 87 is the first released one with V3o. It uses V2o's methods and
+rows, and checkpoint containers v9 (FP32) and v10 (FP16 card, note and block
+state). It also removes V5o, which native APIs 79 and 80 had extended. V5o's
+models and checkpoints (containers v4 and v6) are refused with a message that
+says so, and those container numbers stay reserved. Native APIs 82 to 86 were
+development builds.
 GPU-less release tests cover configuration, checkpoint/CPU invariance, owner
 threads and recovery; set `RWKV_SRS_RELEASE_GPU_TEST=1` to additionally test the
 installed artifact on actual GPU hardware. See the
@@ -78,10 +78,10 @@ installed artifact on actual GPU hardware. See the
 
 ## GPU prediction math
 
-Construct a V1, V5o or V2o runtime with `gpu_prediction_math="fp16"` to opt
+Construct a V1, V2o or V3o runtime with `gpu_prediction_math="fp16"` to opt
 into full-half GPU prediction arithmetic. Each model uses its retained
 input/state preparation optimizations; performance still depends on the model
-and workload. V2o runs V1's kernels.
+and workload. V2o runs V1's kernels, and V3o runs kernels generated from them.
 Use `gpu_prediction_math="fp32"` to select FP32 explicitly. Omission or `None`
 defaults to FP32; the private diagnostic environment selectors remain available
 only when the public option is omitted. Explicit choices belong to individual
@@ -91,15 +91,13 @@ The choice applies to GPU `predict_many()`, `predict_many_f32()` and Live
 Session refreshes. It is independent of `state_precision`, which controls
 canonical card/note storage. CPU inference and all processing retain their
 existing arithmetic. It is not checkpoint metadata: supply the option again
-when restoring. V5o's existing optional FP16 cached state/weights remain a
-separate policy, and processing (including its feedback predictions) stays FP32.
+when restoring.
 
 Initialization tries the optimized FP16 kernels when subgroup features permit,
 then compatible FP16 kernels, then FP32. This decision is retained until the
-GPU executor is released. Both math modes of V1 and V2o require FP16 shader
-execution for the existing state mirrors. V5o can also fall back to FP32 state
-mirrors on hardware without executable FP16. Allocation/execution errors use the usual GPU
-exceptions and caller-selected CPU `fallback_mode`.
+GPU executor is released. Both math modes of every model require FP16 shader
+execution for the existing state mirrors. Allocation/execution errors use the
+usual GPU exceptions and caller-selected CPU `fallback_mode`.
 
 `initialize_gpu()` and `gpu_profile()` report:
 
@@ -110,7 +108,16 @@ exceptions and caller-selected CPU `fallback_mode`.
 | `prediction_math_fallback_reason` | Why a less specialized kernel/precision was selected, or `None`. |
 
 FP16 can therefore appear with a fallback reason when compatible kernels
-replace the optimized ones. Output probabilities remain FP32 values in either
+replace the optimized ones. From 0.1.3 on, FP16 arithmetic of every model
+is also checked while it runs (normalization statistics in FP32, rejection of
+rows with non-finite statistics, and a comparison of sampled rows with the
+CPU on a predictor's first, second, fourth, eighth call and so on, with 0.02
+allowed). A runtime whose call fails a check answers it with FP32 arithmetic,
+keeps FP32 arithmetic from then on, and reports the reason here;
+`prediction_self_checks`, `prediction_self_check_rows` and
+`last_prediction_self_check_difference` count the comparisons. Among adapters
+of one device type, Vulkan and Metal are preferred to Direct3D 12 from the same
+release; `WGPU_BACKEND` restricts the choice. Output probabilities remain FP32 values in either
 math mode; `predict_many_f32()` names the output transport.
 
 FP16 error and performance depend on the model, workload, and GPU. There is no
@@ -154,12 +161,9 @@ On Linux this builds and validates an `abi3` wheel tagged exactly
    while Torch-only source and model weights are absent;
 8. installs that source distribution into a second fresh environment;
 9. runs the release suite from the extracted source artifact; and
-10. overlays the repository V1, V5o and V2o models into each installed
-    generic wheel environment and verifies named lookup, artifact identity, V1
-    native inference, and V5o Oracle/Fast/forced-scalar prediction,
-    processing, state-only replay, frozen external-CPU probabilities,
-    versioned transport, checkpoint continuation, Live undo/lifecycle, curve
-    rejection, and typed GPU-unavailable fallback. For each V2o weight set it
+10. overlays the repository V1, V2o and V3o models into each installed generic
+    wheel environment and verifies named lookup, artifact identity and V1
+    native inference. For each V2o and V3o weight set it
     verifies frozen probabilities from raw rows in Oracle and Fast (with and
     without SIMD) and on a GPU when one is present, full rebuild, checkpoint
     continuation, undo and a Live session. This
@@ -210,10 +214,9 @@ Literal 32-bit x86/i686 is not supported. Hosted CI proves CPU execution and
 typed GPU-unavailable recovery; it does not qualify Vulkan, Metal, or DX12
 computation without separate target-native GPU hardware.
 
-Ordinary release CI uses generated synthetic V1/V5o weights and compact
-fabricated V5o rows with frozen independent-CPU outputs. V2o's frozen outputs
-come from a fabricated collection, computed without Rust by an independent
-implementation of its input derivation and the reference model. It does not import
+Ordinary release CI uses generated synthetic V1 weights. V2o's and V3o's frozen
+outputs come from fabricated collections, computed without Rust by an independent
+implementation of their input derivation and the reference models. It does not import
 an external reference implementation, CUDA, private/full parquets, or full-cohort
 result streams. Trained-model checks use explicit repository model overlays.
 
@@ -228,8 +231,8 @@ Safetensors files; Torch `.pth`/`.pt` checkpoints are not supported by the
 distributed backend.
 
 Every successful matrix lane uploads only its exact tested wheel and sidecars.
-For the tag `v0.1.2`, the release job requires the Python package, Rust
-crate, wheel, and tag versions all to equal `0.1.2`; downloads all six job
+For the tag `v0.1.3`, the release job requires the Python package, Rust
+crate, wheel, and tag versions all to equal `0.1.3`; downloads all six job
 artifacts; rechecks their ABI, platform, architecture, hashes, sizes, targets,
 and common source commit; and writes aggregate `SHA256SUMS` and
 `RELEASE_PROVENANCE.json` files. It then creates a GitHub Release whose uploaded

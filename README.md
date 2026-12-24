@@ -20,8 +20,8 @@ the foundation of this project.
 adaptation, Rust implementation, Python bindings, tests, tooling,
 documentation, and subsequent development—was coded by AI under human
 direction: by OpenAI's Codex through release 0.1.1, and by Anthropic's Claude
-since then (V2o and release 0.1.2). This statement does not supersede the
-attribution above for the original RWKV source on which the project was based.
+since then (V2o, V3o and every release from 0.1.2 on). This statement does not
+supersede the attribution above for the original RWKV source on which the project was based.
 
 Third-party attributions and exact locked dependency license texts are recorded
 in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and
@@ -30,8 +30,8 @@ in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and
 > The API and checkpoint format are still pre-1.0. Pin an exact package version
 > and retain checkpoint backups while integrating it.
 
-See the [0.1.2 release notes](docs/RELEASE_NOTES.md) for V2o, the deprecation
-of V5o-a, and upgrade requirements.
+See the [0.1.3 release notes](docs/RELEASE_NOTES.md) for V3o, the changes since
+0.1.2 and upgrade requirements.
 
 ## Models
 
@@ -45,38 +45,34 @@ runtime = RWKV_SRS(model="/path/to/model.safetensors")
 ```
 
 The repository retains two runtime-supported V1 Safetensors models under
-`tests/fixtures/models/`, with hashes and origin recorded beside them, and
-`rwkv-p-v5o/`, containing V5o-a. **V5o-a is deprecated: V2o supersedes it, and
-a future release will remove it.** It remains available and unchanged in this
-release. It was experimental, with a reported marginal LogLoss improvement
-over V1 (less than 1% relative reduction).
-V1 and V5o support readable CPU Oracle, portable/custom-SIMD CPU Fast, and
-optional GPU execution.
-Select V5o-a with `RWKV_SRS(model="rwkv-p-v5o", cpu_mode="fast")` in a source
-checkout or a downstream package that supplies its weights. V5o has exact
-integer-clock inputs and optional first-answer predictions, distinct from V1.
-Use `rebuild_retained_history()` to atomically reconstruct V5o state after card
-deletions or catalog metadata changes, supplying the full current catalog and
-ordered history. Oracle, Fast, and GPU modes are supported.
-V5o GPU ranking uses FP16 cached state/weights when supported, with FP32 math;
-canonical processing state and checkpoints default to FP32, with optional
-FP16 card/note storage.
-See the [V5o integration guide](docs/V5O_DOWNSTREAM_INTEGRATION.md) for the
-input contract, precision choices, and limitations.
-V2o (`RWKV_SRS(model="rwkv-p-v2o")`, native API 81+) supersedes V5o-a. It runs
-V1's network on 166 inputs that it derives itself from raw Anki data: pass
-revlog rows (`id`, `cid`, `ease`, `time`, `type`, `factor`), the cards and
-decks tables and the day-rollover phase to `rebuild_collection()` once, then
-process answers as they happen and apply catalog changes with
-`update_catalog()`. Resets, deletions and moves are accepted incrementally, as
-for V1. `check_history_consistency()` and `history_mismatch()` take the same
-rows and tables and report when the reviews differ from the processed ones, or
-when a reviewed card was moved, deleted or reordered within its note or its
-deck's preset changed. Oracle, Fast and GPU modes are supported; it has no curve heads. Its model set
-has two weight sets of one training run: `rwkv-p-v2o` (10 base epochs) and
-`rwkv-p-v2o-e15` (15 base epochs), with the same inputs and code, each in its
-own directory under `tests/fixtures/models/`. See the
-[V2o integration guide](docs/V2O_DOWNSTREAM_INTEGRATION.md).
+`tests/fixtures/models/`, with hashes and origin recorded beside them. V1
+supports readable CPU Oracle, portable/custom-SIMD CPU Fast, and optional GPU
+execution.
+V2o (`RWKV_SRS(model="rwkv-p-v2o")`, native API 81+) runs V1's network on 166
+inputs that it derives itself from raw Anki data: pass revlog rows (`id`,
+`cid`, `ease`, `time`, `type`, `factor`), the cards and decks tables and the
+day-rollover phase to `rebuild_collection()` once, then process answers as they
+happen and apply catalog changes with `update_catalog()`. Resets, deletions and
+moves are accepted incrementally, as for V1. `check_history_consistency()` and
+`history_mismatch()` take the same rows and tables and report when the reviews
+differ from the processed ones, or when a reviewed card was moved, deleted or
+reordered within its note or its deck's preset changed. Oracle, Fast and GPU
+modes are supported; it has no curve heads. Its model set has two weight sets
+of one training run: `rwkv-p-v2o` (10 base epochs) and `rwkv-p-v2o-e15` (15
+base epochs), with the same inputs and code, each in its own directory under
+`tests/fixtures/models/`. See the [V2o integration
+guide](docs/V2O_DOWNSTREAM_INTEGRATION.md).
+
+V3o (`RWKV_SRS(model="rwkv-p-v3o")`, native API 87+) takes V2o's inputs through
+the same methods, with a new network: beside V2o's memories it keeps one per
+*creation block*, up to 25 cards made in one sitting, which it derives from the
+cards table. Its reference bundle reports 0.75% to 0.79% lower LogLoss than V2o's
+on validation users, and a call takes about 9% longer. Pass it every card of the collection, unreviewed ones included. See the [V3o
+integration guide](docs/V3O_DOWNSTREAM_INTEGRATION.md).
+
+V5o is no longer supported: release 0.1.2 was the last with it, and its models
+and checkpoints are refused with a message that says so. V2o supersedes it.
+
 All repository models are excluded from generic wheels and source
 distributions. Downstream applications may deliberately copy a supported model
 under `rwkv_srs/pretrained/`; named lookup then works without requiring their
@@ -119,28 +115,25 @@ Omitting `seed` selects the native deterministic seed `5489`.
 
 ### Model-specific inputs and outputs
 
-V1 uses scheduler-context rows and supports retrievability curves. V5o uses
-integer-millisecond query/answer rows and predicts an immediate Pass probability;
-an initial answer without a pre-answer query returns `None`, and curve requests
-are rejected. V2o uses raw revlog rows with the collection's cards and decks
-tables and also predicts an immediate Pass probability; rows that are not
-model reviews (first reviews, ease-0, cram and dropped rows) return `None`,
-and curve requests are rejected. Each model has its own input and checkpoint
-contract.
+V1 uses scheduler-context rows and supports retrievability curves. V2o and V3o
+use raw revlog rows with the collection's cards and decks tables and predict an
+immediate Pass probability; rows that are not model reviews (first reviews,
+ease-0, cram and dropped rows) return `None`, and curve requests are rejected.
+Each model has its own checkpoints: recurrent state is never exchanged between
+models, not even between V2o and V3o.
 
 Use `cpu_mode="fast"` for scalar Fast execution and as the default for mutating
 batch calls. Pass `mode="fast"` or `mode="gpu"` explicitly to `predict_many()`;
 its default remains Oracle. `ReviewBatch` and `PredictionBatch` provide V1
-transport, `V5oReviewBatch` provides V5o mapping, columnar, and buffer input,
-and `V2oReviewBatch` carries V2o revlog rows and prediction queries.
-See the [V5o integration guide](docs/V5O_DOWNSTREAM_INTEGRATION.md) for exact
-fields, retained-history rebuilds, Live Session clocks, undo, and packaging,
-and the [V2o integration guide](docs/V2O_DOWNSTREAM_INTEGRATION.md) for V2o's
-fields, lifecycle, history checks and checkpoints.
+transport, and `V2oReviewBatch` carries V2o's and V3o's revlog rows and
+prediction queries. See the
+[V2o integration guide](docs/V2O_DOWNSTREAM_INTEGRATION.md) for the fields,
+lifecycle, history checks and checkpoints of both, and the
+[V3o integration guide](docs/V3O_DOWNSTREAM_INTEGRATION.md) for what V3o adds.
 
 ### Optional FP16 card/note storage
 
-V1, V5o and V2o accept an immutable, per-runtime storage choice:
+V1, V2o and V3o accept an immutable, per-runtime storage choice:
 
 ```python
 runtime = RWKV_SRS(
@@ -151,7 +144,8 @@ runtime = RWKV_SRS(
 ```
 
 This halves the recurrent tensor payload for cards and notes in CPU RAM and
-resident GPU processing arenas. Deck, preset and collection state remain FP32.
+resident GPU processing arenas, and for V3o's creation blocks. Deck, preset and
+collection state remain FP32.
 CPU/GPU computation widens state to FP32, then rounds each card/note successor
 after **every answer**, including answers within a batch. Predictions do not
 update state. Temporary calculation buffers, model weights, metadata and undo
@@ -165,17 +159,8 @@ diagnostics, `RWKV_SRS_CPU_FAST_HALF_READOUT=0` restores the previous loading
 path; `RWKV_SRS_CPU_FAST_HALF_ALGEBRAIC=0` disables only the algebraic readout.
 Neither optimization changes processing, checkpoint contents, or stored state.
 
-V5o Fast CPU predictions likewise borrow FP16 recurrent storage, widening one
-small row at a time for FP32 calculations. An algebraically simplified readout
-also reduces work, with tiny FP32 rounding differences in predictions. Both are
-enabled automatically; `RWKV_SRS_V5O_CPU_DIRECT_HALF_STATE=0` selects the previous
-loading route, and `RWKV_SRS_V5O_CPU_HALF_ALGEBRAIC=0` disables only the simplified
-readout. V5o processing, its internal feedback predictions, and stored state are
-unchanged.
-
 `process()`, `process_many()`, `build_state_only()`, undo, checkpoint loading,
-and Live Sessions honor the same choice. V5o retained-history rebuilds and
-V2o's `rebuild_collection()` do too.
+and Live Sessions honor the same choice, as does `rebuild_collection()`.
 Scalar processing remains CPU; batch processing can select `mode="gpu"`.
 GPU prediction caches have a separate existing capability-driven policy and
 may already use FP16 with the default runtime. Explicit FP16 state storage
@@ -199,10 +184,9 @@ entity counts by stream; this diagnostic synchronizes deferred GPU state first.
 
 ### Optional FP16 GPU prediction math
 
-V1, V5o and V2o can independently opt into half-precision arithmetic for GPU
-predictions. V2o runs V1's kernels; its
-[integration guide](docs/V2O_DOWNSTREAM_INTEGRATION.md) gives the measured
-differences.
+V1, V2o and V3o can independently opt into half-precision arithmetic for GPU
+predictions. The [V2o](docs/V2O_DOWNSTREAM_INTEGRATION.md) and
+[V3o](docs/V3O_DOWNSTREAM_INTEGRATION.md) guides give the measured differences.
 
 ```python
 with RWKV_SRS(
@@ -220,12 +204,14 @@ Omitting `gpu_prediction_math` uses FP32 by default. Explicit `"fp32"` or
 Session refreshes and `predict_many_f32()` calls. The FP16 option selects the
 complete optimized path automatically; no environment variables are needed.
 CPU inference, processing, and checkpoint contents retain their existing
-precision rules. For V5o, this also leaves the state-producing pre-answer
-prediction and compact feedback on their existing FP32 processing path.
+precision rules.
 
 Initialization tries optimized FP16 kernels, compatible FP16 kernels, then
-FP32. Inspect `requested_prediction_math`, `prediction_math`, and
-`prediction_math_fallback_reason` in `gpu_profile()` to see the outcome.
+FP32. FP16 arithmetic is also checked while it runs: a call with an invalid
+result, or whose sampled rows disagree with the CPU, is answered with FP32
+arithmetic, which that runtime then keeps. Inspect `requested_prediction_math`,
+`prediction_math`, and `prediction_math_fallback_reason` in `gpu_profile()` to
+see the outcome.
 An unavailable GPU still follows the existing `fallback_mode` contract.
 GPU predictions can differ numerically. FP16 error and performance depend on
 the model, workload, and GPU; validate this opt-in for your application.
@@ -245,7 +231,7 @@ RWKV_SRS_BACKEND=rust python -m pytest -q tests/release
 ```
 
 Raw Cargo tests do not require linking a Python extension. The public
-repository already contains the two models used by the native tests:
+repository already contains the models used by the native tests:
 
 ```bash
 cargo test --manifest-path rust/rwkv-srs-cpu/Cargo.toml

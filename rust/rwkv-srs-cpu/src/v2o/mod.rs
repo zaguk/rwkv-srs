@@ -19,6 +19,8 @@ pub(crate) mod qualification;
 pub(crate) mod raw;
 pub(crate) mod reconstruction;
 pub(crate) mod state;
+#[cfg(test)]
+mod undo_tests;
 
 /// V2o's internal maps are keyed by integers and never iterated in an
 /// order that reaches outputs (serialization and ordering sort first), so

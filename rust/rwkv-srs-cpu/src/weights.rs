@@ -22,6 +22,12 @@ pub const V1_MODEL_INPUT_SCHEMA: &str = "v1_scheduler_context_92_v1";
 pub const V1_FEATURE_STATE_SCHEMA: &str = "v1_deterministic_feature_state_v1";
 pub const V1_OUTPUT_SCHEMA: &str = "v1_curve_ahead_rating_probability_v1";
 
+/// The `canonical_version` of artifacts of the removed V5o model.
+const REMOVED_V5O_VERSION: &str = "v5o";
+/// Why an artifact or a checkpoint of the removed V5o model is refused.
+pub(crate) const V5O_REMOVED_MESSAGE: &str =
+    "V5o is no longer supported; RWKV-SRS 0.1.2 was the last release with it. V2o supersedes it";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModelVersion {
     V1,
@@ -29,7 +35,10 @@ pub enum ModelVersion {
     /// `v2-xabdfhijklmn-w1-9000`: V1's network with 166 inputs and no curve heads.
     V2o,
 
-    V5o,
+    /// `v3-acd-sym-w1-9900`: V2o's inputs, a sixth stream per creation block,
+    /// the streams' layers visited in round robin, and the symmetric erase as
+    /// each layer's memory update (`MemoryUpdate::SymmetricErase`).
+    V3o,
 }
 
 impl ModelVersion {
@@ -39,15 +48,30 @@ impl ModelVersion {
 
             Self::V2o => "v2o",
 
-            Self::V5o => "v5o",
+            Self::V3o => "v3o",
         }
+    }
+
+    /// The model's name in messages.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::V1 => "V1",
+            Self::V2o => "V2o",
+            Self::V3o => "V3o",
+        }
+    }
+
+    /// Whether the model reads V2o's raw-collection inputs and so runs on
+    /// V2o's runtime (`model::v2o_runtime`): V2o itself and V3o.
+    pub const fn reads_raw_collection(self) -> bool {
+        matches!(self, Self::V2o | Self::V3o)
     }
 
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "v1" => Some(Self::V1),
             "v2o" => Some(Self::V2o),
-            "v5o" => Some(Self::V5o),
+            "v3o" => Some(Self::V3o),
             _ => None,
         }
     }
@@ -131,6 +155,145 @@ pub(crate) const MODULE_CONFIGS: [ModuleConfig; 5] = [
         channel_mixer_factor_den: 1,
     },
 ];
+
+/// V3o's six streams in `rwkv_modules` order: card, deck, note, creation
+/// block, preset, user. The block stream has the note stream's shape.
+pub(crate) const V3O_MODULE_CONFIGS: [ModuleConfig; 6] = [
+    MODULE_CONFIGS[0],
+    MODULE_CONFIGS[1],
+    MODULE_CONFIGS[2],
+    MODULE_CONFIGS[2],
+    MODULE_CONFIGS[3],
+    MODULE_CONFIGS[4],
+];
+
+/// What a recurrent stream keeps one memory per.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum StreamKind {
+    Card,
+    Deck,
+    Note,
+    /// A creation block (V3o).
+    Block,
+    Preset,
+    /// One memory for the whole user.
+    User,
+}
+
+impl StreamKind {
+    /// The stream's name in a model's `streams` metadata.
+    #[cfg(test)]
+    pub(crate) fn metadata_name(self) -> &'static str {
+        match self {
+            Self::Card => "card_id",
+            Self::Deck => "deck_id",
+            Self::Note => "note_id",
+            Self::Block => "block_id",
+            Self::Preset => "preset_id",
+            Self::User => "user_id",
+        }
+    }
+}
+
+/// How a time-mixing layer updates and reads its memory `S` (per head) from
+/// the row's receptance `r`, decay `w`, erase strength `a`, key `kd` and
+/// value `v`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MemoryUpdate {
+    /// RWKV-7 as published (V1, V2o): measure along `kd`, remove and write
+    /// along `a * kd`, read with `r`.
+    /// `S' = S diag(w) - (S kd)(a kd)^T + v (a kd)^T`, `out = S' r`.
+    #[default]
+    Rwkv7,
+    /// The symmetric erase (V3o): one key `c = sqrt(a) * kd` measures,
+    /// removes and writes, and the read-out uses `sqrt(a) * r`.
+    /// `S' = S diag(w) - (S c) c^T + v c^T`, `out = S' (sqrt(a) r)`.
+    /// A row's transition `diag(w) - c c^T` is symmetric with every
+    /// eigenvalue below 1, so no row lengthens the memory. The layer's bonus
+    /// term keeps `r` and `a * kd`.
+    SymmetricErase,
+}
+
+/// The order in which a row goes through the layers of the streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamSchedule {
+    /// Every stream's whole stack before the next stream (V1, V2o).
+    Stacked,
+    /// Round r runs layer r of every stream that is deep enough, in stream
+    /// order (V3o).
+    RoundRobin,
+}
+
+/// The recurrent streams of a rating network, in `rwkv_modules` order, and
+/// the order of their layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StreamLayout {
+    pub(crate) kinds: &'static [StreamKind],
+    pub(crate) configs: &'static [ModuleConfig],
+    pub(crate) schedule: StreamSchedule,
+    /// The memory update of every time-mixing layer of the network.
+    pub(crate) memory_update: MemoryUpdate,
+}
+
+/// V1 and V2o: five streams, one stack after another.
+pub(crate) const STACKED_FIVE_STREAMS: StreamLayout = StreamLayout {
+    kinds: &[
+        StreamKind::Card,
+        StreamKind::Deck,
+        StreamKind::Note,
+        StreamKind::Preset,
+        StreamKind::User,
+    ],
+    configs: &MODULE_CONFIGS,
+    schedule: StreamSchedule::Stacked,
+    memory_update: MemoryUpdate::Rwkv7,
+};
+
+/// V3o: six streams in round robin, with the symmetric erase.
+pub(crate) const ROUND_ROBIN_SIX_STREAMS: StreamLayout = StreamLayout {
+    kinds: &[
+        StreamKind::Card,
+        StreamKind::Deck,
+        StreamKind::Note,
+        StreamKind::Block,
+        StreamKind::Preset,
+        StreamKind::User,
+    ],
+    configs: &V3O_MODULE_CONFIGS,
+    schedule: StreamSchedule::RoundRobin,
+    memory_update: MemoryUpdate::SymmetricErase,
+};
+
+impl StreamLayout {
+    /// The `(stream, layer)` visits of one row, in execution order. This is
+    /// the only place the order is derived; nothing lists the visits by hand.
+    pub(crate) fn visits(&self) -> Vec<(usize, usize)> {
+        let depths = self.configs.iter().map(|config| config.n_layers);
+        match self.schedule {
+            StreamSchedule::Stacked => depths
+                .enumerate()
+                .flat_map(|(stream, depth)| (0..depth).map(move |layer| (stream, layer)))
+                .collect(),
+            StreamSchedule::RoundRobin => {
+                let depths: Vec<usize> = depths.collect();
+                let rounds = depths.iter().copied().max().unwrap_or(0);
+                (0..rounds)
+                    .flat_map(|layer| {
+                        depths
+                            .iter()
+                            .enumerate()
+                            .filter(move |(_, &depth)| layer < depth)
+                            .map(move |(stream, _)| (stream, layer))
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    pub(crate) fn stream(&self, kind: StreamKind) -> Option<usize> {
+        self.kinds.iter().position(|&k| k == kind)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TensorSpec {
@@ -290,7 +453,7 @@ impl std::fmt::Display for WeightValidationError {
 impl std::error::Error for WeightValidationError {}
 
 pub fn expected_weight_specs() -> BTreeMap<String, TensorSpec> {
-    let specs = rating_network_specs(CARD_FEATURES_DIM, true);
+    let specs = rating_network_specs(CARD_FEATURES_DIM, true, &MODULE_CONFIGS);
     debug_assert_eq!(specs.len(), 504);
     debug_assert_eq!(parameter_count_from_specs(&specs), EXPECTED_PARAMETER_COUNT);
     specs
@@ -299,7 +462,7 @@ pub fn expected_weight_specs() -> BTreeMap<String, TensorSpec> {
 /// V2o: V1's network with a 166-wide first layer, no curve heads, and the
 /// empty schema marker.
 pub fn expected_v2o_specs() -> BTreeMap<String, TensorSpec> {
-    let mut specs = rating_network_specs(crate::v2o::ENCODED_WIDTH, false);
+    let mut specs = rating_network_specs(crate::v2o::ENCODED_WIDTH, false, &MODULE_CONFIGS);
     specs.insert(
         crate::v2o::SCHEMA_MARKER.into(),
         TensorSpec {
@@ -312,9 +475,34 @@ pub fn expected_v2o_specs() -> BTreeMap<String, TensorSpec> {
     specs
 }
 
+/// V3o: V2o's network with six streams, and the three empty schema markers.
+pub fn expected_v3o_specs() -> BTreeMap<String, TensorSpec> {
+    let mut specs = rating_network_specs(crate::v2o::ENCODED_WIDTH, false, &V3O_MODULE_CONFIGS);
+    for marker in crate::v3o::SCHEMA_MARKERS {
+        specs.insert(
+            marker.into(),
+            TensorSpec {
+                name: marker.into(),
+                shape: vec![0],
+                dtype: DType::U8,
+            },
+        );
+    }
+    debug_assert_eq!(specs.len(), crate::v3o::TENSOR_COUNT);
+    debug_assert_eq!(
+        parameter_count_from_specs(&specs),
+        crate::v3o::PARAMETER_COUNT
+    );
+    specs
+}
+
 /// V1's four-rating network for a given input width, with or without the
-/// curve heads.
-fn rating_network_specs(feature_width: usize, curves: bool) -> BTreeMap<String, TensorSpec> {
+/// curve heads, over the given streams.
+fn rating_network_specs(
+    feature_width: usize,
+    curves: bool,
+    modules: &[ModuleConfig],
+) -> BTreeMap<String, TensorSpec> {
     let mut specs = BTreeMap::new();
 
     add_linear(
@@ -333,7 +521,7 @@ fn rating_network_specs(feature_width: usize, curves: bool) -> BTreeMap<String, 
         true,
     );
 
-    for (module_index, config) in MODULE_CONFIGS.iter().enumerate() {
+    for (module_index, config) in modules.iter().enumerate() {
         for layer_index in 0..config.n_layers {
             add_rwkv_block(&mut specs, module_index, layer_index, *config);
         }
@@ -352,39 +540,6 @@ fn rating_network_specs(feature_width: usize, curves: bool) -> BTreeMap<String, 
         add_linear(&mut specs, "w_linear", NUM_CURVES, HEAD_DIM, true);
     }
     add_linear(&mut specs, "p_linear", 4, HEAD_DIM, true);
-    specs
-}
-
-pub fn expected_binary_backbone_specs(feature_width: usize) -> BTreeMap<String, TensorSpec> {
-    let mut specs = BTreeMap::new();
-
-    add_linear(
-        &mut specs,
-        "features2card.0",
-        FEATURES_FC_DIM,
-        feature_width,
-        true,
-    );
-    add_layer_norm(&mut specs, "features2card.2", FEATURES_FC_DIM);
-    add_linear(
-        &mut specs,
-        "features2card.3",
-        D_MODEL,
-        FEATURES_FC_DIM,
-        true,
-    );
-
-    for (module_index, config) in MODULE_CONFIGS.iter().enumerate() {
-        for layer_index in 0..config.n_layers {
-            add_rwkv_block(&mut specs, module_index, layer_index, *config);
-        }
-    }
-
-    add_layer_norm(&mut specs, "prehead_norm", D_MODEL);
-    add_linear(&mut specs, "head_p.0", HEAD_DIM, D_MODEL, true);
-    add_linear(&mut specs, "pass_linear", 1, HEAD_DIM, true);
-
-    debug_assert_eq!(specs.len(), 492);
     specs
 }
 
@@ -437,8 +592,8 @@ pub fn validate_safetensors_file<P: AsRef<Path>>(
 /// tensors or executing either model implementation.
 ///
 /// Legacy V1 artifacts are identified only by their complete 504-tensor
-/// schema. binary-model artifacts must carry the complete authoritative identity
-/// metadata in addition to matching the complete 492-tensor schema. This
+/// schema. Every other artifact must carry its complete authoritative identity
+/// metadata in addition to matching its complete tensor schema. This
 /// intentionally never guesses a model version from a filename or a single
 /// dimension.
 pub fn inspect_model_artifact<P: AsRef<Path>>(
@@ -503,7 +658,7 @@ fn load_rwkv_srs_weights_with_expected_version(
 
         ModelVersion::V2o => expected_v2o_specs(),
 
-        ModelVersion::V5o => crate::v5o::weights::expected_specs(),
+        ModelVersion::V3o => expected_v3o_specs(),
     };
     let loaded_validation = validate_loaded_tensors(path, &expected_specs, &tensors);
     if !loaded_validation.ok() {
@@ -524,7 +679,7 @@ fn load_rwkv_srs_weights_with_expected_version(
     })
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ModuleConfig {
     pub(crate) n_layers: usize,
     pub(crate) channel_mixer_factor_num: usize,
@@ -612,41 +767,65 @@ fn inspect_model_artifact_bytes(
             )
         }
 
-        ModelVersion::V5o => {
-            use crate::v5o::weights as v5o;
+        ModelVersion::V3o => {
+            use crate::v3o;
             for (key, value) in [
-                ("model_format", v5o::MODEL_FORMAT),
-                ("model_input_schema", v5o::INPUT_SCHEMA),
+                ("model_format", v3o::MODEL_FORMAT),
+                ("model_input_schema", v3o::INPUT_SCHEMA),
+                ("streams", v3o::STREAMS),
+                ("stream_depths", v3o::STREAM_DEPTHS),
+                ("stream_schedule", v3o::STREAM_SCHEDULE),
+                ("creation_block_rule", v3o::blocks::RULE),
             ] {
                 validate_required_metadata(path, &metadata, key, value)?;
             }
-            let checkpoint_sha256 = metadata.get("checkpoint_sha256").map(String::as_str);
-            v5o::validate_training_checkpoint(
-                checkpoint_sha256,
-                metadata.get("selected_decay_update").map(String::as_str),
-            )
-            .map_err(|error| artifact_metadata_error(path, error.to_string()))?;
             validate_optional_metadata(
                 path,
                 &metadata,
                 "feature_state_schema",
-                v5o::FEATURE_STATE_SCHEMA,
+                v3o::FEATURE_STATE_SCHEMA,
             )?;
-            validate_optional_metadata(path, &metadata, "output_schema", v5o::OUTPUT_SCHEMA)?;
+            validate_optional_metadata(path, &metadata, "output_schema", v3o::OUTPUT_SCHEMA)?;
+            // Weights of the earlier V3o model have the same tensors and
+            // would run here with plausible, wrong probabilities.
+            for (key, expected) in [
+                ("memory_update", v3o::MEMORY_UPDATE),
+                ("training_block_population", v3o::TRAINING_BLOCK_POPULATION),
+            ] {
+                let found = metadata.get(key).map(String::as_str);
+                if found != Some(expected) {
+                    return Err(artifact_metadata_error(
+                        path,
+                        format!(
+                            "a V3o artifact must state {key} = {expected:?}, found {found:?}: \
+                             this build runs the V3o model trained with that setting, and \
+                             weights trained otherwise (the earlier V3o model) are not \
+                             supported"
+                        ),
+                    ));
+                }
+            }
+            let checkpoint_sha256 = optional_sha256(path, &metadata, "checkpoint_sha256")?;
+            if checkpoint_sha256.is_none() {
+                return Err(artifact_metadata_error(
+                    path,
+                    "a V3o artifact must name its training checkpoint_sha256",
+                ));
+            }
             (
-                v5o::expected_specs(),
+                expected_v3o_specs(),
                 (
-                    v5o::MODEL_FORMAT,
-                    v5o::INPUT_SCHEMA,
-                    v5o::FEATURE_STATE_SCHEMA,
-                    v5o::OUTPUT_SCHEMA,
+                    v3o::MODEL_FORMAT,
+                    v3o::INPUT_SCHEMA,
+                    v3o::FEATURE_STATE_SCHEMA,
+                    v3o::OUTPUT_SCHEMA,
                 ),
                 ModelCapabilities {
-                    feature_width: v5o::INPUT_WIDTH,
+                    feature_width: crate::v2o::ENCODED_WIDTH,
                     supports_curves: false,
                     output_kind: ModelOutputKind::ImmediatePassProbability,
                 },
-                checkpoint_sha256.map(str::to_string),
+                checkpoint_sha256,
             )
         }
     };
@@ -739,6 +918,9 @@ fn resolve_model_version(
     metadata: &BTreeMap<String, String>,
 ) -> Result<ModelVersion, WeightLoadError> {
     if let Some(value) = metadata.get("canonical_version") {
+        if value == REMOVED_V5O_VERSION {
+            return Err(artifact_metadata_error(path, V5O_REMOVED_MESSAGE));
+        }
         return ModelVersion::parse(value).ok_or_else(|| {
             artifact_metadata_error(path, format!("unknown canonical_version {value:?}"))
         });
@@ -806,7 +988,7 @@ fn validate_required_metadata(
     let actual = metadata.get(key).ok_or_else(|| {
         artifact_metadata_error(
             path,
-            format!("canonical binary-model artifact is missing required metadata key {key:?}"),
+            format!("canonical model artifact is missing required metadata key {key:?}"),
         )
     })?;
     if actual != expected {
@@ -1139,6 +1321,170 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn stacked_layout_visits_each_stream_stack_in_turn() {
+        let visits = STACKED_FIVE_STREAMS.visits();
+        let mut expected = Vec::new();
+        for (stream, config) in MODULE_CONFIGS.iter().enumerate() {
+            for layer in 0..config.n_layers {
+                expected.push((stream, layer));
+            }
+        }
+        assert_eq!(visits, expected);
+        assert_eq!(visits.len(), 16);
+    }
+
+    #[test]
+    fn removed_v5o_artifacts_are_refused_by_name() {
+        let metadata = BTreeMap::from([("canonical_version".to_owned(), "v5o".to_owned())]);
+        let error = resolve_model_version(Path::new("model.safetensors"), &metadata)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(V5O_REMOVED_MESSAGE), "{error}");
+        assert!(ModelVersion::parse("v5o").is_none());
+    }
+
+    /// The model card's table, written out once here and nowhere else:
+    /// round r runs layer r of every stream deep enough, in stream order.
+    #[test]
+    fn round_robin_layout_matches_the_model_card() {
+        let [card, deck, note, block, preset, user] = [0, 1, 2, 3, 4, 5];
+        assert_eq!(
+            ROUND_ROBIN_SIX_STREAMS.visits(),
+            vec![
+                (card, 0),
+                (deck, 0),
+                (note, 0),
+                (block, 0),
+                (preset, 0),
+                (user, 0),
+                (card, 1),
+                (deck, 1),
+                (note, 1),
+                (block, 1),
+                (preset, 1),
+                (user, 1),
+                (card, 2),
+                (deck, 2),
+                (preset, 2),
+                (user, 2),
+                (deck, 3),
+                (user, 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn v3o_layout_matches_the_artifact_metadata() {
+        let layout = ROUND_ROBIN_SIX_STREAMS;
+        assert_eq!(layout.kinds.len(), layout.configs.len());
+        let streams: Vec<&str> = layout
+            .kinds
+            .iter()
+            .map(|kind| kind.metadata_name())
+            .collect();
+        assert_eq!(streams.join(","), crate::v3o::STREAMS);
+        let depths: Vec<String> = layout
+            .configs
+            .iter()
+            .map(|config| config.n_layers.to_string())
+            .collect();
+        assert_eq!(depths.join(","), crate::v3o::STREAM_DEPTHS);
+        assert_eq!(layout.stream(StreamKind::Block), Some(3));
+        assert_eq!(STACKED_FIVE_STREAMS.stream(StreamKind::Block), None);
+    }
+
+    #[test]
+    fn v3o_schema_matches_the_bundle_contract() {
+        let specs = expected_v3o_specs();
+        assert_eq!(specs.len(), crate::v3o::TENSOR_COUNT);
+        assert_eq!(
+            parameter_count_from_specs(&specs),
+            crate::v3o::PARAMETER_COUNT
+        );
+        let v2o = expected_v2o_specs();
+        // V3o is V2o's network with one more stream: a block stream shaped
+        // like the note stream, between note and preset.
+        for (name, spec) in &v2o {
+            let moved = name
+                .replace("rwkv_modules.4.", "rwkv_modules.5.")
+                .replace("rwkv_modules.3.", "rwkv_modules.4.");
+            assert_eq!(specs[&moved].shape, spec.shape, "{name}");
+        }
+        for (name, spec) in &specs {
+            if let Some(rest) = name.strip_prefix("rwkv_modules.3.") {
+                assert_eq!(
+                    spec.shape,
+                    specs[&format!("rwkv_modules.2.{rest}")].shape,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn committed_v3o_artifact_loads_as_v3o() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/models/rwkv-p-v3o/model/v3o-acd-sym-w1-9900.safetensors");
+        let info = inspect_model_artifact(&path).unwrap();
+        assert_eq!(info.identity.model_version, ModelVersion::V3o);
+        assert_eq!(info.capabilities.feature_width, crate::v2o::ENCODED_WIDTH);
+        assert!(!info.capabilities.supports_curves);
+        let loaded = load_any_rwkv_srs_weights(&path).unwrap();
+        let weights = crate::model_weights::SrsRwkvRnnWeights::from_loaded_weights(
+            loaded.into_loaded_weights(),
+        )
+        .unwrap();
+        assert_eq!(weights.rwkv_modules.len(), 6);
+        assert_eq!(weights.visits.len(), 18);
+        assert!(weights.curves.is_none());
+        // Every time-mixing layer of V3o uses the symmetric erase.
+        assert!(weights
+            .rwkv_modules
+            .iter()
+            .flat_map(|stream| &stream.blocks)
+            .all(|layer| layer.time_mixer.memory_update == MemoryUpdate::SymmetricErase));
+    }
+
+    #[test]
+    fn v1_and_v2o_layers_keep_rwkv7_memory_update() {
+        assert_eq!(STACKED_FIVE_STREAMS.memory_update, MemoryUpdate::Rwkv7);
+        assert_eq!(MemoryUpdate::default(), MemoryUpdate::Rwkv7);
+        assert_eq!(
+            ROUND_ROBIN_SIX_STREAMS.memory_update,
+            MemoryUpdate::SymmetricErase
+        );
+    }
+
+    #[test]
+    fn v3o_artifact_trained_otherwise_is_refused() {
+        // The same tensors with another memory update or block population in
+        // the metadata: the earlier V3o model's weights look like this.
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/models/rwkv-p-v3o/model/v3o-acd-sym-w1-9900.safetensors");
+        for (name, from, to, key) in [
+            (
+                "v3o-update",
+                crate::v3o::MEMORY_UPDATE,
+                "rwkv7_published_v1",
+                "memory_update",
+            ),
+            (
+                "v3o-population",
+                crate::v3o::TRAINING_BLOCK_POPULATION,
+                "cards_with_retained_reviews_",
+                "training_block_population",
+            ),
+        ] {
+            let altered = TempSafetensors::copied_with_replacement(name, &source, from, to);
+            let error = inspect_model_artifact(&altered.path)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(key), "{error}");
+            assert!(load_any_rwkv_srs_weights(&altered.path).is_err());
+        }
+    }
+
+    #[test]
     fn expected_schema_matches_python_checkpoint_contract() {
         let specs = expected_weight_specs();
         assert_eq!(specs.len(), 504);
@@ -1185,94 +1531,6 @@ mod tests {
             weights.tensors["features2card.0.weight"].dtype(),
             DType::F32
         );
-    }
-
-    #[test]
-    fn v5o_typed_handoff_rejects_a_valid_v1_artifact() {
-        let path = TempSafetensors::new("v1-handoff");
-        write_zero_checkpoint(&path.path);
-        let loaded = load_any_rwkv_srs_weights(&path.path).unwrap();
-        assert!(crate::v5o::weights::V5oWeights::from_loaded_weights(loaded)
-            .unwrap_err()
-            .to_string()
-            .contains("V5o model artifact"));
-    }
-
-    /// Same-build comparison with the exact former typed-construction scan.
-    /// Run optimized and single-threaded; file-load numbers use a warm OS cache.
-    #[test]
-    #[ignore = "manual same-build V5o loading benchmark"]
-    fn benchmark_v5o_validated_handoff() {
-        use crate::v5o::weights::V5oWeights;
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/models/rwkv-p-v5o/model/v5o-a.safetensors");
-        let source = load_any_rwkv_srs_weights(&path).unwrap();
-        let sizes: Vec<_> = source
-            .loaded
-            .tensors
-            .values()
-            .filter(|tensor| tensor.dtype() == DType::F32)
-            .map(|tensor| tensor.elem_count() * std::mem::size_of::<f32>())
-            .collect();
-        eprintln!(
-            "removed_fp32_copy_allocations={} cumulative_bytes={} largest_scratch_bytes={}",
-            sizes.len(),
-            sizes.iter().sum::<usize>(),
-            sizes.iter().max().unwrap()
-        );
-
-        let legacy_scan = |loaded: &ValidatedLoadedWeights| {
-            for tensor in loaded.loaded.tensors.values() {
-                if tensor.dtype() == DType::F32 {
-                    assert!(!tensor
-                        .flatten_all()
-                        .unwrap()
-                        .to_vec1::<f32>()
-                        .unwrap()
-                        .iter()
-                        .any(|value| !value.is_finite()));
-                }
-            }
-        };
-        for full_load in [false, true] {
-            let mut timings: [Vec<f64>; 2] = std::array::from_fn(|_| Vec::new());
-            // Alternate ordering within each pair to reduce drift. Discard the
-            // first five warmup pairs and report 40 paired samples.
-            for round in 0..45 {
-                for baseline in [round % 2 == 0, round % 2 != 0] {
-                    let prepared = (!full_load).then(|| ValidatedLoadedWeights {
-                        loaded: LoadedWeights {
-                            tensors: source.loaded.tensors.clone(),
-                            validation: source.loaded.validation.clone(),
-                            artifact: source.loaded.artifact.clone(),
-                        },
-                    });
-                    let start = Instant::now();
-                    let loaded =
-                        prepared.unwrap_or_else(|| load_any_rwkv_srs_weights(&path).unwrap());
-                    if baseline {
-                        legacy_scan(&loaded);
-                    }
-                    let typed = V5oWeights::from_loaded_weights(loaded).unwrap();
-                    black_box(&typed);
-                    let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
-                    if round >= 5 {
-                        timings[usize::from(baseline)].push(elapsed_ms);
-                    }
-                }
-            }
-            for values in &mut timings {
-                values.sort_by(f64::total_cmp);
-            }
-            let median = |values: &[f64]| (values[19] + values[20]) / 2.0;
-            let candidate = median(&timings[0]);
-            let baseline = median(&timings[1]);
-            eprintln!("full_load={full_load} baseline_ms={baseline:.6} candidate_ms={candidate:.6} improvement_percent={:.3}",
-                (baseline - candidate) / baseline * 100.0);
-        }
     }
 
     #[test]

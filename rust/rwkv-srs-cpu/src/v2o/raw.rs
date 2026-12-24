@@ -61,6 +61,61 @@ impl RawRevlogRow {
     }
 }
 
+/// Which rows of a history online processing commits to recurrent state
+/// (`RowOutcome::Retained`): the rated rows of a card from its first learning
+/// row on. These rows carry a placement in the history fingerprint, so the
+/// rule gives a replayed snapshot and an incrementally built runtime the
+/// same chain. An unrated row, a cram row and a rated row of a card that
+/// never started learning touch no entity and encode no input, so the card's
+/// placement does not matter for them.
+///
+/// A snapshot replay retains fewer rows of a card that started learning more
+/// than once (only those from its last learn start), but the same cards.
+#[derive(Default)]
+pub(crate) struct CommittedRows {
+    started: super::HashSet<i64>,
+}
+
+impl CommittedRows {
+    /// Whether `row`, the next row in processing order, is committed.
+    pub(crate) fn next(&mut self, row: &RawRevlogRow) -> bool {
+        if !row.is_rated() {
+            return false;
+        }
+        if row.kind == 0 {
+            self.started.insert(row.cid);
+            return true;
+        }
+        self.started.contains(&row.cid)
+    }
+
+    /// The cards of `rows` (in processing order) that have a committed row,
+    /// each once, in the order of their first committed row.
+    pub(crate) fn cards<'a>(rows: impl Iterator<Item = &'a RawRevlogRow>) -> Vec<i64> {
+        let mut committed = Self::default();
+        let mut seen = super::HashSet::default();
+        let mut cards = Vec::new();
+        for row in rows {
+            if committed.next(row) && seen.insert(row.cid) {
+                cards.push(row.cid);
+            }
+        }
+        cards
+    }
+}
+
+/// `t(X)`: every export card's earliest export row ID.
+pub(crate) fn first_exports<'a>(rows: impl Iterator<Item = &'a RawRevlogRow>) -> HashMap<i64, i64> {
+    let mut first_export: HashMap<i64, i64> = HashMap::default();
+    for row in rows.filter(|row| row.is_export()) {
+        first_export
+            .entry(row.cid)
+            .and_modify(|t| *t = (*t).min(row.id))
+            .or_insert(row.id);
+    }
+    first_export
+}
+
 /// A retained review in model order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RetainedReview {

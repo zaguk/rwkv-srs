@@ -6,16 +6,22 @@ use candle_core::Tensor;
 use thiserror::Error;
 
 use crate::weights::{
-    load_rwkv_srs_weights, LoadedWeights, ModelVersion, ModuleConfig, WeightLoadError,
-    WeightValidationError, HEAD_SIZE, MODULE_CONFIGS, N_HEADS,
+    load_rwkv_srs_weights, LoadedWeights, MemoryUpdate, ModelVersion, ModuleConfig, StreamLayout,
+    WeightLoadError, WeightValidationError, HEAD_SIZE, N_HEADS, ROUND_ROBIN_SIX_STREAMS,
+    STACKED_FIVE_STREAMS,
 };
 
-/// The four-rating network shared by V1 and V2o. V1 has the curve heads;
-/// V2o has a wider first layer and none.
+/// The four-rating network shared by V1, V2o and V3o. V1 has the curve
+/// heads; V2o has a wider first layer and none; V3o adds a sixth stream and
+/// visits the streams' layers in round robin.
 #[derive(Debug)]
 pub struct SrsRwkvRnnWeights {
     pub features2card: Features2CardWeights,
     pub rwkv_modules: Vec<Rwkv7RnnWeights>,
+    /// The streams behind `rwkv_modules` and the order of their layers.
+    pub(crate) layout: &'static StreamLayout,
+    /// `layout`'s `(stream, layer)` visits of one row, in execution order.
+    pub(crate) visits: Vec<(usize, usize)>,
     pub prehead_norm: LayerNormWeights,
     pub curves: Option<CurveHeadWeights>,
     pub head_p: LinearWeights,
@@ -50,10 +56,7 @@ impl SrsRwkvRnnWeights {
         match artifact.identity.model_version {
             ModelVersion::V1 => Self::from_tensor_map(tensors),
             ModelVersion::V2o => Self::from_tensor_map_without_curves(tensors),
-            ModelVersion::V5o => Err(ModelWeightsError::WrongModelVersion {
-                expected: ModelVersion::V1,
-                actual: ModelVersion::V5o,
-            }),
+            ModelVersion::V3o => Self::from_v3o_tensor_map(tensors),
         }
     }
 
@@ -61,7 +64,7 @@ impl SrsRwkvRnnWeights {
     pub(crate) fn from_tensor_map(
         tensors: BTreeMap<String, Tensor>,
     ) -> Result<Self, ModelWeightsError> {
-        Self::consume_tensor_map(tensors, true)
+        Self::consume_tensor_map(tensors, true, &STACKED_FIVE_STREAMS)
     }
 
     /// V2o: no curve heads; the empty schema marker is consumed.
@@ -69,22 +72,35 @@ impl SrsRwkvRnnWeights {
         mut tensors: BTreeMap<String, Tensor>,
     ) -> Result<Self, ModelWeightsError> {
         tensors.remove(crate::v2o::SCHEMA_MARKER);
-        Self::consume_tensor_map(tensors, false)
+        Self::consume_tensor_map(tensors, false, &STACKED_FIVE_STREAMS)
+    }
+
+    /// V3o: six streams, no curve heads; the empty schema markers are
+    /// consumed.
+    pub(crate) fn from_v3o_tensor_map(
+        mut tensors: BTreeMap<String, Tensor>,
+    ) -> Result<Self, ModelWeightsError> {
+        for marker in crate::v3o::SCHEMA_MARKERS {
+            tensors.remove(marker);
+        }
+        Self::consume_tensor_map(tensors, false, &ROUND_ROBIN_SIX_STREAMS)
     }
 
     fn consume_tensor_map(
         tensors: BTreeMap<String, Tensor>,
         curves: bool,
+        layout: &'static StreamLayout,
     ) -> Result<Self, ModelWeightsError> {
         let mut tensors = TensorConsumer::new(tensors);
 
         let features2card = Features2CardWeights::consume(&mut tensors)?;
-        let mut rwkv_modules = Vec::with_capacity(MODULE_CONFIGS.len());
-        for (module_index, config) in MODULE_CONFIGS.iter().copied().enumerate() {
+        let mut rwkv_modules = Vec::with_capacity(layout.configs.len());
+        for (module_index, config) in layout.configs.iter().copied().enumerate() {
             rwkv_modules.push(Rwkv7RnnWeights::consume(
                 &mut tensors,
                 module_index,
                 config,
+                layout.memory_update,
             )?);
         }
 
@@ -102,6 +118,8 @@ impl SrsRwkvRnnWeights {
         let model = Self {
             features2card,
             rwkv_modules,
+            layout,
+            visits: layout.visits(),
             prehead_norm,
             exact_fast_time_decay: !curves,
             curves: curve_heads,
@@ -166,44 +184,6 @@ impl TryFrom<LoadedWeights> for SrsRwkvRnnWeights {
     }
 }
 
-/// Common typed feature projection, RWKV7 blocks and binary head. Model
-/// identity, layer scheduling and any output correction belong to the model
-/// owner; the same immutable tensors can serve all execution modes.
-#[derive(Debug)]
-pub(crate) struct BinaryBackboneWeights {
-    pub(crate) features2card: Features2CardWeights,
-    pub(crate) rwkv_modules: Vec<Rwkv7RnnWeights>,
-    pub(crate) prehead_norm: LayerNormWeights,
-    pub(crate) head_p: LinearWeights,
-    pub(crate) pass_linear: LinearWeights,
-}
-
-impl BinaryBackboneWeights {
-    pub(crate) fn from_tensor_map(
-        tensors: BTreeMap<String, Tensor>,
-    ) -> Result<Self, ModelWeightsError> {
-        let mut tensors = TensorConsumer::new(tensors);
-        let features2card = Features2CardWeights::consume(&mut tensors)?;
-        let mut rwkv_modules = Vec::with_capacity(MODULE_CONFIGS.len());
-        for (module_index, config) in MODULE_CONFIGS.iter().copied().enumerate() {
-            rwkv_modules.push(Rwkv7RnnWeights::consume(
-                &mut tensors,
-                module_index,
-                config,
-            )?);
-        }
-        let model = Self {
-            features2card,
-            rwkv_modules,
-            prehead_norm: tensors.layer_norm("prehead_norm")?,
-            head_p: tensors.linear("head_p.0", true)?,
-            pass_linear: tensors.linear("pass_linear", true)?,
-        };
-        tensors.finish()?;
-        Ok(model)
-    }
-}
-
 #[derive(Debug)]
 pub struct Features2CardWeights {
     pub input_linear: LinearWeights,
@@ -238,6 +218,7 @@ impl Rwkv7RnnWeights {
         tensors: &mut TensorConsumer,
         module_index: usize,
         config: ModuleConfig,
+        memory_update: MemoryUpdate,
     ) -> Result<Self, ModelWeightsError> {
         let mut blocks = Vec::with_capacity(config.n_layers);
         for layer_index in 0..config.n_layers {
@@ -246,6 +227,7 @@ impl Rwkv7RnnWeights {
                 module_index,
                 layer_index,
                 config,
+                memory_update,
             )?);
         }
 
@@ -276,10 +258,16 @@ impl Rwkv7RnnLayerWeights {
         module_index: usize,
         layer_index: usize,
         config: ModuleConfig,
+        memory_update: MemoryUpdate,
     ) -> Result<Self, ModelWeightsError> {
         Ok(Self {
             layer_id: layer_index,
-            time_mixer: Rwkv7RnnTimeMixerWeights::consume(tensors, module_index, layer_index)?,
+            time_mixer: Rwkv7RnnTimeMixerWeights::consume(
+                tensors,
+                module_index,
+                layer_index,
+                memory_update,
+            )?,
             channel_mixer: Rwkv7RnnChannelMixerWeights::consume(
                 tensors,
                 module_index,
@@ -299,6 +287,9 @@ pub struct Rwkv7RnnTimeMixerWeights {
     pub layer_id: usize,
     pub n_heads: usize,
     pub head_size: usize,
+    /// How this layer updates and reads its memory: the network's
+    /// (`StreamLayout::memory_update`).
+    pub memory_update: MemoryUpdate,
     pub layer_norm: LayerNormWeights,
     pub rkvdag_lerp: Tensor,
     pub bonus: Tensor,
@@ -324,12 +315,14 @@ impl Rwkv7RnnTimeMixerWeights {
         tensors: &mut TensorConsumer,
         module_index: usize,
         layer_index: usize,
+        memory_update: MemoryUpdate,
     ) -> Result<Self, ModelWeightsError> {
         let prefix = format!("rwkv_modules.{module_index}.blocks.{layer_index}.time_mixer");
         Ok(Self {
             layer_id: layer_index,
             n_heads: N_HEADS,
             head_size: HEAD_SIZE,
+            memory_update,
             layer_norm: tensors.layer_norm(&format!("{prefix}.layer_norm"))?,
             rkvdag_lerp: tensors.take(format!("{prefix}.rkvdag_lerp"))?,
             bonus: tensors.take(format!("{prefix}.bonus"))?,

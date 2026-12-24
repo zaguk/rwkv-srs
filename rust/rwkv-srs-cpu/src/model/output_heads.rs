@@ -24,6 +24,21 @@ pub(super) fn features2card_forward_profiled(
     nn_ops::silu(&linear_profiled(&x, &weights.output_linear, profile)?)
 }
 
+/// Whether a readable observation uses the Candle-ordered fused
+/// normalization: only scalar Oracle observations do. Fast and multi-row
+/// prediction keep their existing kernels, and the scope cannot leak into
+/// state-producing work.
+pub(super) fn scalar_oracle_centered_norm(card_features: &Tensor) -> Result<bool> {
+    Ok(card_features.dim(0)? == 1
+        && !native_centered_layer_norm_enabled()
+        && !std::env::var("RWKV_SRS_V1_ORACLE_SCALAR_CENTERED_NORM").is_ok_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no"
+            )
+        }))
+}
+
 pub(super) fn srs_review_predict_forward_profiled(
     weights: &SrsRwkvRnnWeights,
     card_features: &Tensor,
@@ -32,17 +47,7 @@ pub(super) fn srs_review_predict_forward_profiled(
     channel_state_b1c_by_module: Option<&[Vec<Tensor>]>,
     profile: Option<&mut ForwardProfile>,
 ) -> Result<Tensor> {
-    // Reuse V5o's Candle-ordered fused normalization only for scalar Oracle
-    // observations. Fast and multi-row prediction keep their
-    // existing kernels, and the scope cannot leak into state-producing work.
-    let centered_norm = card_features.dim(0)? == 1
-        && !native_centered_layer_norm_enabled()
-        && !std::env::var("RWKV_SRS_V1_ORACLE_SCALAR_CENTERED_NORM").is_ok_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "no"
-            )
-        });
+    let centered_norm = scalar_oracle_centered_norm(card_features)?;
     crate::ops::with_centered_layer_norm(centered_norm, || {
         srs_review_predict_forward_profiled_inner(
             weights,

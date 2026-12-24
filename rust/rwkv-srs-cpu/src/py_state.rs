@@ -2,7 +2,7 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBool, PyDict, PyMapping, PyTuple};
+use pyo3::types::{PyAny, PyDict, PyMapping, PyTuple};
 
 use crate::features::CARD_FEATURE_COLUMNS;
 use crate::id_encoding::{empty_id_encodings, TorchMt19937, ID_SUBMODULES};
@@ -832,42 +832,6 @@ fn integral_f64_to_i64(value: f64) -> Option<i64> {
         && value >= i64::MIN as f64
         && value < 9_223_372_036_854_775_808.0)
         .then(|| value as i64)
-}
-
-/// Exact timestamp/identity input for new native schemas. In particular, do
-/// not recover integers from floats: a caller may already have lost ID bits.
-pub(crate) fn parse_exact_i64_value(value: &Bound<'_, PyAny>, field: &str) -> PyResult<i64> {
-    let value = scalar(value)?;
-    if value.is_instance_of::<PyBool>() {
-        return Err(PyValueError::new_err(format!(
-            "field '{field}' must be a signed-64-bit integer, not bool"
-        )));
-    }
-    value.extract::<i64>().map_err(|_| {
-        PyValueError::new_err(format!(
-        "field '{field}' must be a signed-64-bit integer (floating-point values are not accepted)"
-    ))
-    })
-}
-
-pub(crate) fn parse_optional_exact_i64_value(
-    value: &Bound<'_, PyAny>,
-    field: &str,
-) -> PyResult<Option<i64>> {
-    if is_missing(value)? {
-        return Ok(None);
-    }
-    parse_exact_i64_value(value, field).map(Some)
-}
-
-pub(crate) fn parse_exact_bool_value(value: &Bound<'_, PyAny>, field: &str) -> PyResult<bool> {
-    let value = scalar(value)?;
-    if !value.is_instance_of::<PyBool>() {
-        return Err(PyValueError::new_err(format!(
-            "field '{field}' must be bool"
-        )));
-    }
-    value.extract::<bool>()
 }
 
 fn parse_f64(value: &Bound<'_, PyAny>, field: &str) -> PyResult<f64> {

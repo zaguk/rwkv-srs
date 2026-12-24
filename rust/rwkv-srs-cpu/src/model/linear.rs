@@ -942,10 +942,8 @@ macro_rules! horizontal_sum_avx2_linear {
     }};
 }
 
-/// Horizontal reduction with an explicit policy, used by callers such as
-/// binary-model whose SIMD selection is deliberately independent from V1's global CPU
-/// profile. The ordinary V1 wrappers resolve their existing profile choice
-/// before entering the same projection microkernels.
+/// Horizontal reduction with an explicit policy: the wrappers resolve the
+/// profile's choice before entering the projection microkernels.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn horizontal_sum_avx2_explicit(values: x86_arch::__m256, use_direct_sum: bool) -> f32 {

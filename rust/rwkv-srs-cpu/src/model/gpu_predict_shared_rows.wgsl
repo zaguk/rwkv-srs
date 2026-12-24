@@ -365,7 +365,7 @@ fn shared_recurrent_output(
                 output = (partials.x + partials.y) + (partials.z + partials.w);
             }
             // Constant folding removes the unused loop in either policy. Keep
-            // the legacy loop text intact for the V5o shared-template adapter.
+            // the legacy loop text intact for the fused-query rewrite.
             var column = select(0u, HEAD_SIZE, HALF_READOUT_FOUR);
             loop {
                 if (column >= HEAD_SIZE) { break; }

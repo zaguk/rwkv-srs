@@ -31,16 +31,14 @@ pub struct ReviewInput {
     pub rating: Option<i64>,
     pub duration: Option<f64>,
     pub state: Option<f64>,
-    /// Exact-timestamp context used by binary-model. The shared Live index also uses
-    /// this as a timestamp carrier for V5o; its binary-model compatibility features
-    /// are never V5o learned inputs. V1 leaves this unset so its mapping and
+    /// Timestamp carrier of the shared Live index for V2o and V3o, whose learned
+    /// inputs come from their own state. V1 leaves this unset so its mapping and
     /// fixed-record transports remain byte-for-byte compatible.
     pub exact: Option<ExactReviewContext>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExactReviewContext {
-    /// Explicit card creation timestamp. Card IDs are never decoded as time.
     /// Question-presentation/start timestamp observed by query and answer.
     pub review_start_ms: i64,
     /// Completed-review finish timestamp. Immutable queries leave this unset.

@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from rwkv_srs import LiveCandidateSeed, RWKV_SRS
 
 
-def rows(version: str, count: int = 24) -> list[dict]:
+def rows(count: int = 24) -> list[dict]:
     result = []
     for index in range(count):
         card = index % 3 + 1
@@ -22,48 +22,27 @@ def rows(version: str, count: int = 24) -> list[dict]:
             deck_id=20,
             preset_id=30,
             rating=index % 4 + 1,
+            day_offset=index,
+            elapsed_days=-1 if index < 3 else 3,
+            elapsed_seconds=-1 if index < 3 else 259200,
+            state=2,
+            duration=1000,
         )
-        if version == "v1":
-            row.update(
-                day_offset=index,
-                elapsed_days=-1 if index < 3 else 3,
-                elapsed_seconds=-1 if index < 3 else 259200,
-                state=2,
-                duration=1000,
-            )
-        else:
-            start = 5000 + index * 86_400_000
-            row.update(
-                card_creation_ms=1000 + card,
-                review_start_ms=start,
-                review_finish_ms=start + 1000,
-                duration_ms=1000,
-                source_ordinal=index,
-                rollover_phase_ms=0,
-                is_original_first_review=index < 3,
-            )
         result.append(row)
     return result
 
 
-def queries(version: str, count: int = 3) -> list[dict]:
-    if version == "v1":
-        return [
-            dict(
-                review_id=1000 + i,
-                card_id=i % 3 + 1,
-                note_id=10 + (i % 3 + 1) % 2,
-                deck_id=20,
-                preset_id=30,
-                day_offset=50,
-                elapsed_days=27,
-                elapsed_seconds=27 * 86400,
-            )
-            for i in range(count)
-        ]
+def queries(count: int = 3) -> list[dict]:
     return [
         dict(
-            card_id=i % 3 + 1, target_timestamp_ms=50 * 86_400_000, rollover_phase_ms=0
+            review_id=1000 + i,
+            card_id=i % 3 + 1,
+            note_id=10 + (i % 3 + 1) % 2,
+            deck_id=20,
+            preset_id=30,
+            day_offset=50,
+            elapsed_days=27,
+            elapsed_seconds=27 * 86400,
         )
         for i in range(count)
     ]
@@ -113,8 +92,8 @@ def probe(model: Path, mode: str, owner: bool, gpu: bool = False) -> None:
             RWKV_SRS(**options, state_precision="fp32") as explicit,
         ):
             assert default.state_precision == "fp32"
-            data = rows(default.model_version)
-            predictions = queries(default.model_version)
+            data = rows()
+            predictions = queries()
             a = default.process_many(data, batch_size=7, num_threads=2)
             b = explicit.process_many(data, batch_size=7, num_threads=2)
             assert a == b
@@ -170,28 +149,27 @@ def probe(model: Path, mode: str, owner: bool, gpu: bool = False) -> None:
                 assert saved(batch, root / "after-failed-restore.bin") == before
             # Only card/note tensor payloads shrink; indexes, other streams and
             # deterministic metadata retain their full precision.
-            if batch.model_version == "v1":
-                from rwkv_srs.backends.rust import _load_checkpoint_dict
+            from rwkv_srs.backends.rust import _load_checkpoint_dict
 
-                full_bytes = (root / "default.bin").read_bytes()
+            full_bytes = (root / "default.bin").read_bytes()
 
-                def metadata_size(payload):
-                    offset = len(b"RWKVPCPUBINCHK1") + 4
-                    return int.from_bytes(payload[offset : offset + 8], "little")
+            def metadata_size(payload):
+                offset = len(b"RWKVPCPUBINCHK1") + 4
+                return int.from_bytes(payload[offset : offset + 8], "little")
 
-                assert (
-                    len(full_bytes)
-                    - metadata_size(full_bytes)
-                    - (len(before) - metadata_size(before))
-                    == (3 * 3 + 2 * 2) * 4352 * 2
-                )
-                assert batch.expected_checkpoint_size(
-                    card_count=3, note_count=2, deck_count=1, preset_count=1
-                ) == len(before)
-                assert (
-                    _load_checkpoint_dict(root / "before.bin")["state_precision"]
-                    == "fp16"
-                )
+            assert (
+                len(full_bytes)
+                - metadata_size(full_bytes)
+                - (len(before) - metadata_size(before))
+                == (3 * 3 + 2 * 2) * 4352 * 2
+            )
+            assert batch.expected_checkpoint_size(
+                card_count=3, note_count=2, deck_count=1, preset_count=1
+            ) == len(before)
+            assert (
+                _load_checkpoint_dict(root / "before.bin")["state_precision"]
+                == "fp16"
+            )
             if not gpu:
                 assert before == saved(single, root / "single.bin")
             for prediction_mode in ("oracle", "fast") + (("gpu",) if gpu else ()):
@@ -206,10 +184,7 @@ def probe(model: Path, mode: str, owner: bool, gpu: bool = False) -> None:
                 assert all(math.isfinite(value) for value in values)
                 if prediction_mode == "gpu":
                     profile = batch.gpu_profile("predict")
-                    if batch.model_version == "v1":
-                        assert profile["arithmetic"] == "float32"
-                    else:
-                        assert profile["prediction_arithmetic_precision"] == "f32"
+                    assert profile["arithmetic"] == "float32"
                 if prediction_mode == mode:
                     scalar = batch.predict(predictions[0], num_threads=1)
                     # Scalar and row-batched Fast have independently qualified
@@ -217,7 +192,7 @@ def probe(model: Path, mode: str, owner: bool, gpu: bool = False) -> None:
                     close_values([scalar], values[:1], 2e-4)
             assert saved(batch, root / "after-predict.bin") == before
             check_storage(batch, "fp16")
-            more = rows(batch.model_version, 25)[-1]
+            more = rows(25)[-1]
             batch.undoable_process(more, return_curves=False, num_threads=1)
             check_storage(batch, "fp16")
             answered = saved(batch, root / "answered.bin")
@@ -323,16 +298,9 @@ def probe(model: Path, mode: str, owner: bool, gpu: bool = False) -> None:
                 )
                 for i, q in enumerate(predictions)
             ]
-            clock = (
-                dict(
-                    initial_target_timestamp_seconds=50 * 86400,
-                    initial_target_day_offset=50,
-                )
-                if batch.model_version == "v1"
-                else dict(
-                    initial_target_timestamp_ms=50 * 86_400_000,
-                    initial_rollover_phase_ms=0,
-                )
+            clock = dict(
+                initial_target_timestamp_seconds=50 * 86400,
+                initial_target_day_offset=50,
             )
             with batch.predict_many_live_session(
                 seeds, mode=execution, num_threads=1, **clock
@@ -365,25 +333,6 @@ def probe(model: Path, mode: str, owner: bool, gpu: bool = False) -> None:
             check_storage(state, "fp16")
             if not gpu:
                 assert saved(state, root / "state-only.bin") == before
-            if state.model_version == "v5o":
-                fields = (
-                    "card_id",
-                    "note_id",
-                    "deck_id",
-                    "preset_id",
-                    "card_creation_ms",
-                )
-                catalog = [{key: row[key] for key in fields} for row in data[:3]]
-                assert state.rebuild_retained_history(
-                    data,
-                    cards=catalog,
-                    rollover_phase_ms=0,
-                    mode=execution,
-                    batch_size=7,
-                    num_threads=2,
-                ) == len(data)
-                check_storage(state, "fp16")
-                assert state.check_history_consistency(data)
     print("precision lifecycle passed")
 
 
@@ -397,7 +346,7 @@ def long_gpu_probe(model: Path) -> None:
         RWKV_SRS(**options) as gpu,
         RWKV_SRS(**options) as split,
     ):
-        data = rows(cpu.model_version, 1025)
+        data = rows(1025)
         expected = cpu.process_many(data, mode="fast", num_threads=2)
         actual = gpu.process_many(data, mode="gpu", batch_size=1025, num_threads=2)
         chunked = split.process_many(data, mode="gpu", batch_size=127, num_threads=2)
@@ -410,7 +359,7 @@ def long_gpu_probe(model: Path) -> None:
         close_values(actual, chunked, 2e-4)
         for runtime in (cpu, gpu, split):
             check_storage(runtime, "fp16")
-        next_row = rows(cpu.model_version, 1026)[-1]
+        next_row = rows(1026)[-1]
         close_values(
             [gpu.process(next_row, return_curves=False, num_threads=1)],
             [cpu.process(next_row, return_curves=False, num_threads=1)],
